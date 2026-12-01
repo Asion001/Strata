@@ -268,12 +268,20 @@ describe('merging a folder into one of its name', () => {
     expect(t.dump()).toMatchObject({ 'a/d/sub/deep': 'n2', 'b/d/same': 'new', 'b/d/only-new': 'n', 'a/e': 'e', 'b/e': 'old e' });
   });
 
-  it('a source folder that can\'t be removed after is only left over', async () => {
+  it('a source folder that can\'t be removed after is left over, said so', async () => {
     const t = tree();
     t.broken.add('delete:a/d');
     const r = await run(t, answers({ action: 'replace', all: true }, { action: 'replace', all: true }, { action: 'replace', all: true }).ask, false, 'a', 'b', ['d']);
-    expect(r).toMatchObject({ done: ['d'], partial: [], failed: [] });
+    expect(r).toMatchObject({ done: ['d'], partial: ['d'], failed: [] });
     expect(t.dump()).toMatchObject({ 'a/d': '<dir>', 'b/d/same': 'new' });
+    // (Gone already: all of it went.)
+    const u = tree();
+    const call = (async (m: string, url: string, body?: unknown) => {
+      if (url === '/api/files/delete') throw new ApiError(404, 'not found');
+      return u.call(m, url, body);
+    }) as Call;
+    const r2 = await new Transfer(call, new Batch(answers({ action: 'replace', all: true }, { action: 'replace', all: true }, { action: 'replace', all: true }).ask), false).all([entry(u, 'a/d')], 'a', 'b');
+    expect(r2).toMatchObject({ done: ['d'], partial: [] });
   });
 
   it('something put in the source meanwhile keeps it', async () => {

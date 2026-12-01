@@ -231,13 +231,12 @@ export class Transfer {
       try {
         await this.call('POST', '/api/files/delete', { paths: [from], if_empty: true });
       } catch (err) {
-        // (Something there the listing didn't show, or put there meanwhile:
-        // it stays, said so.)
-        if (err instanceof ApiError && err.status === 409) {
+        // (Something there the listing didn't show, put there meanwhile, or
+        // being written: it stays, said so. Gone already: nothing left.)
+        if (!(err instanceof ApiError && err.status === 404)) {
           this.errors.push(`${from}: ${message(err)}`);
           whole = false;
         }
-        // (Otherwise only an empty folder left over: all of it went.)
       }
     }
     return { whole, any };

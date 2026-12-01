@@ -48,6 +48,10 @@ function setOf(arr: (string | Chunk)[]): Set<string> {
 /** The queue's state machine: the job after `e`. A transition that doesn't
  *  apply leaves the job as it was (same object). A confirmed chunk is
  *  appended to `sent` in place (the old job is not used again). */
+/** Whether what is at the job's name may be the job itself: a commit with
+ *  no answer that saved it there (not under a new name, as "keep both"). */
+const mayBeItself = (j: Job) => (j.unsure && j.conflict !== 'rename') || j.maybeSaved || undefined;
+
 export function step(j: Job, e: Event): Job {
   switch (e.t) {
     case 'start':
@@ -84,9 +88,10 @@ export function step(j: Job, e: Event): Job {
       // Start over with a new session (the chunks stay hashed). Committing
       // the same bytes again is harmless; guessing "it went through" isn't.
       // (A commit that may have gone through: if its name is taken now, that
-      // may be itself, so a "keep both" is asked again rather than saving
-      // it twice.)
-      if (j.unsure) return { ...j, state: 'uploading', session: null, sent: [], skipped: 0, unsure: undefined, maybeSaved: true, conflict: j.conflict === 'rename' ? undefined : j.conflict };
+      // may be itself; a "keep both" one is asked again rather than saved
+      // twice, and would have gone to a new name, so what is at this one
+      // is not itself.)
+      if (j.unsure) return { ...j, state: 'uploading', session: null, sent: [], skipped: 0, unsure: undefined, maybeSaved: mayBeItself(j), conflict: j.conflict === 'rename' ? undefined : j.conflict };
       return { ...j, state: 'uploading', session: null, sent: [], skipped: 0 };
     case 'unsure':
       if (j.state !== 'committing' || j.unsure) return j;
@@ -99,7 +104,7 @@ export function step(j: Job, e: Event): Job {
       // (Its session and chunks stay: an answer goes on from there. A commit
       // refused went nowhere; an earlier one with no answer may have gone
       // through: what is there may be itself.)
-      return { ...j, state: 'decide', existing: e.existing, unsure: undefined, maybeSaved: j.unsure || j.maybeSaved || undefined };
+      return { ...j, state: 'decide', existing: e.existing, unsure: undefined, maybeSaved: mayBeItself(j) };
     case 'resolve':
       if (j.state !== 'decide') return j;
       // (Taken at its commit: only the commit is left, with no bytes needed.)
@@ -115,7 +120,7 @@ export function step(j: Job, e: Event): Job {
       // A new session (the old one may be what failed: a changed folder).
       // A taken name is asked about again: what is there may be new.
       // (A commit that may have gone through still may have.)
-      return { ...j, state: 'queued', error: undefined, session: null, sent: [], skipped: 0, conflict: undefined, maybeSaved: j.unsure || j.maybeSaved || undefined, unsure: undefined };
+      return { ...j, state: 'queued', error: undefined, session: null, sent: [], skipped: 0, conflict: undefined, maybeSaved: mayBeItself(j), unsure: undefined };
     case 'cancel':
       if (!isActive(j) && j.state !== 'failed') return j;
       return { ...j, state: 'cancelled' };
