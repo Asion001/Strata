@@ -197,23 +197,43 @@ jobs:
             cargo llvm-cov report --summary-only
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      # Enforced here whatever Codecov says: the storage-core files and the
+      # Rust total never below their floors (coverage-floors.json; raised
+      # as coverage rises, up to 100% and 90%).
+      - name: Coverage gate (Rust)
+        shell: bash
+        run: python3 scripts/coverage-gate.py lcov.info | tee -a "$GITHUB_STEP_SUMMARY"
+      # The web unit tests' gates: 100% on the offline queue and cache
+      # (thresholds in vite.config.ts).
       - name: Web coverage
         working-directory: web
         run: npx vitest run --coverage
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: lcov
+          path: |
+            lcov.info
+            web/coverage/lcov.info
+          retention-days: 14
       - name: Upload (Rust)
         uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5.5.5
         with:
           files: lcov.info
+          disable_search: true
           flags: rust
           use_oidc: ${{ !github.event.pull_request.head.repo.fork }}
-          fail_ci_if_error: ${{ !github.event.pull_request.head.repo.fork }}
+          # TODO: true once the repository is active on Codecov.
+          fail_ci_if_error: false
       - name: Upload (web)
         uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5.5.5
         with:
           files: web/coverage/lcov.info
+          disable_search: true
           flags: web
           use_oidc: ${{ !github.event.pull_request.head.repo.fork }}
-          fail_ci_if_error: ${{ !github.event.pull_request.head.repo.fork }}
+          # TODO: true once the repository is active on Codecov.
+          fail_ci_if_error: false
 
   web:
     permissions:
