@@ -1617,9 +1617,6 @@ pub async fn delete_empty_dir(st: &AppState, user_id: i64, path: &str) -> ApiRes
     if !remove_empty_dir(st, &m, &rel).await? {
         return Err(conflict("the folder isn't empty"));
     }
-    if !m.is_hashed() {
-        keep_parent(&m, &op(st, &m).await?, &rel).await?;
-    }
     Ok(())
 }
 
@@ -1639,11 +1636,13 @@ async fn remove_empty_dir(st: &AppState, m: &Mount, rel: &str) -> ApiResult<bool
         return Ok(false);
     }
     if !m.is_hashed() {
-        match op(st, m).await?.delete(&backend_path(m, rel, true)).await {
+        let op = op(st, m).await?;
+        match op.delete(&backend_path(m, rel, true)).await {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
+        keep_parent(m, &op, rel).await?;
     }
     let (parent, name) = paths::split(rel).ok_or_else(|| bad("cannot delete the root"))?;
     sqlx::query("DELETE FROM nodes WHERE volume_id = $1 AND parent = $2 AND name = $3 AND is_dir")

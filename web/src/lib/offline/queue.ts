@@ -97,8 +97,9 @@ export function step(j: Job, e: Event): Job {
     case 'conflict':
       if (j.state !== 'uploading' && j.state !== 'committing') return j;
       // (Its session and chunks stay: an answer goes on from there. A commit
-      // refused went nowhere.)
-      return { ...j, state: 'decide', existing: e.existing, unsure: undefined };
+      // refused went nowhere; an earlier one with no answer may have gone
+      // through: what is there may be itself.)
+      return { ...j, state: 'decide', existing: e.existing, unsure: undefined, maybeSaved: j.unsure || j.maybeSaved || undefined };
     case 'resolve':
       if (j.state !== 'decide') return j;
       // (Taken at its commit: only the commit is left, with no bytes needed.)
@@ -113,7 +114,8 @@ export function step(j: Job, e: Event): Job {
       if (j.state !== 'failed') return j;
       // A new session (the old one may be what failed: a changed folder).
       // A taken name is asked about again: what is there may be new.
-      return { ...j, state: 'queued', error: undefined, session: null, sent: [], skipped: 0, conflict: undefined, maybeSaved: undefined, unsure: undefined };
+      // (A commit that may have gone through still may have.)
+      return { ...j, state: 'queued', error: undefined, session: null, sent: [], skipped: 0, conflict: undefined, maybeSaved: j.unsure || j.maybeSaved || undefined, unsure: undefined };
     case 'cancel':
       if (!isActive(j) && j.state !== 'failed') return j;
       return { ...j, state: 'cancelled' };
@@ -617,21 +619,21 @@ export async function run(job: Job, d: Deps, signal?: AbortSignal, restarts = 0)
         await call(tracked, `/api/uploads/${j.session}/commit`, { ...json({ on_conflict: j.conflict ?? 'fail' }), signal });
         await go({ t: 'committed' });
       } catch (e) {
-        // Taken meanwhile: asked about now (the chunks stay on the server).
-        const there = taken(e);
-        if (there) {
-          await go({ t: 'conflict', existing: there });
-          return j;
-        }
         // (An attempt with no answer may have gone through: kept so, even
         // when stopped, and when a later one was answered: a 404 then is
-        // a session it may have used up.)
+        // a session it may have used up, a name taken may be itself.)
         if (reached) {
           const n = step(j, { t: 'unsure' });
           if (n !== j && (await update(n))) {
             j = n;
             d.changed?.(j);
           }
+        }
+        // Taken meanwhile: asked about now (the chunks stay on the server).
+        const there = taken(e);
+        if (there) {
+          await go({ t: 'conflict', existing: there });
+          return j;
         }
         if (!(e instanceof HttpError && e.status === 404)) throw e;
         if (restarts >= 2) throw e; // (never loop on a server that keeps losing it)

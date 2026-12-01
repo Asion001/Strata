@@ -226,13 +226,18 @@ export class Transfer {
       }
     }
     // (Only when nothing was left behind, and nothing came in meanwhile: the
-    // server checks it is empty as it deletes. A folder left over is only
-    // untidy: no failure.)
+    // server checks it is empty as it deletes.)
     if (whole && !this.copy) {
       try {
         await this.call('POST', '/api/files/delete', { paths: [from], if_empty: true });
-      } catch {
-        // (Left over: all the same, all of it went.)
+      } catch (err) {
+        // (Something there the listing didn't show, or put there meanwhile:
+        // it stays, said so.)
+        if (err instanceof ApiError && err.status === 409) {
+          this.errors.push(`${from}: ${message(err)}`);
+          whole = false;
+        }
+        // (Otherwise only an empty folder left over: all of it went.)
       }
     }
     return { whole, any };

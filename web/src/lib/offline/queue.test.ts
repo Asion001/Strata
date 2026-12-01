@@ -380,6 +380,19 @@ describe('a taken name', () => {
     await expect(q.run(l, deps({ fetch: h }))).rejects.toBeInstanceOf(q.Offline);
     expect((await q.load(l.id))!.unsure).toBe(true);
     srv.fail = null;
+    // (Unanswered, then "taken": what is there may be itself.)
+    let first = true;
+    const m = (async (u: string, i: RequestInit) => {
+      if (u.endsWith('/commit') && first) {
+        first = false;
+        srv.taken = 'commit';
+        throw new TypeError('network');
+      }
+      return srv.fetch(u, i);
+    }) as unknown as typeof fetch;
+    const o = await q.run(await fresh(), deps({ fetch: m, online: () => true }));
+    expect(o).toMatchObject({ state: 'decide', maybeSaved: true });
+    srv.taken = null;
   });
 
   it('lost at its commit, then its session too: a name taken now may be itself', () => {
@@ -392,16 +405,19 @@ describe('a taken name', () => {
     const g = q.step(c, { t: 'gone' });
     expect(g).toMatchObject({ state: 'uploading', session: null, maybeSaved: true, unsure: undefined });
     // (A commit refused went nowhere either.)
-    expect(q.step(c, { t: 'conflict', existing: { is_dir: false } }).unsure).toBeUndefined();
+    expect(q.step(c, { t: 'conflict', existing: { is_dir: false } })).toMatchObject({ unsure: undefined, maybeSaved: true });
+    expect(q.step(sure, { t: 'conflict', existing: { is_dir: false } }).maybeSaved).toBeUndefined();
     // (Not from a session lost while sending.)
     expect(q.step(job({ state: 'uploading', session: 's1' }), { t: 'gone' }).maybeSaved).toBeUndefined();
     // "Keep both" is asked again (saving it twice would be two copies); Replace stays.
     expect(q.step({ ...c, conflict: 'rename' }, { t: 'gone' }).conflict).toBeUndefined();
     expect(q.step({ ...c, conflict: 'replace' }, { t: 'gone' }).conflict).toBe('replace');
-    // An answer, or a retry, is past it.
+    // An answer is past it; a retry is not (nor one failed while unsure).
     const d = q.step({ ...g, state: 'decide' }, { t: 'resolve', choice: 'replace' });
     expect(d.maybeSaved).toBeUndefined();
-    expect(q.step({ ...g, state: 'failed' }, { t: 'retry' }).maybeSaved).toBeUndefined();
+    expect(q.step({ ...g, state: 'failed' }, { t: 'retry' }).maybeSaved).toBe(true);
+    expect(q.step({ ...c, state: 'failed' }, { t: 'retry' })).toMatchObject({ maybeSaved: true, unsure: undefined });
+    expect(q.step({ ...sure, state: 'failed' }, { t: 'retry' }).maybeSaved).toBeUndefined();
   });
 
   it('waits for a decision at create, before any byte is sent', async () => {

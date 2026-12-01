@@ -284,7 +284,8 @@ describe('merging a folder into one of its name', () => {
       return t.call(m, url, body);
     }) as Call;
     const r = await new Transfer(call, new Batch(answers({ action: 'replace', all: true }, { action: 'replace', all: true }, { action: 'replace', all: true }).ask), false).all([entry(t, 'a/d')], 'a', 'b');
-    expect(r).toMatchObject({ done: ['d'], partial: [] });
+    // (Said so: not all of it moved.)
+    expect(r).toMatchObject({ done: ['d'], partial: ['d'] });
     expect(t.dump()).toMatchObject({ 'a/d/late': 'l', 'b/d/same': 'new' });
   });
 
