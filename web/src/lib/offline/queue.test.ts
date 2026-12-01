@@ -338,6 +338,20 @@ describe('a taken name', () => {
     expect(srv.puts.length).toBe(new Set(chunks.map((c) => c.hash)).size);
   });
 
+  it('taken at its commit, it needs no bytes to go on (only the commit is left)', async () => {
+    srv.taken = 'commit';
+    const j = await q.run(await fresh(), deps());
+    // (The same job, its bytes gone: a reload of a page that held them.)
+    await q.save({ ...j, id: 'nobytes', created: Date.now() - q.PENDING_GRACE - 1 });
+    const loaded = (await q.load('nobytes'))!;
+    expect(loaded).toMatchObject({ state: 'decide', session: 's1' });
+    const r = q.step(loaded, { t: 'resolve', choice: 'replace' });
+    expect(r.state).toBe('committing');
+    await q.update(r);
+    expect((await q.run((await q.load('nobytes'))!, deps())).state).toBe('done');
+    expect(srv.modes.at(-1)).toBe('replace');
+  });
+
   it('only an upload in flight can wait, only a waiting one be answered; it can be cancelled', () => {
     const there = { is_dir: false };
     const queued = job();

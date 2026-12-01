@@ -148,6 +148,9 @@ function changed(j: Job) {
   const i = uploads.jobs.findIndex((x) => x.id === j.id);
   if (i >= 0) uploads.jobs[i] = j;
   else uploads.jobs.push(j);
+  if (open?.id === j.id && j.state !== 'decide') open.ctl.abort();
+  // ("Apply to all" lasts while these uploads go on.)
+  if (!uploads.jobs.some(isActive)) sticky = null;
   // (Asked when it comes to that, in a tab the user is looking at.)
   if (j.state === 'decide' && typeof document !== 'undefined' && document.visibilityState === 'visible') void askAboutUploads();
 }
@@ -359,47 +362,65 @@ export async function resolveUpload(id: string, choice: 'replace' | 'rename' | '
   return true;
 }
 
-/** Uploads waiting for a decision are asked about, one dialog at a time;
- *  "apply to all" answers the others waiting then. Closing the dialog
- *  leaves those waiting in the uploads panel, not asked about again. */
+/** Uploads waiting for a decision are asked about, one dialog at a time.
+ *  "Apply to all" answers the rest while these uploads go on, the ones
+ *  found taken later too. Closing the dialog leaves those waiting in the
+ *  uploads panel, not asked about again. */
 let asking = false;
 const dismissed = new Set<string>();
+let sticky: 'replace' | 'rename' | 'skip' | null = null;
+/** The dialog open now: withdrawn when its upload is answered elsewhere. */
+let open: { id: string; ctl: AbortController } | null = null;
 async function askAboutUploads() {
   if (asking) return;
   asking = true;
   try {
-    const { conflictDialog } = await import('$lib/dialogs.svelte');
-    const asked = new Set<string>();
+    const { conflictDialog, withdrawn } = await import('$lib/dialogs.svelte');
     for (;;) {
-      const waiting = uploads.jobs.filter((j) => j.state === 'decide' && !asked.has(j.id) && !dismissed.has(j.id));
+      const waiting = uploads.jobs.filter((j) => j.state === 'decide' && !dismissed.has(j.id));
       const j = waiting[0];
       if (!j) break;
-      asked.add(j.id);
-      const name = j.path.slice(j.path.lastIndexOf('/') + 1);
-      const c = await conflictDialog({
-        title: `A ${j.existing?.is_dir ? 'folder' : 'file'} named “${name}” is already there`,
-        name,
-        existing: j.existing ?? { is_dir: false },
-        incoming: { is_dir: false, size: j.size, mtime: new Date(j.lastModified).toISOString() },
-        remaining: waiting.length - 1
-      });
-      // Closed: they wait in the uploads panel.
-      if (!c) {
-        for (const w of waiting) dismissed.add(w.id);
-        break;
-      }
-      const these = c.all ? waiting : [j];
-      for (const w of these) {
-        asked.add(w.id);
-        // (A folder can't be replaced by a file: that one keeps both.)
-        const choice = c.action === 'replace' && w.existing?.is_dir ? 'rename' : c.action;
-        // (One that can't be answered now stays in the panel; the rest go on.)
-        try {
-          await resolveUpload(w.id, choice);
-        } catch (e) {
-          const { toast } = await import('$lib/toast.svelte');
-          toast(`Couldn't go on with “${w.path}”: ${e instanceof Error ? e.message : e}`, 'error');
+      let action = sticky;
+      if (!action) {
+        const name = j.path.slice(j.path.lastIndexOf('/') + 1);
+        const ctl = new AbortController();
+        open = { id: j.id, ctl };
+        const before = withdrawn.all;
+        const c = await conflictDialog({
+          title: `A ${j.existing?.is_dir ? 'folder' : 'file'} named “${name}” is already there`,
+          name,
+          existing: j.existing ?? { is_dir: false },
+          incoming: { is_dir: false, size: j.size, mtime: new Date(j.lastModified).toISOString() },
+          // (Uploads still going may find their names taken too.)
+          remaining: uploads.jobs.filter((x) => x.id !== j.id && (x.state === 'decide' || movesOn(x))).length,
+          rest: 'Apply to the other uploads whose names are taken',
+          signal: ctl.signal
+        });
+        open = null;
+        if (!c) {
+          // Answered elsewhere (the panel, another tab): the next one.
+          if (ctl.signal.aborted) continue;
+          // Withdrawn by leaving the page: asked again on the next one.
+          if (withdrawn.all !== before) {
+            setTimeout(() => void askAboutUploads(), 0);
+            break;
+          }
+          // Closed: they wait in the uploads panel.
+          for (const w of waiting) dismissed.add(w.id);
+          break;
         }
+        action = c.action;
+        if (c.all) sticky = action;
+      }
+      // (A folder can't be replaced by a file: that one keeps both.)
+      const choice = action === 'replace' && j.existing?.is_dir ? 'rename' : action;
+      // (One that can't be answered now stays in the panel; the rest go on.)
+      try {
+        if (!(await resolveUpload(j.id, choice))) dismissed.add(j.id);
+      } catch (e) {
+        dismissed.add(j.id);
+        const { toast } = await import('$lib/toast.svelte');
+        toast(`Couldn't go on with “${j.path}”: ${e instanceof Error ? e.message : e}`, 'error');
       }
     }
   } finally {

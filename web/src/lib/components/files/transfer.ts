@@ -70,6 +70,10 @@ export class Batch {
   }
 }
 
+/** A merge where nothing went, with the error of what failed inside (its
+ *  path said). */
+class Inner extends Error {}
+
 /** What a batch did, by top-level name. */
 export type Tally = {
   done: string[];
@@ -151,7 +155,7 @@ export class Transfer {
           const last = this.errors.at(-1);
           if (this.errors.length > errors) {
             this.errors.length = errors;
-            throw new Error(last);
+            throw new Inner(last!);
           }
           return 'skipped';
         }
@@ -179,6 +183,7 @@ export class Transfer {
       // (A mount inside stays: mounts move on the Mounts page.)
       if (e.mount_id) {
         whole = false;
+        batch.passed(join(to, e.name));
         continue;
       }
       // (One that fails stays, and the others go on: what went already
@@ -188,7 +193,9 @@ export class Transfer {
         if (r === 'skipped' || r.partial) whole = false;
         if (r !== 'skipped') any = true;
       } catch (err) {
-        if (!(err instanceof Stopped)) this.errors.push(`${join(from, e.name)}: ${message(err)}`);
+        // (A folder inside that failed as a whole said where already.)
+        if (err instanceof Inner) this.errors.push(err.message);
+        else if (!(err instanceof Stopped)) this.errors.push(`${join(from, e.name)}: ${message(err)}`);
         whole = false;
       } finally {
         batch.passed(join(to, e.name));

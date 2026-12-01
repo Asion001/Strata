@@ -86,7 +86,8 @@ export function step(j: Job, e: Event): Job {
       return { ...j, state: 'decide', existing: e.existing };
     case 'resolve':
       if (j.state !== 'decide') return j;
-      return { ...j, state: 'queued', conflict: e.choice, existing: undefined };
+      // (Taken at its commit: only the commit is left, with no bytes needed.)
+      return { ...j, state: onlyCommitLeft(j) ? 'committing' : 'queued', conflict: e.choice, existing: undefined };
     case 'fail':
       if (!isActive(j) || j.state === 'decide') return j;
       return { ...j, state: 'failed', error: e.error };
@@ -185,6 +186,9 @@ async function bytesOf(id: string): Promise<Blob | 'pending' | null> {
   return 'pending';
 }
 
+/** Every chunk is on the server, in its session. */
+const onlyCommitLeft = (j: Job) => !!j.session && !!j.chunks && j.chunks.every((c) => setOf(j.sent).has(c.hash));
+
 export const GONE = 'The file is no longer available here; add it again.';
 
 const NONE = new Blob([]);
@@ -196,7 +200,7 @@ export const waiting = (j: Job) => j.blob === NONE && j.state !== 'committing';
 async function withBytes(j: Job, now = Date.now()): Promise<Job> {
   // (No reading for finished jobs, nor for one with only its commit left:
   // the server has every chunk.)
-  if (!isActive(j) || j.state === 'committing') return { ...j, blob: NONE };
+  if (!isActive(j) || j.state === 'committing' || (j.state === 'decide' && onlyCommitLeft(j))) return { ...j, blob: NONE };
   const blob = await bytesOf(j.id);
   if (blob instanceof Blob) return { ...j, blob };
   // Still being stored, or held in a tab's memory: it waits while that tab

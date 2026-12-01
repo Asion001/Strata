@@ -36,6 +36,8 @@ export type ConflictOpts = Common & {
   incoming: Side;
   /** Conflicts still to come in this batch (offers "apply to all"). */
   remaining?: number;
+  /** The "apply to all" label, when not "Apply to the other N conflicts". */
+  rest?: string;
 };
 /** Replace (Merge, for a folder onto a folder), keep both or skip; `all`:
  *  the same for the rest of the batch. */
@@ -128,8 +130,12 @@ export function cancelRequest(r: Request | undefined) {
 
 /** Cancels everything queued, e.g. after the page changed underneath. */
 export function cancelAllDialogs() {
+  withdrawn.all++;
   for (const r of [...dialogs.queue]) cancelRequest(r);
 }
+/** How many times every dialog was withdrawn (leaving the page): a cancel
+ *  then is not the user's answer. */
+export const withdrawn = { all: 0 };
 
 let nextId = 0;
 function push<T>(make: (done: (v: T) => void) => Omit<Request, 'id'>): Promise<T> {

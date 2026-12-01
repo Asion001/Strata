@@ -5,6 +5,9 @@
   import { isActive, movesOn, progress } from '$lib/offline/jobs';
   import { toast } from '$lib/toast.svelte';
 
+  const answer = (id: string, choice: 'replace' | 'rename') =>
+    resolveUpload(id, choice).catch((e) => toast(`Couldn't go on with this upload: ${e instanceof Error ? e.message : e}`, 'error'));
+
   // The last few, and every one waiting for an answer.
   const shown = $derived(uploads.jobs.filter((u, i) => u.state === 'decide' || i >= uploads.jobs.length - 6));
 </script>
@@ -24,8 +27,8 @@
           <!-- Cancel (above) skips it. -->
           <div class="flex flex-wrap items-center gap-1" data-testid="upload-decide">
             <span class="flex-1 text-muted-foreground">A {u.existing?.is_dir ? 'folder' : 'file'} with this name is already there.</span>
-            <Button variant="outline" size="sm" class="h-6 px-2" onclick={() => resolveUpload(u.id, 'rename')}>Keep both</Button>
-            {#if !u.existing?.is_dir}<Button variant="outline" size="sm" class="h-6 px-2" onclick={() => resolveUpload(u.id, 'replace')}>Replace</Button>{/if}
+            <Button variant="outline" size="sm" class="h-6 px-2" onclick={() => answer(u.id, 'rename')}>Keep both</Button>
+            {#if !u.existing?.is_dir}<Button variant="outline" size="sm" class="h-6 px-2" onclick={() => answer(u.id, 'replace')}>Replace</Button>{/if}
           </div>
         {/if}
         <progress max="1" value={progress(u)} class="h-1.5 w-full accent-primary"></progress>

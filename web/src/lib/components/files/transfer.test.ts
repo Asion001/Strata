@@ -245,6 +245,16 @@ describe('merging a folder into one of its name', () => {
     expect(r).toMatchObject({ done: [], skipped: ['d'], partial: [] });
   });
 
+  it('a folder inside where nothing went says its failure once, where it was', async () => {
+    const t = tree().add('b/d/sub/deep', 'old2');
+    t.broken.add('a/d/sub/deep');
+    const replace = { action: 'replace', all: false } as const;
+    const x = new Transfer(t.call, new Batch(answers(replace, replace, replace).ask), false);
+    const r = await x.all([entry(t, 'a/d')], 'a', 'b');
+    expect(r).toMatchObject({ done: ['d'], partial: ['d'] });
+    expect(x.errors).toEqual(["a/d/sub/deep: can't move a/d/sub/deep"]);
+  });
+
   it('cancelled deeper down after some of it went: merged in part, and the batch stops', async () => {
     const t = tree().add('a/e', 'e').add('b/e', 'old e');
     const replace = { action: 'replace', all: false } as const;

@@ -164,7 +164,7 @@
         {#if o.remaining}
           <label class="flex items-center gap-2 text-sm">
             <input type="checkbox" bind:checked={all} class="size-4 accent-primary" />
-            Apply to the other {o.remaining === 1 ? 'conflict' : `${o.remaining} conflicts`}
+            {o.rest ?? `Apply to the other ${o.remaining === 1 ? 'conflict' : `${o.remaining} conflicts`}`}
           </label>
         {/if}
         <div class="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
