@@ -12,7 +12,7 @@ use strata_storage::paths;
 
 use crate::auth::AuthUser;
 use crate::connections::check_access;
-use crate::error::{ApiError, ApiResult, bad, conflict};
+use crate::error::{ApiError, ApiResult, bad, conflict, conflict_as};
 use crate::journal::{self, Change};
 use crate::state::AppState;
 use crate::vfs;
@@ -226,10 +226,7 @@ pub async fn create(
     .bind(volume_id)
     .fetch_one(&mut *tx)
     .await
-    .map_err(|e| match ApiError::from(e) {
-        ApiError::Conflict(_) => conflict("something is already mounted there"),
-        e => e,
-    })?;
+    .map_err(|e| conflict_as("something is already mounted there")(ApiError::from(e)))?;
     tx.commit().await?;
     invalidate(&st, u.id);
     journal::record_user(
@@ -406,12 +403,9 @@ pub async fn delete(
     let (mut tx, _layout) = lock_layout(&st).await?;
     mounts_inside(&mut *tx, u.id, &m.path)
         .await
-        .map_err(|e| match e {
-            ApiError::Conflict(_) => {
-                conflict("other mounts live inside this one; remove them first")
-            }
-            e => e,
-        })?;
+        .map_err(conflict_as(
+            "other mounts live inside this one; remove them first",
+        ))?;
     let gone = sqlx::query("DELETE FROM mounts WHERE id = $1 AND owner_id = $2")
         .bind(id)
         .bind(u.id)

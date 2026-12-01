@@ -59,6 +59,15 @@ pub fn conflict(msg: impl Into<String>) -> ApiError {
     ApiError::Conflict(msg.into())
 }
 
+/// A conflict, said more precisely for the caller (`msg`); any other error
+/// as it is.
+pub fn conflict_as(msg: &'static str) -> impl Fn(ApiError) -> ApiError {
+    move |e| match e {
+        ApiError::Conflict(_) => conflict(msg),
+        e => e,
+    }
+}
+
 impl From<sqlx::Error> for ApiError {
     fn from(e: sqlx::Error) -> Self {
         match e {
@@ -199,6 +208,20 @@ impl IntoResponse for ApiError {
                 .into_response();
         }
         (status, Json(json!({ "error": msg }))).into_response()
+    }
+}
+
+#[cfg(test)]
+mod conflict_as_tests {
+    use super::*;
+
+    #[test]
+    fn only_conflicts_get_the_new_message() {
+        let f = conflict_as("already mounted");
+        assert!(
+            matches!(f(conflict("unique violation")), ApiError::Conflict(m) if m == "already mounted")
+        );
+        assert!(matches!(f(ApiError::NotFound), ApiError::NotFound));
     }
 }
 
