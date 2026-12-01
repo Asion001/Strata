@@ -2,6 +2,7 @@ import 'fake-indexeddb/auto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as q from './queue';
 import { tx, wipe } from './idb';
+import { movesOn } from './jobs';
 
 const chunks: q.Chunk[] = [
   { offset: 0, size: 4, hash: 'aa' },
@@ -310,6 +311,9 @@ describe('a taken name', () => {
     expect(srv.modes).toEqual(['fail']);
     // It keeps its bytes (it is not finished), but the queue passes it by.
     expect(q.isActive(j)).toBe(true);
+    // (Nor does the worker get asked to finish it: it can't answer.)
+    expect(movesOn(j)).toBe(false);
+    expect(movesOn({ ...j, state: 'queued' })).toBe(true);
     expect(await q.drain(1, deps())).toBe('done');
     expect(srv.modes).toEqual(['fail']);
     // Replace: on it goes, saying so at create and at commit.

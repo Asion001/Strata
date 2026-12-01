@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from '$lib/api';
 import type { Choice, ConflictOpts } from '$lib/dialogs.svelte';
-import { Batch, Stopped, Transfer, type Call } from './transfer';
+import { Batch, Stopped, Transfer, partly, type Call } from './transfer';
 
 type Node = { dir: true; kids: Map<string, Node> } | { dir: false; data: string };
 
@@ -55,6 +55,7 @@ class Tree {
       return { entries: [...n.kids].map(([name, k]) => ({ name, is_dir: k.dir, size: k.dir ? 0 : k.data.length, mtime: '2026-01-01T00:00:00Z', mount_id: name.startsWith('mnt') ? 1 : null })) };
     }
     if (url === '/api/files/delete') {
+      if (this.broken.has(`delete:${body.paths[0]}`)) throw new ApiError(503, 'busy');
       const [dir, name] = this.#parent(body.paths[0]);
       dir.kids.delete(name);
       return { results: [] };
@@ -221,6 +222,58 @@ describe('merging a folder into one of its name', () => {
     expect(t.dump()).toEqual({ 'a/d/sub/deep': 'n2', 'b/d/same': 'new', 'b/d/only-old': 'o', 'b/d/only-new': 'n', 'b/d/sub/deeper': 'o2', 'b/d/sub/deep': 'old2' });
   });
 
+  it('one inside that fails stays, the rest goes on, and the merge says so', async () => {
+    const t = tree();
+    t.broken.add('a/d/only-new');
+    const replace = { action: 'replace', all: false } as const;
+    const x = new Transfer(t.call, new Batch(answers(replace, replace, replace).ask), false);
+    const r = await x.all([entry(t, 'a/d')], 'a', 'b');
+    expect(r).toMatchObject({ done: ['d'], partial: ['d'], failed: [] });
+    expect(x.errors).toEqual(["a/d/only-new: can't move a/d/only-new"]);
+    expect(t.dump()).toMatchObject({ 'a/d/only-new': 'n', 'b/d/same': 'new', 'b/d/sub/deep': 'n2' });
+  });
+
+  it('nothing inside went: it failed, or was skipped, as a whole', async () => {
+    const small = () => new Tree().add('a/d/same', 'new').add('b/d/same', 'old');
+    const replace = { action: 'replace', all: false } as const;
+    let t = small();
+    t.broken.add('a/d/same');
+    let r = await run(t, answers(replace).ask, false, 'a', 'b', ['d']);
+    expect(r.failed).toEqual([{ name: 'd', error: "a/d/same: can't move a/d/same" }]);
+    t = small();
+    r = await run(t, answers(replace, { action: 'skip', all: false }).ask, false, 'a', 'b', ['d']);
+    expect(r).toMatchObject({ done: [], skipped: ['d'], partial: [] });
+  });
+
+  it('cancelled deeper down after some of it went: merged in part, and the batch stops', async () => {
+    const t = tree().add('a/e', 'e').add('b/e', 'old e');
+    const replace = { action: 'replace', all: false } as const;
+    const r = await run(t, answers(replace, replace, null).ask, false, 'a', 'b', ['d', 'e']);
+    expect(r).toMatchObject({ done: ['d'], partial: ['d'], skipped: ['e'] });
+    expect(t.dump()).toMatchObject({ 'a/d/sub/deep': 'n2', 'b/d/same': 'new', 'b/d/only-new': 'n', 'a/e': 'e', 'b/e': 'old e' });
+  });
+
+  it('a source folder that can\'t be removed after is only left over', async () => {
+    const t = tree();
+    t.broken.add('delete:a/d');
+    const r = await run(t, answers({ action: 'replace', all: true }).ask, false, 'a', 'b', ['d']);
+    expect(r).toMatchObject({ done: ['d'], partial: ['d'], failed: [] });
+    expect(t.dump()).toMatchObject({ 'a/d': '<dir>', 'b/d/same': 'new' });
+  });
+
+  it('something put in the source meanwhile keeps it', async () => {
+    const t = tree();
+    let lists = 0;
+    const call = (async (m: string, url: string, body?: unknown) => {
+      // (Its second listing, just before it would go.)
+      if (url.endsWith(`path=${encodeURIComponent('a/d')}`) && ++lists === 2) t.add('a/d/late', 'l');
+      return t.call(m, url, body);
+    }) as Call;
+    const r = await new Transfer(call, new Batch(answers({ action: 'replace', all: true }).ask), false).all([entry(t, 'a/d')], 'a', 'b');
+    expect(r).toMatchObject({ done: ['d'], partial: [] });
+    expect(t.dump()).toMatchObject({ 'a/d/late': 'l', 'b/d/same': 'new' });
+  });
+
   it('keeping both folders needs no merge', async () => {
     const t = tree();
     const { ask } = answers({ action: 'rename', all: false });
@@ -284,5 +337,12 @@ describe('one item', () => {
       throw new ApiError(409, 'something is mounted at the destination');
     });
     await expect(new Transfer(call, new Batch(answers().ask), false).one({ is_dir: false }, 'a', 'b')).rejects.toThrow('mounted');
+  });
+});
+
+describe('partly', () => {
+  it('says what stayed, and the last failure', () => {
+    expect(partly(['d'], [])).toBe('Merged “d” in part: what was skipped stayed where it was.');
+    expect(partly(['d', 'e'], ['a/d/x: busy'])).toBe('Merged “d”, “e” in part: what was skipped or failed stayed where it was. a/d/x: busy');
   });
 });

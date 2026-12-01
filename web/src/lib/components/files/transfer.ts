@@ -59,10 +59,16 @@ export type Tally = {
 };
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** Said after a merge that left some of it behind. */
+export const partly = (names: string[], errors: string[]) =>
+  `Merged ${names.map((n) => `“${n}”`).join(', ')} in part: what was skipped${errors.length ? ' or failed' : ''} stayed where it was.${errors.length ? ` ${errors.at(-1)}` : ''}`;
 const listing = async (call: Call, path: string): Promise<Entry[]> =>
   (await call<{ entries: Entry[] }>('GET', `/api/files/list?path=${encodeURIComponent(path)}`)).entries;
 
 export class Transfer {
+  /** What failed inside merged folders (path: error). */
+  errors: string[] = [];
   constructor(
     private call: Call,
     private batch: Batch,
@@ -110,7 +116,14 @@ export class Transfer {
       if (d === 'rename') return this.one(item, from, to, 'rename');
       if (item.is_dir && there.is_dir) {
         // (What it skipped stays where it was, with its folder.)
-        const whole = await this.#merge(from, to);
+        const errors = this.errors.length;
+        const { whole, any } = await this.#merge(from, to);
+        // (Nothing of it went: said as for a file.)
+        if (!whole && !any) {
+          if (this.batch.stopped) throw new Stopped();
+          if (this.errors.length > errors) throw new Error(this.errors.at(-1));
+          return 'skipped';
+        }
         return { path: to, renamed: false, partial: !whole };
       }
       return this.one(item, from, to, 'replace');
@@ -118,28 +131,45 @@ export class Transfer {
   }
 
   /** Put what is in folder `from` into folder `to`, asking per name taken.
-   *  A move removes `from` once it is empty. Whether all of it went. */
-  async #merge(from: string, to: string): Promise<boolean> {
+   *  A move removes `from` once it is empty. Whether all of it went, and
+   *  whether any of it did. */
+  async #merge(from: string, to: string): Promise<{ whole: boolean; any: boolean }> {
     const inside = await listing(this.call, from);
     await this.#countAhead(
       inside.map((e) => e.name),
       to
     );
     let whole = true;
+    let any = false;
     for (const e of inside) {
+      // (Cancelled: the rest stays where it is.)
+      if (this.batch.stopped) return { whole: false, any };
       // (A mount inside stays: mounts move on the Mounts page.)
       if (e.mount_id) {
         whole = false;
         continue;
       }
-      const r = await this.one(e, join(from, e.name), join(to, e.name));
-      if (r === 'skipped' || r.partial) whole = false;
+      // (One that fails stays, and the others go on: what went already
+      // can't be told apart from it.)
+      try {
+        const r = await this.one(e, join(from, e.name), join(to, e.name));
+        if (r === 'skipped' || r.partial) whole = false;
+        if (r !== 'skipped') any = true;
+      } catch (err) {
+        if (!(err instanceof Stopped)) this.errors.push(`${join(from, e.name)}: ${message(err)}`);
+        whole = false;
+      }
     }
-    // (Only when nothing was left behind, and nothing came in meanwhile.)
-    if (whole && !this.copy && !(await listing(this.call, from)).length) {
-      await this.call('POST', '/api/files/delete', { paths: [from] });
+    // (Only when nothing was left behind, and nothing came in meanwhile. A
+    // folder left over is only untidy: no failure.)
+    if (whole && !this.copy) {
+      try {
+        if (!(await listing(this.call, from)).length) await this.call('POST', '/api/files/delete', { paths: [from] });
+      } catch {
+        return { whole: false, any };
+      }
     }
-    return whole;
+    return { whole, any };
   }
 
   /** How many of `names` are taken in `dir` (best effort). */

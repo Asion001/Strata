@@ -176,12 +176,13 @@ export async function transferPicked(c: FilesController, copy: boolean) {
   });
   if (to === null) return;
   if (c.busy) return c.waitForBusy();
-  const { Batch, Transfer } = await import('./transfer');
+  const { Batch, Transfer, partly } = await import('./transfer');
   const o = outcome();
   c.busy = true;
   let t;
+  const x = new Transfer(api, new Batch(conflictDialog), copy);
   try {
-    t = await new Transfer(api, new Batch(conflictDialog), copy).all(items, dir, to);
+    t = await x.all(items, dir, to);
   } finally {
     c.busy = false;
   }
@@ -193,6 +194,6 @@ export async function transferPicked(c: FilesController, copy: boolean) {
   const kept = [...t.renamed.values()];
   const doneText = kept.length === 1 && o.done.length === 1 ? `${copy ? 'Copied' : 'Moved'} as “${kept[0].slice(kept[0].lastIndexOf('/') + 1)}”.` : undefined;
   if (!o.done.length && !o.failed.length && o.skipped.length) toast(`Nothing ${copy ? 'copied' : 'moved'}: skipped.`, 'info');
-  if (t.partial.length) toast(`Merged ${t.partial.map((n) => `“${n}”`).join(', ')}; what you skipped stayed where it was.`, 'info');
+  if (t.partial.length) toast(partly(t.partial, x.errors), x.errors.length ? 'error' : 'info');
   return finish(c, o, copy ? 'copy' : 'move', dir, true, undefined, doneText);
 }

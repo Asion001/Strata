@@ -19,18 +19,19 @@ export async function rename(c: FilesController, e: Entry) {
   c.menu = null;
   const dir = c.listedPath;
   const name = await promptDialog({ title: `Rename “${e.name}”`, label: 'New name', value: e.name, confirm: 'Rename' });
-  if (name && name !== e.name) void c.act(() => transfer(e, join(dir, e.name), join(dir, name), false));
+  if (name && name !== e.name) void c.act(() => transfer(e, join(dir, e.name), join(dir, name), false, 'Renamed'));
 }
 
 /** Move or copy one item, asking when its name is taken there. */
-async function transfer(e: Entry, from: string, to: string, copy: boolean) {
-  const { Batch, Stopped, Transfer } = await import('./transfer');
-  const r = await new Transfer(api, new Batch(conflictDialog), copy).one(e, from, to).catch((err) => {
+async function transfer(e: Entry, from: string, to: string, copy: boolean, verb = copy ? 'Copied' : 'Moved') {
+  const { Batch, Stopped, Transfer, partly } = await import('./transfer');
+  const x = new Transfer(api, new Batch(conflictDialog), copy);
+  const r = await x.one(e, from, to).catch((err) => {
     if (err instanceof Stopped) return 'skipped' as const;
     throw err;
   });
-  if (r !== 'skipped' && r.renamed) toast(`${copy ? 'Copied' : 'Moved'} as “${r.path.slice(r.path.lastIndexOf('/') + 1)}”.`, 'success');
-  if (r !== 'skipped' && r.partial) toast(`Merged “${e.name}”; what you skipped stayed where it was.`, 'info');
+  if (r !== 'skipped' && r.renamed) toast(`${verb} as “${r.path.slice(r.path.lastIndexOf('/') + 1)}”.`, 'success');
+  if (r !== 'skipped' && r.partial) toast(partly([e.name], x.errors), x.errors.length ? 'error' : 'info');
 }
 
 /** A copy beside it, as "name (2)". */

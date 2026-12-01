@@ -4,7 +4,7 @@
 
 // (The queue, the cache and the chunker load on first use, not with the app.)
 import { LAST_USER, META, SYNC_TAG, USER_KEY } from './keys';
-import { isActive, type Job } from './jobs';
+import { isActive, movesOn, type Job } from './jobs';
 import type { Deps } from './queue';
 import { ApiError, type User } from '../api';
 
@@ -264,6 +264,8 @@ async function refresh() {
   // (Finished elsewhere: let go of their bytes and owner locks here.)
   const queue = await Queue();
   for (const j of gone) await queue.remove(j.id).catch(() => {});
+  // (A name found taken while this tab was hidden is asked about now.)
+  if (uploads.jobs.some((j) => j.state === 'decide')) void askAboutUploads();
 }
 if (typeof document !== 'undefined')
   document.addEventListener('visibilitychange', () => {
@@ -299,7 +301,8 @@ export async function enqueue(user: number, items: { file: File; path: string }[
  *  goes away or offline with uploads left, so the worker finishes them
  *  without a tab. (While a tab is open, it runs the queue itself.) */
 async function askForSync() {
-  if (!uploads.jobs.some(isActive)) return;
+  // (Not for uploads waiting for an answer: the worker can't give it.)
+  if (!uploads.jobs.some(movesOn)) return;
   try {
     const reg = await navigator.serviceWorker?.ready;
     await (reg as ServiceWorkerRegistration & { sync?: { register(t: string): Promise<void> } })?.sync?.register(SYNC_TAG);
@@ -357,8 +360,10 @@ export async function resolveUpload(id: string, choice: 'replace' | 'rename' | '
 }
 
 /** Uploads waiting for a decision are asked about, one dialog at a time;
- *  "apply to all" answers the others waiting then. */
+ *  "apply to all" answers the others waiting then. Closing the dialog
+ *  leaves those waiting in the uploads panel, not asked about again. */
 let asking = false;
+const dismissed = new Set<string>();
 async function askAboutUploads() {
   if (asking) return;
   asking = true;
@@ -366,7 +371,7 @@ async function askAboutUploads() {
     const { conflictDialog } = await import('$lib/dialogs.svelte');
     const asked = new Set<string>();
     for (;;) {
-      const waiting = uploads.jobs.filter((j) => j.state === 'decide' && !asked.has(j.id));
+      const waiting = uploads.jobs.filter((j) => j.state === 'decide' && !asked.has(j.id) && !dismissed.has(j.id));
       const j = waiting[0];
       if (!j) break;
       asked.add(j.id);
@@ -379,7 +384,10 @@ async function askAboutUploads() {
         remaining: waiting.length - 1
       });
       // Closed: they wait in the uploads panel.
-      if (!c) break;
+      if (!c) {
+        for (const w of waiting) dismissed.add(w.id);
+        break;
+      }
       const these = c.all ? waiting : [j];
       for (const w of these) {
         asked.add(w.id);

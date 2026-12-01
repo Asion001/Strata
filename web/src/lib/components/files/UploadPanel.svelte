@@ -2,15 +2,18 @@
   import { bytes } from '$lib/format';
   import Button from '$lib/components/ui/button/button.svelte';
   import { cancelUpload, clearFinished, net, resolveUpload, retryUpload, uploads } from '$lib/offline/app.svelte';
-  import { isActive, progress } from '$lib/offline/jobs';
+  import { isActive, movesOn, progress } from '$lib/offline/jobs';
   import { toast } from '$lib/toast.svelte';
+
+  // The last few, and every one waiting for an answer.
+  const shown = $derived(uploads.jobs.filter((u, i) => u.state === 'decide' || i >= uploads.jobs.length - 6));
 </script>
 
 {#if uploads.jobs.length}
   <section aria-label="Uploads" class="uploads fixed right-4 z-20 grid max-h-[50vh] w-[min(380px,calc(100vw-2rem))] gap-2 overflow-auto rounded-xl border border-border bg-popover p-3 shadow-lg">
-    <div class="flex items-center"><b class="flex-1 text-sm">Uploads{#if !net.online && uploads.jobs.some(isActive)} <span class="font-normal text-muted-foreground">· waiting for the network</span>{/if}</b>
+    <div class="flex items-center"><b class="flex-1 text-sm">Uploads{#if !net.online && uploads.jobs.some(movesOn)} <span class="font-normal text-muted-foreground">· waiting for the network</span>{/if}</b>
       {#if uploads.jobs.some((u) => !isActive(u))}<Button variant="ghost" size="sm" onclick={clearFinished}>Clear</Button>{/if}</div>
-    {#each uploads.jobs.slice(-6) as u (u.id)}
+    {#each shown as u (u.id)}
       <div class="grid gap-1 text-sm" data-testid="upload">
         <div class="flex items-center gap-2"><span class="min-w-0 flex-1 truncate">{u.path}</span>
           <span class="text-muted-foreground">{u.state === 'failed' ? '' : u.state === 'decide' ? 'name taken' : u.state === 'done' ? (u.skipped ? `done, ${bytes(u.skipped)} deduped` : 'done') : u.state}</span>

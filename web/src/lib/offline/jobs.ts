@@ -38,6 +38,8 @@ export interface Job {
 /** Not finished (a job waiting for a decision too: it keeps its bytes). */
 export const ACTIVE: State[] = ['queued', 'hashing', 'uploading', 'committing', 'decide'];
 export const isActive = (j: Job) => ACTIVE.includes(j.state);
+/** Active and not waiting for the user: it goes on by itself. */
+export const movesOn = (j: Job) => isActive(j) && j.state !== 'decide';
 
 /** Bytes of the job's chunks the server has. */
 export function doneBytes(j: Job): number {
