@@ -149,8 +149,6 @@ function changed(j: Job) {
   if (i >= 0) uploads.jobs[i] = j;
   else uploads.jobs.push(j);
   if (open?.id === j.id && j.state !== 'decide') open.ctl.abort();
-  // ("Apply to all" lasts while these uploads go on.)
-  if (!uploads.jobs.some(isActive)) sticky = null;
   // (Asked when it comes to that, in a tab the user is looking at.)
   if (j.state === 'decide' && typeof document !== 'undefined' && document.visibilityState === 'visible') void askAboutUploads();
 }
@@ -223,6 +221,9 @@ export async function startQueue(user: number, done: (j: Job) => void) {
   if (queueUser !== null && queueUser !== user) {
     // (The new user first, so nothing that ends meanwhile pumps the old.)
     queueUser = user;
+    // (Their answers aren't the new user's.)
+    sticky = null;
+    dismissed.clear();
     again = false;
     drainStop?.abort();
     clearTimeout(retryTimer);
@@ -267,7 +268,9 @@ async function refresh() {
   // (Finished elsewhere: let go of their bytes and owner locks here.)
   const queue = await Queue();
   for (const j of gone) await queue.remove(j.id).catch(() => {});
-  // (A name found taken while this tab was hidden is asked about now.)
+  // (Answered elsewhere meanwhile: its dialog goes. A name found taken
+  // while this tab was hidden is asked about now.)
+  if (open && uploads.jobs.find((j) => j.id === open!.id)?.state !== 'decide') open.ctl.abort();
   if (uploads.jobs.some((j) => j.state === 'decide')) void askAboutUploads();
 }
 if (typeof document !== 'undefined')
@@ -368,7 +371,9 @@ export async function resolveUpload(id: string, choice: 'replace' | 'rename' | '
  *  uploads panel, not asked about again. */
 let asking = false;
 const dismissed = new Set<string>();
-let sticky: 'replace' | 'rename' | 'skip' | null = null;
+/** "Apply to all": the answer, and the uploads it covers (those there when
+ *  it was given: a file added later is asked about). */
+let sticky: { action: 'replace' | 'rename' | 'skip'; jobs: Set<string> } | null = null;
 /** The dialog open now: withdrawn when its upload is answered elsewhere. */
 let open: { id: string; ctl: AbortController } | null = null;
 async function askAboutUploads() {
@@ -380,7 +385,7 @@ async function askAboutUploads() {
       const waiting = uploads.jobs.filter((j) => j.state === 'decide' && !dismissed.has(j.id));
       const j = waiting[0];
       if (!j) break;
-      let action = sticky;
+      let action = sticky?.jobs.has(j.id) ? sticky.action : null;
       if (!action) {
         const name = j.path.slice(j.path.lastIndexOf('/') + 1);
         const ctl = new AbortController();
@@ -410,7 +415,7 @@ async function askAboutUploads() {
           break;
         }
         action = c.action;
-        if (c.all) sticky = action;
+        if (c.all) sticky = { action, jobs: new Set(uploads.jobs.filter(isActive).map((x) => x.id)) };
       }
       // (A folder can't be replaced by a file: that one keeps both.)
       const choice = action === 'replace' && j.existing?.is_dir ? 'rename' : action;

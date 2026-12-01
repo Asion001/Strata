@@ -186,7 +186,8 @@ export async function transferPicked(c: FilesController, copy: boolean) {
   } finally {
     c.busy = false;
   }
-  o.done = items.filter((e) => t.done.includes(e.name));
+  // (Merged in part: said on its own, below.)
+  o.done = items.filter((e) => t.done.includes(e.name) && !t.partial.includes(e.name));
   o.skipped = t.skipped;
   o.failed = t.failed.map((f) => f.name);
   o.lastError = t.failed.at(-1)?.error ?? '';

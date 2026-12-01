@@ -301,8 +301,13 @@ describe('merging a folder into one of its name', () => {
   it('a folder never merges into itself (a rename to inside it)', async () => {
     const t = new Tree().add('x/a.txt', 'a').add('x/sub/b.txt', 'b');
     const x = new Transfer(t.call, new Batch(answers({ action: 'replace', all: false }).ask), false);
-    await expect(x.one({ is_dir: true }, 'x', 'x/sub')).rejects.toThrow('inside itself');
+    await expect(x.one({ is_dir: true }, 'x', 'x/sub')).rejects.toThrow('inside it');
     expect(t.dump()).toEqual({ 'x/a.txt': 'a', 'x/sub/b.txt': 'b' });
+    // (Nor into the folder it is in.)
+    const u = new Tree().add('a/a/a/x.txt', 'x');
+    const y = new Transfer(u.call, new Batch(answers({ action: 'replace', all: false }).ask), false);
+    await expect(y.one({ is_dir: true }, 'a/a', 'a')).rejects.toThrow('inside');
+    expect(u.dump()).toEqual({ 'a/a/a/x.txt': 'x' });
   });
 
   it('the count goes down for one that failed before it was asked about', async () => {

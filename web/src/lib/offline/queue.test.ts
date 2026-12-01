@@ -156,6 +156,8 @@ describe('state machine', () => {
     const r = q.step(f, { t: 'retry' });
     expect(r).toMatchObject({ state: 'queued', error: undefined, session: null, sent: [], skipped: 0 });
     expect(q.step(r, { t: 'retry' })).toBe(r);
+    // (An answer about a taken name is asked again: what is there may be new.)
+    expect(q.step({ ...f, conflict: 'replace' }, { t: 'retry' }).conflict).toBeUndefined();
     expect(q.step(f, { t: 'cancel' }).state).toBe('cancelled');
     const done = job({ state: 'done' });
     expect(q.step(done, { t: 'cancel' })).toBe(done);

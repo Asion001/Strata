@@ -145,7 +145,8 @@ export class Transfer {
       if (d === 'rename') return this.one(item, from, to, 'rename', batch);
       if (item.is_dir && there.is_dir) {
         // (Never into itself, as a rename to "x/sub" would.)
-        if (to.startsWith(`${from}/`)) throw new Error('A folder can’t go inside itself.');
+        // (Nor into one it is inside: the two would be the same tree.)
+        if (to.startsWith(`${from}/`) || from.startsWith(`${to}/`)) throw new Error('A folder can’t be merged with one it is inside, or that is inside it.');
         // (What it skipped stays where it was, with its folder.)
         const errors = this.errors.length;
         const { whole, any } = await this.#merge(from, to, batch.inner());

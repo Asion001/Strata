@@ -94,7 +94,8 @@ export function step(j: Job, e: Event): Job {
     case 'retry':
       if (j.state !== 'failed') return j;
       // A new session (the old one may be what failed: a changed folder).
-      return { ...j, state: 'queued', error: undefined, session: null, sent: [], skipped: 0 };
+      // A taken name is asked about again: what is there may be new.
+      return { ...j, state: 'queued', error: undefined, session: null, sent: [], skipped: 0, conflict: undefined };
     case 'cancel':
       if (!isActive(j) && j.state !== 'failed') return j;
       return { ...j, state: 'cancelled' };
