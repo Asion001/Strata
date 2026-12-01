@@ -262,6 +262,7 @@ async function refresh() {
   }
   const byId = new Map(stored.map((j) => [j.id, j]));
   const wasActive = new Set(uploads.jobs.filter(isActive).map((j) => j.id));
+  const wasDeciding = new Set(uploads.jobs.filter((j) => j.state === 'decide').map((j) => j.id));
   const gone = uploads.jobs.filter((j) => isActive(j) && !byId.has(j.id));
   // The stored state wins (another context may have moved it on or failed it).
   uploads.jobs = uploads.jobs.filter((j) => !gone.includes(j)).map((j) => {
@@ -270,6 +271,13 @@ async function refresh() {
   });
   // (Only what changed refreshes the folder.)
   const ended = uploads.jobs.filter((j) => !isActive(j) && byId.has(j.id) && wasActive.has(j.id));
+  // (Out of `decide` elsewhere: if it comes back there, it is asked afresh.)
+  for (const j of uploads.jobs) {
+    if (j.state !== 'decide' && wasDeciding.has(j.id)) {
+      dismissed.delete(j.id);
+      sticky?.jobs.delete(j.id);
+    }
+  }
   for (const j of [...gone, ...ended]) onDone?.(j);
   // (Finished elsewhere: let go of their bytes and owner locks here.)
   const queue = await Queue();
@@ -405,6 +413,8 @@ async function askAboutUploads() {
         const before = withdrawn.all;
         const c = await conflictDialog({
           title: `A ${j.existing?.is_dir ? 'folder' : 'file'} named “${name}” is already there`,
+          // (Its commit may have gone through before the connection dropped.)
+          body: j.maybeSaved && !j.existing?.is_dir && j.existing?.size === j.size ? 'It may be this same upload, saved before the connection dropped. Replace saves it again; Skip leaves it as it is.' : undefined,
           name,
           existing: j.existing ?? { is_dir: false },
           incoming: { is_dir: false, size: j.size, mtime: new Date(j.lastModified).toISOString() },
@@ -422,8 +432,9 @@ async function askAboutUploads() {
             setTimeout(() => void askAboutUploads(), 0);
             break;
           }
-          // Closed: they wait in the uploads panel.
-          for (const w of waiting) dismissed.add(w.id);
+          // Closed: they wait in the uploads panel (those found taken while
+          // it was open too).
+          for (const w of uploads.jobs) if (w.state === 'decide') dismissed.add(w.id);
           break;
         }
         action = c.action;

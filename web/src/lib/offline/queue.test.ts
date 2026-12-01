@@ -308,6 +308,14 @@ describe('runner', () => {
 });
 
 describe('a taken name', () => {
+  it('lost at its commit, then its session too: a name taken now may be itself', () => {
+    const c = job({ state: 'committing', session: 's1' });
+    const g = q.step(c, { t: 'gone' });
+    expect(g).toMatchObject({ state: 'uploading', session: null, maybeSaved: true });
+    // (Not from a session lost while sending.)
+    expect(q.step(job({ state: 'uploading', session: 's1' }), { t: 'gone' }).maybeSaved).toBe(false);
+  });
+
   it('waits for a decision at create, before any byte is sent', async () => {
     srv.taken = 'create';
     const j = await q.run(await fresh(), deps());

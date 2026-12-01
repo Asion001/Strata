@@ -79,7 +79,8 @@ export function step(j: Job, e: Event): Job {
       if (j.state !== 'uploading' && j.state !== 'committing') return j;
       // Start over with a new session (the chunks stay hashed). Committing
       // the same bytes again is harmless; guessing "it went through" isn't.
-      return { ...j, state: 'uploading', session: null, sent: [], skipped: 0 };
+      // (Lost at its commit: if its name is taken now, that may be itself.)
+      return { ...j, state: 'uploading', session: null, sent: [], skipped: 0, maybeSaved: j.maybeSaved || j.state === 'committing' };
     case 'conflict':
       if (j.state !== 'uploading' && j.state !== 'committing') return j;
       // (Its session and chunks stay: an answer goes on from there.)

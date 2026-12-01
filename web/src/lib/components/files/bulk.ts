@@ -175,8 +175,9 @@ export async function transferPicked(c: FilesController, copy: boolean) {
     exclude: items.filter((e) => e.is_dir).map((e) => join(dir, e.name))
   });
   if (to === null) return;
-  if (c.busy) return c.waitForBusy();
+  // (Loaded first: no other action starts between the check and the start.)
   const { Batch, Transfer, partly } = await import('./transfer');
+  if (c.busy) return c.waitForBusy();
   const o = outcome();
   c.busy = true;
   let t;

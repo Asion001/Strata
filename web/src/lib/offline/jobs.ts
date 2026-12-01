@@ -33,6 +33,9 @@ export interface Job {
   conflict?: 'replace' | 'rename';
   /** In `decide`: what is there. */
   existing?: { is_dir: boolean; size?: number | null; mtime?: string | null };
+  /** Its commit was sent, but the answer was lost (and then the session):
+   *  what is there now may be this very upload. */
+  maybeSaved?: boolean;
 }
 
 /** Not finished (a job waiting for a decision too: it keeps its bytes). */
