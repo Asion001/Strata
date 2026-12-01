@@ -409,6 +409,18 @@ describe('a taken name', () => {
     expect(srv.modes.at(-1)).toBe('replace');
   });
 
+  it('an answer is taken once, by the job\'s own user, while it still waits', async () => {
+    srv.taken = 'create';
+    const j = await q.run(await fresh(), deps());
+    expect((await q.answer(j.id, 2, 'replace')).ok).toBe(false);
+    const a = await q.answer(j.id, 1, 'rename');
+    expect(a).toMatchObject({ ok: true, job: { state: 'queued', conflict: 'rename' } });
+    expect(a.job!.blob.size).toBe(14); // (with its bytes)
+    // (A second answer, from another tab, finds it answered.)
+    expect(await q.answer(j.id, 1, 'replace')).toMatchObject({ ok: false, job: { conflict: 'rename' } });
+    expect(await q.answer('nope', 1, 'replace')).toEqual({ job: undefined, ok: false });
+  });
+
   it('only an upload in flight can wait, only a waiting one be answered; it can be cancelled', () => {
     const there = { is_dir: false };
     const queued = job();

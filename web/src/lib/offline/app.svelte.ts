@@ -367,19 +367,16 @@ export async function retryUpload(id: string): Promise<boolean> {
 export async function resolveUpload(id: string, choice: 'replace' | 'rename' | 'skip'): Promise<boolean> {
   if (choice === 'skip') return cancelUpload(id);
   const queue = await Queue();
-  const j = await queue.load(id);
-  if (!j || j.state !== 'decide' || j.user !== queueUser) {
-    // (Moved on or gone meanwhile, e.g. failed for its lost bytes: shown so.)
-    if (j) changed(j);
+  if (queueUser === null) return false;
+  const { job, ok } = await queue.answer(id, queueUser, choice);
+  if (!ok) {
+    // (Moved on or gone meanwhile, e.g. answered in another tab, or failed
+    // for its lost bytes: shown so.)
+    if (job) changed(job);
     else uploads.jobs = uploads.jobs.filter((x) => x.id !== id);
     return false;
   }
-  const n = queue.step(j, { t: 'resolve', choice });
-  if (!(await queue.update(n))) {
-    uploads.jobs = uploads.jobs.filter((x) => x.id !== id);
-    return false;
-  }
-  changed(n);
+  changed(job!);
   pump();
   return true;
 }
@@ -419,7 +416,7 @@ async function askAboutUploads() {
           existing: j.existing ?? { is_dir: false },
           incoming: { is_dir: false, size: j.size, mtime: new Date(j.lastModified).toISOString() },
           // (Uploads still going may find their names taken too.)
-          remaining: uploads.jobs.filter((x) => x.id !== j.id && (x.state === 'decide' || movesOn(x))).length,
+          remaining: uploads.jobs.filter((x) => x.id !== j.id && x.user === queueUser && ((x.state === 'decide' && !dismissed.has(x.id)) || movesOn(x))).length,
           rest: 'Apply to the other uploads whose names are taken',
           stop: 'Later',
           signal: ctl.signal
@@ -435,7 +432,7 @@ async function askAboutUploads() {
           }
           // Later: they wait in the uploads panel (those found taken while
           // it was open too), said so.
-          const later = uploads.jobs.filter((w) => w.state === 'decide');
+          const later = uploads.jobs.filter((w) => w.state === 'decide' && w.user === queueUser);
           for (const w of later) dismissed.add(w.id);
           if (later.length > 1) {
             const { toast } = await import('$lib/toast.svelte');

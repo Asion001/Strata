@@ -181,7 +181,8 @@ export async function transferPicked(c: FilesController, copy: boolean) {
   const o = outcome();
   c.busy = true;
   let t;
-  const x = new Transfer(api, new Batch(conflictDialog), copy);
+  const batch = new Batch(conflictDialog);
+  const x = new Transfer(api, batch, copy);
   try {
     t = await x.all(items, dir, to);
   } finally {
@@ -200,7 +201,7 @@ export async function transferPicked(c: FilesController, copy: boolean) {
     : o.done.length === 1
       ? `${copy ? 'Copied' : 'Moved'} as ${kept[0]}.`
       : `${names(o.done)} ${copy ? 'copied' : 'moved'}; kept both as ${kept.join(', ')}.`;
-  if (!o.done.length && !o.failed.length && !t.partial.length && t.skipped.length) toast(`Nothing ${copy ? 'copied' : 'moved'}: skipped.`, 'info');
+  if (!o.done.length && !o.failed.length && !t.partial.length && t.skipped.length) toast(`${batch.stopped ? 'Stopped' : 'Skipped'}: nothing ${copy ? 'copied' : 'moved'}.`, 'info');
   if (t.partial.length) toast(partly(t.partial, x.errors), x.errors.length ? 'error' : 'info');
   return finish(c, o, copy ? 'copy' : 'move', dir, true, undefined, doneText);
 }

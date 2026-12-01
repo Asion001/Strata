@@ -61,7 +61,7 @@ export function step(j: Job, e: Event): Job {
       const have = [...new Set(j.chunks.map((c) => c.hash).filter((h) => !missing.has(h)))];
       const sent = setOf(j.sent);
       const skipped = j.chunks.filter((c) => !missing.has(c.hash) && !sent.has(c.hash)).reduce((a, c) => a + c.size, 0);
-      return { ...j, session: e.id, sent: have, skipped: j.session === e.id ? j.skipped : skipped };
+      return { ...j, session: e.id, sent: have, skipped: j.session === e.id ? j.skipped : skipped, unsure: j.session === e.id ? j.unsure : undefined };
     }
     case 'sent':
       if (j.state !== 'uploading' || !j.chunks || setOf(j.sent).has(e.hash) || !setOf(j.chunks).has(e.hash)) return j;
@@ -105,7 +105,7 @@ export function step(j: Job, e: Event): Job {
       if (j.state !== 'failed') return j;
       // A new session (the old one may be what failed: a changed folder).
       // A taken name is asked about again: what is there may be new.
-      return { ...j, state: 'queued', error: undefined, session: null, sent: [], skipped: 0, conflict: undefined, maybeSaved: undefined };
+      return { ...j, state: 'queued', error: undefined, session: null, sent: [], skipped: 0, conflict: undefined, maybeSaved: undefined, unsure: undefined };
     case 'cancel':
       if (!isActive(j) && j.state !== 'failed') return j;
       return { ...j, state: 'cancelled' };
@@ -312,6 +312,32 @@ export async function remove(id: string) {
   await tx('jobs', 'readwrite', (s) => void s.delete(id));
   await tx('blobs', 'readwrite', (s) => void s.delete(id));
 }
+/** The answer to a taken name, written only while the stored job is
+ *  `user`'s and still waits for one: checked and written in one
+ *  transaction, so two tabs can't both answer. The job as it is now. */
+export async function answer(id: string, user: number, choice: 'replace' | 'rename'): Promise<{ job: Job | undefined; ok: boolean }> {
+  const m = await memory();
+  let cur: Job | undefined;
+  let ok = false;
+  const go = (j: Job | undefined) => {
+    cur = j;
+    ok = j?.state === 'decide' && j.user === user;
+    if (ok) cur = step(j!, { t: 'resolve', choice });
+    return ok;
+  };
+  if (m) {
+    if (go(m.get(id))) m.set(id, cur!);
+  } else {
+    await tx('jobs', 'readwrite', (s) => {
+      const g = s.get(id);
+      g.onsuccess = () => {
+        if (go(g.result)) s.put({ ...cur!, blob: undefined });
+      };
+    });
+  }
+  return { job: cur && (await withBytes(cur)), ok };
+}
+
 /** Is the job still queued (without reading its bytes)? */
 export async function exists(id: string): Promise<boolean> {
   const m = await memory();
@@ -362,6 +388,7 @@ export interface Deps {
 
 /** The network went away: stop, keep the job as it is, resume later. */
 export class Offline extends Error {}
+const SIGNED_OUT = 'signed out';
 
 class HttpError extends Error {
   constructor(
@@ -408,7 +435,7 @@ async function call(d: Deps, url: string, init: RequestInit = {}): Promise<Respo
       const own = (r.headers.get('content-type') ?? '').includes('application/json');
       if (UNREACHABLE.has(r.status) && !own) throw new Offline(`HTTP ${r.status}`);
       // Signed out meanwhile (the session expired): wait for a sign-in.
-      if (r.status === 401) throw new Offline('signed out');
+      if (r.status === 401) throw new Offline(SIGNED_OUT);
       const b = ((await r.json().catch(() => null)) ?? {}) as { error?: string; code?: string; details?: Job['existing'] };
       throw new HttpError(r.status, b.error ?? `HTTP ${r.status}`, b.code, b.details ?? undefined);
     }
@@ -566,8 +593,9 @@ export async function run(job: Job, d: Deps, signal?: AbortSignal, restarts = 0)
           return j;
         }
         if (!(e instanceof HttpError && e.status === 404)) {
-          // (No answer: it may have gone through. Kept, even when stopped.)
-          if (!(e instanceof HttpError)) {
+          // (No answer: it may have gone through. Kept, even when stopped.
+          // Not for a sign-in asked for: that one went nowhere.)
+          if (!(e instanceof HttpError) && !(e instanceof Offline && e.message === SIGNED_OUT)) {
             const n = step(j, { t: 'unsure' });
             if (n !== j && (await update(n))) j = n;
           }
@@ -605,7 +633,8 @@ export async function drain(user: number, d: Deps, stop?: AbortSignal): Promise<
   const work = async (): Promise<'done' | 'offline'> => {
     for (const j of await jobs(user)) {
       if (halted || stop?.aborted) break;
-      if (!isActive(j)) continue;
+      // (One waiting for an answer: its bytes aren't read for nothing.)
+      if (!isActive(j) || j.state === 'decide') continue;
       const cur = await load(j.id); // (cancelled meanwhile?)
       if (cur && cur.state === 'failed' && isActive(j)) d.changed?.(cur); // (its bytes are gone)
       if (!cur || !isActive(cur) || cur.state === 'decide' || waiting(cur)) continue;
