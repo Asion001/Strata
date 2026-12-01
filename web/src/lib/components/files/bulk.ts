@@ -3,7 +3,7 @@
 import { api, ApiError, type Entry, type Schemas } from '$lib/api';
 import { join } from '$lib/format';
 import { reloadMounts } from '$lib/mounts.svelte';
-import { confirmDialog, pickFolder } from '$lib/dialogs.svelte';
+import { confirmDialog, conflictDialog, pickFolder } from '$lib/dialogs.svelte';
 import { toast, type ToastAction } from '$lib/toast.svelte';
 import { trashInfo } from '$lib/trash-info.svelte';
 import { names, type FilesController } from './files.svelte';
@@ -31,27 +31,6 @@ async function finish(c: FilesController, o: Outcome, verb: string, dir: string,
   }
   // What wasn't done, failed or kept.
   return [...failed, ...o.skipped];
-}
-
-/** Runs `fn` for each item in turn; one failure doesn't stop the rest. */
-async function each(c: FilesController, items: Entry[], verb: string, fn: (e: Entry) => Promise<unknown>) {
-  const dir = c.listedPath;
-  const o = outcome();
-  c.busy = true;
-  try {
-    for (const e of items) {
-      try {
-        await fn(e);
-        o.done.push(e);
-      } catch (err) {
-        o.failed.push(e.name);
-        o.lastError = message(err);
-      }
-    }
-  } finally {
-    c.busy = false;
-  }
-  return finish(c, o, verb, dir, true);
 }
 
 /** Mounts are moved and removed on the Mounts page, never as files. */
@@ -196,6 +175,36 @@ export async function transferPicked(c: FilesController, copy: boolean) {
     exclude: items.filter((e) => e.is_dir).map((e) => join(dir, e.name))
   });
   if (to === null) return;
+  // (Loaded first: no other action starts between the check and the start.)
+  const { Batch, Transfer, partly, keptInside } = await import('./transfer');
   if (c.busy) return c.waitForBusy();
-  await each(c, items, copy ? 'copy' : 'move', (e) => api('POST', copy ? '/api/files/copy' : '/api/files/move', { from: join(dir, e.name), to: join(to, e.name) }));
+  const o = outcome();
+  c.busy = true;
+  let t;
+  const batch = new Batch(conflictDialog);
+  const x = new Transfer(api, batch, copy);
+  try {
+    t = await x.all(items, dir, to);
+  } finally {
+    c.busy = false;
+  }
+  // (Merged in part: said on its own, below.)
+  o.done = items.filter((e) => t.done.includes(e.name) && !t.partial.includes(e.name));
+  // (Merged in part: kept selected, as what was skipped.)
+  o.skipped = [...t.skipped, ...t.partial];
+  o.failed = t.failed.map((f) => f.name);
+  o.lastError = t.failed.at(-1)?.error ?? '';
+  // (Kept both under another name: said so.)
+  const kept = [...t.renamed.values()].map((p) => `“${p.slice(p.lastIndexOf('/') + 1)}”`);
+  const doneText = !kept.length
+    ? undefined
+    : o.done.length === 1
+      ? `${copy ? 'Copied' : 'Moved'} as ${kept[0]}.`
+      : `${names(o.done)} ${copy ? 'copied' : 'moved'}; kept both as ${kept.join(', ')}.`;
+  if (!o.done.length && !o.failed.length && !t.partial.length && t.skipped.length) toast(`${batch.stopped ? 'Stopped' : 'Skipped'}: nothing ${copy ? 'copied' : 'moved'}.`, 'info');
+  if (t.partial.length) toast(partly(t.partial, x.errors), x.errors.length ? 'error' : 'info');
+  // (With failures, the done toast isn't shown: the new names are said anyway.)
+  if (kept.length && o.failed.length) toast(`Kept both as ${kept.join(', ')}.`, 'info');
+  if (x.keptInside.length) toast(keptInside(x.keptInside), 'info');
+  return finish(c, o, copy ? 'copy' : 'move', dir, true, undefined, doneText);
 }

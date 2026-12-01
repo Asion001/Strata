@@ -1659,6 +1659,32 @@ async fn is_empty_dir(st: &AppState, m: &Mount, rel: &str) -> ApiResult<bool> {
         .all(|e| e.path().trim_start_matches('/') == me))
 }
 
+/// Delete the folder at `path` for good, only while nothing is in it:
+/// checked under the volume lock, against the storage itself, and the
+/// delete itself never takes anything inside (a folder written into
+/// meanwhile stays). 409 when it isn't empty.
+pub async fn delete_empty_dir(st: &AppState, user_id: i64, path: &str) -> ApiResult<()> {
+    let all = mounts::user_mounts(st, user_id).await?;
+    if path.is_empty() || all.iter().any(|m| m.path == path) {
+        return Err(bad("the root and mount points can't be deleted this way"));
+    }
+    if all
+        .iter()
+        .any(|m| !m.path.is_empty() && paths::strip_prefix(&m.path, path).is_some())
+    {
+        return Err(conflict("the folder isn't empty"));
+    }
+    let (m, rel) = mounts::resolve(st, user_id, path).await?;
+    ensure_writable(st, &m).await?;
+    if !stat(st, &m, &rel).await?.is_dir {
+        return Err(bad("not a folder"));
+    }
+    if !remove_empty_dir(st, &m, &rel).await? {
+        return Err(conflict("the folder isn't empty"));
+    }
+    Ok(())
+}
+
 /// Remove a folder if it is (still) empty, checked under the volume lock.
 /// On object stores the folder may already be gone (it only existed through
 /// its contents). Returns false if something appeared in it meanwhile.
@@ -1675,10 +1701,15 @@ async fn remove_empty_dir(st: &AppState, m: &Mount, rel: &str) -> ApiResult<bool
         return Ok(false);
     }
     if !m.is_hashed() {
-        match op(st, m).await?.delete(&backend_path(m, rel, true)).await {
+        let op = op(st, m).await?;
+        match op.delete(&backend_path(m, rel, true)).await {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
+        }
+        // (Gone already: a parent marker not put back is only logged.)
+        if let Err(e) = keep_parent(m, &op, rel).await {
+            e.log_internal();
         }
     }
     let (parent, name) = paths::split(rel).ok_or_else(|| bad("cannot delete the root"))?;

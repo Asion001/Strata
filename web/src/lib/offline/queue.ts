@@ -22,6 +22,14 @@ export type Event =
   /** The server forgot the session (expired, or committed by an attempt
    *  whose answer was lost): start a new one. */
   | { t: 'gone' }
+  /** A commit sent whose answer never came. */
+  | { t: 'unsure' }
+  /** Its commit about to be sent (after an answer). */
+  | { t: 'sending' }
+  /** The name is taken (and nothing was asked yet): wait for the user. */
+  | { t: 'conflict'; existing: NonNullable<Job['existing']> }
+  /** The user's answer: go on, replacing or keeping both. */
+  | { t: 'resolve'; choice: 'replace' | 'rename' }
   | { t: 'fail'; error: string }
   | { t: 'retry' }
   | { t: 'cancel' };
@@ -40,6 +48,10 @@ function setOf(arr: (string | Chunk)[]): Set<string> {
 /** The queue's state machine: the job after `e`. A transition that doesn't
  *  apply leaves the job as it was (same object). A confirmed chunk is
  *  appended to `sent` in place (the old job is not used again). */
+/** Whether what is at the job's name may be the job itself: a commit with
+ *  no answer that saved it there (not under a new name, as "keep both"). */
+const mayBeItself = (j: Job) => (j.unsure && j.conflict !== 'rename') || j.maybeSaved || undefined;
+
 export function step(j: Job, e: Event): Job {
   switch (e.t) {
     case 'start':
@@ -55,7 +67,7 @@ export function step(j: Job, e: Event): Job {
       const have = [...new Set(j.chunks.map((c) => c.hash).filter((h) => !missing.has(h)))];
       const sent = setOf(j.sent);
       const skipped = j.chunks.filter((c) => !missing.has(c.hash) && !sent.has(c.hash)).reduce((a, c) => a + c.size, 0);
-      return { ...j, session: e.id, sent: have, skipped: j.session === e.id ? j.skipped : skipped };
+      return { ...j, session: e.id, sent: have, skipped: j.session === e.id ? j.skipped : skipped, unsure: j.session === e.id ? j.unsure : undefined };
     }
     case 'sent':
       if (j.state !== 'uploading' || !j.chunks || setOf(j.sent).has(e.hash) || !setOf(j.chunks).has(e.hash)) return j;
@@ -75,14 +87,40 @@ export function step(j: Job, e: Event): Job {
       if (j.state !== 'uploading' && j.state !== 'committing') return j;
       // Start over with a new session (the chunks stay hashed). Committing
       // the same bytes again is harmless; guessing "it went through" isn't.
+      // (A commit that may have gone through: if its name is taken now, that
+      // may be itself; a "keep both" one is asked again rather than saved
+      // twice, and would have gone to a new name, so what is at this one
+      // is not itself.)
+      if (j.unsure) return { ...j, state: 'uploading', session: null, sent: [], skipped: 0, unsure: undefined, maybeSaved: mayBeItself(j), conflict: j.conflict === 'rename' ? undefined : j.conflict };
       return { ...j, state: 'uploading', session: null, sent: [], skipped: 0 };
+    case 'unsure':
+      if (j.state !== 'committing' || j.unsure) return j;
+      return { ...j, unsure: true };
+    case 'sending':
+      if (j.state !== 'committing' || j.sending !== false) return j;
+      return { ...j, sending: undefined };
+    case 'conflict':
+      if (j.state !== 'uploading' && j.state !== 'committing') return j;
+      // (Its session and chunks stay: an answer goes on from there. A commit
+      // refused went nowhere; an earlier one with no answer may have gone
+      // through: what is there may be itself.)
+      return { ...j, state: 'decide', existing: e.existing, unsure: undefined, maybeSaved: mayBeItself(j) };
+    case 'resolve':
+      if (j.state !== 'decide') return j;
+      // (Taken at its commit: only the commit is left, with no bytes needed.)
+      // (Not sent yet: it can still be cancelled until it is.)
+      return onlyCommitLeft(j)
+        ? { ...j, state: 'committing', sending: false, conflict: e.choice, existing: undefined, maybeSaved: undefined }
+        : { ...j, state: 'queued', conflict: e.choice, existing: undefined, maybeSaved: undefined };
     case 'fail':
-      if (!isActive(j)) return j;
+      if (!isActive(j) || j.state === 'decide') return j;
       return { ...j, state: 'failed', error: e.error };
     case 'retry':
       if (j.state !== 'failed') return j;
       // A new session (the old one may be what failed: a changed folder).
-      return { ...j, state: 'queued', error: undefined, session: null, sent: [], skipped: 0 };
+      // A taken name is asked about again: what is there may be new.
+      // (A commit that may have gone through still may have.)
+      return { ...j, state: 'queued', error: undefined, session: null, sent: [], skipped: 0, conflict: undefined, maybeSaved: mayBeItself(j), unsure: undefined };
     case 'cancel':
       if (!isActive(j) && j.state !== 'failed') return j;
       return { ...j, state: 'cancelled' };
@@ -174,6 +212,9 @@ async function bytesOf(id: string): Promise<Blob | 'pending' | null> {
   return 'pending';
 }
 
+/** Every chunk is on the server, in its session. */
+const onlyCommitLeft = (j: Job) => !!j.session && !!j.chunks && j.chunks.every((c) => setOf(j.sent).has(c.hash));
+
 export const GONE = 'The file is no longer available here; add it again.';
 
 const NONE = new Blob([]);
@@ -185,7 +226,7 @@ export const waiting = (j: Job) => j.blob === NONE && j.state !== 'committing';
 async function withBytes(j: Job, now = Date.now()): Promise<Job> {
   // (No reading for finished jobs, nor for one with only its commit left:
   // the server has every chunk.)
-  if (!isActive(j) || j.state === 'committing') return { ...j, blob: NONE };
+  if (!isActive(j) || j.state === 'committing' || (j.state === 'decide' && onlyCommitLeft(j))) return { ...j, blob: NONE };
   const blob = await bytesOf(j.id);
   if (blob instanceof Blob) return { ...j, blob };
   // Still being stored, or held in a tab's memory: it waits while that tab
@@ -286,6 +327,32 @@ export async function remove(id: string) {
   await tx('jobs', 'readwrite', (s) => void s.delete(id));
   await tx('blobs', 'readwrite', (s) => void s.delete(id));
 }
+/** The answer to a taken name, written only while the stored job is
+ *  `user`'s and still waits for one: checked and written in one
+ *  transaction, so two tabs can't both answer. The job as it is now. */
+export async function answer(id: string, user: number, choice: 'replace' | 'rename'): Promise<{ job: Job | undefined; ok: boolean }> {
+  const m = await memory();
+  let cur: Job | undefined;
+  let ok = false;
+  const go = (j: Job | undefined) => {
+    cur = j;
+    ok = j?.state === 'decide' && j.user === user;
+    if (ok) cur = step(j!, { t: 'resolve', choice });
+    return ok;
+  };
+  if (m) {
+    if (go(m.get(id))) m.set(id, cur!);
+  } else {
+    await tx('jobs', 'readwrite', (s) => {
+      const g = s.get(id);
+      g.onsuccess = () => {
+        if (go(g.result)) s.put({ ...cur!, blob: undefined });
+      };
+    });
+  }
+  return { job: cur && (await withBytes(cur)), ok };
+}
+
 /** Is the job still queued (without reading its bytes)? */
 export async function exists(id: string): Promise<boolean> {
   const m = await memory();
@@ -336,12 +403,21 @@ export interface Deps {
 
 /** The network went away: stop, keep the job as it is, resume later. */
 export class Offline extends Error {}
+const SIGNED_OUT = 'signed out';
 
 class HttpError extends Error {
-  constructor(public status: number, message: string) {
+  constructor(
+    public status: number,
+    message: string,
+    public code?: string,
+    public details?: Job['existing']
+  ) {
     super(message);
   }
 }
+
+/** A 409 for a taken name: what is there. */
+const taken = (e: unknown) => (e instanceof HttpError && e.status === 409 && e.code === 'exists' ? (e.details ?? { is_dir: false }) : null);
 
 const H = { 'x-strata': '1' };
 const RETRIES = 4;
@@ -351,6 +427,10 @@ export const UNREACHABLE = new Set([502, 503, 504, 520, 521, 522, 523, 524, 525,
 const PARALLEL = 3;
 /** Confirmed chunks are saved at most this often (ms). */
 export const SAVE_EVERY = 1000;
+
+/** A proxy's answer for a server it can't reach (not the server's own,
+ *  which is JSON). */
+const gateway = (r: Response) => UNREACHABLE.has(r.status) && !(r.headers.get('content-type') ?? '').includes('application/json');
 
 async function call(d: Deps, url: string, init: RequestInit = {}): Promise<Response> {
   for (let attempt = 0; ; attempt++) {
@@ -371,15 +451,11 @@ async function call(d: Deps, url: string, init: RequestInit = {}): Promise<Respo
       // down): that is "offline" too; the job waits instead of failing.
       // (The server's own 503, "this storage is offline", is JSON: that is a
       // real answer, about this job only.)
-      const own = (r.headers.get('content-type') ?? '').includes('application/json');
-      if (UNREACHABLE.has(r.status) && !own) throw new Offline(`HTTP ${r.status}`);
+      if (gateway(r)) throw new Offline(`HTTP ${r.status}`);
       // Signed out meanwhile (the session expired): wait for a sign-in.
-      if (r.status === 401) throw new Offline('signed out');
-      const msg = await r
-        .json()
-        .then((b) => (b as { error?: string }).error)
-        .catch(() => undefined);
-      throw new HttpError(r.status, msg ?? `HTTP ${r.status}`);
+      if (r.status === 401) throw new Offline(SIGNED_OUT);
+      const b = ((await r.json().catch(() => null)) ?? {}) as { error?: string; code?: string; details?: Job['existing'] };
+      throw new HttpError(r.status, b.error ?? `HTTP ${r.status}`, b.code, b.details ?? undefined);
     }
     await d.sleep(attempt);
   }
@@ -446,18 +522,25 @@ export async function run(job: Job, d: Deps, signal?: AbortSignal, restarts = 0)
         // A new session is opened as whoever the cookie belongs to: only
         // while that is still this job's user.
         if (d.whoami && (await d.whoami()) !== j.user) throw new Offline('signed in as someone else');
-        const r = await call(d, '/api/uploads', {
-          ...json({
-            path: j.path,
-            size: j.size,
-            mtime: new Date(j.lastModified).toISOString(),
-            chunks: j.chunks!.map((c) => ({ hash: c.hash, size: c.size })),
-            // An upload saves over a file of that name. (Asking first comes
-            // with the conflict dialog.)
-            on_conflict: 'replace'
-          }),
-          signal
-        });
+        let r: Response;
+        try {
+          r = await call(d, '/api/uploads', {
+            ...json({
+              path: j.path,
+              size: j.size,
+              mtime: new Date(j.lastModified).toISOString(),
+              chunks: j.chunks!.map((c) => ({ hash: c.hash, size: c.size })),
+              // A taken name is asked about first (before any byte is sent).
+              on_conflict: j.conflict ?? 'fail'
+            }),
+            signal
+          });
+        } catch (e) {
+          const there = taken(e);
+          if (!there) throw e;
+          await go({ t: 'conflict', existing: there });
+          return j;
+        }
         const b = await r.json();
         missing = b.missing;
         await go({ t: 'session', id: b.id, missing: b.missing });
@@ -517,10 +600,46 @@ export async function run(job: Job, d: Deps, signal?: AbortSignal, restarts = 0)
     }
     if (j.state === 'committing') {
       live();
+      // (Written first: a cancel from now on is too late, as for any commit.)
+      await go({ t: 'sending' });
+      // (Whether any attempt may have reached the server and gone through
+      // with no answer back: one tried while the device was online that
+      // failed, was stopped on its way, or got only a gateway's answer.)
+      let reached = false;
+      const tracked: Deps = {
+        ...d,
+        fetch: (async (u: string, i: RequestInit) => {
+          const online = d.online?.() !== false;
+          try {
+            const r = await d.fetch(u, i);
+            if (gateway(r)) reached ||= online;
+            return r;
+          } catch (err) {
+            reached ||= online;
+            throw err;
+          }
+        }) as typeof fetch
+      };
       try {
-        await call(d, `/api/uploads/${j.session}/commit`, { ...json({ on_conflict: 'replace' }), signal });
+        await call(tracked, `/api/uploads/${j.session}/commit`, { ...json({ on_conflict: j.conflict ?? 'fail' }), signal });
         await go({ t: 'committed' });
       } catch (e) {
+        // (An attempt with no answer may have gone through: kept so, even
+        // when stopped, and when a later one was answered: a 404 then is
+        // a session it may have used up, a name taken may be itself.)
+        if (reached) {
+          const n = step(j, { t: 'unsure' });
+          if (n !== j && (await update(n))) {
+            j = n;
+            d.changed?.(j);
+          }
+        }
+        // Taken meanwhile: asked about now (the chunks stay on the server).
+        const there = taken(e);
+        if (there) {
+          await go({ t: 'conflict', existing: there });
+          return j;
+        }
         if (!(e instanceof HttpError && e.status === 404)) throw e;
         if (restarts >= 2) throw e; // (never loop on a server that keeps losing it)
         await go({ t: 'gone' });
@@ -554,10 +673,11 @@ export async function drain(user: number, d: Deps, stop?: AbortSignal): Promise<
   const work = async (): Promise<'done' | 'offline'> => {
     for (const j of await jobs(user)) {
       if (halted || stop?.aborted) break;
-      if (!isActive(j)) continue;
+      // (One waiting for an answer: its bytes aren't read for nothing.)
+      if (!isActive(j) || j.state === 'decide') continue;
       const cur = await load(j.id); // (cancelled meanwhile?)
       if (cur && cur.state === 'failed' && isActive(j)) d.changed?.(cur); // (its bytes are gone)
-      if (!cur || !isActive(cur) || waiting(cur)) continue;
+      if (!cur || !isActive(cur) || cur.state === 'decide' || waiting(cur)) continue;
       if (d.whoami && (await d.whoami()) !== user) return stop?.aborted ? 'done' : 'offline'; // (not theirs now: wait)
       const ctl = new AbortController();
       const abort = () => ctl.abort();
@@ -596,6 +716,9 @@ export function halt() {
   for (const [, ctl] of running) ctl.abort();
 }
 
+/** Its commit is (or may be) on its way: too late to cancel. */
+export const sendingCommit = (j: Job | undefined) => j?.state === 'committing' && j.sending !== false;
+
 /** Cancel a job: stop it if it is running, drop it and its server session. */
 /** Resolves false when it is too late: the file is being saved (here or
  *  in another context), so cancelling could only pretend. */
@@ -608,14 +731,14 @@ export async function cancel(id: string, d: Pick<Deps, 'fetch' | 'changed'>): Pr
   let late = false;
   if (m) {
     j = m.get(id);
-    late = j?.state === 'committing';
+    late = sendingCommit(j);
     if (!late) m.delete(id);
   } else {
     await tx('jobs', 'readwrite', (s) => {
       const g = s.get(id);
       g.onsuccess = () => {
         j = g.result;
-        late = j?.state === 'committing';
+        late = sendingCommit(j);
         if (j && !late) s.delete(id);
       };
     });
