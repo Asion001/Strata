@@ -14,15 +14,12 @@ use strata_server::background;
 
 const BIG: usize = 2 * strata_storage::chunker::SINGLE_BLOB_MAX; // more than one chunk
 
-/// The home folder's (hashed) volume: id, connection, base path.
-async fn home(t: &TestApp) -> (i64, i64, String) {
-    sqlx::query_as(
-        "SELECT v.id, v.connection_id, v.base_path FROM mounts m JOIN volumes v ON v.id = m.volume_id
-         WHERE m.owner_id = 1 AND m.path = ''",
-    )
-    .fetch_one(&t.st.db)
-    .await
-    .unwrap()
+/// The home folder's (hashed) volume id, and its store.
+async fn home(t: &TestApp) -> (i64, strata_storage::HashedStore) {
+    let mounts = strata_server::mounts::user_mounts(&t.st, 1).await.unwrap();
+    let m = mounts.iter().find(|m| m.path.is_empty()).unwrap();
+    let store = strata_server::vfs::hashed_store(&t.st, m).await.unwrap();
+    (m.volume_id, store)
 }
 
 /// Every blob row of a volume: hash -> deleting.
@@ -141,7 +138,7 @@ async fn a_crash_after_marking_is_finished_by_the_next_run() {
 #[tokio::test]
 async fn a_blob_written_again_between_the_steps_stays() {
     let Some(t) = app().await else { return };
-    let (vid, cid, base) = home(&t).await;
+    let (vid, store) = home(&t).await;
     t.upload("a.bin", &pseudo(1000, 4)).await;
     let [h] = chunks_of(&t, "a.bin").await.try_into().unwrap();
     delete_for_good(&t, "a.bin").await;
@@ -154,7 +151,7 @@ async fn a_blob_written_again_between_the_steps_stays() {
     assert_eq!(blobs(&t, vid).await, vec![(h.clone(), false)]);
 
     assert_eq!(
-        background::sweep(&t.st, vid, cid, &base, 24, marked)
+        background::sweep(&t.st, vid, 24, &store, marked)
             .await
             .unwrap(),
         0
@@ -167,7 +164,7 @@ async fn a_blob_written_again_between_the_steps_stays() {
 #[tokio::test]
 async fn a_marked_blob_that_got_referenced_keeps_its_object_and_loses_the_flag() {
     let Some(t) = app().await else { return };
-    let (vid, cid, base) = home(&t).await;
+    let (vid, store) = home(&t).await;
     t.upload("a.bin", &pseudo(1000, 5)).await;
     let [h] = chunks_of(&t, "a.bin").await.try_into().unwrap();
     // Taken out of the tree without the API (the node row is kept aside),
@@ -198,7 +195,7 @@ async fn a_marked_blob_that_got_referenced_keeps_its_object_and_loses_the_flag()
 
     // The sweep sees it wanted, and clears the flag (the object is there).
     assert_eq!(
-        background::sweep(&t.st, vid, cid, &base, 24, marked)
+        background::sweep(&t.st, vid, 24, &store, marked)
             .await
             .unwrap(),
         0
@@ -210,7 +207,7 @@ async fn a_marked_blob_that_got_referenced_keeps_its_object_and_loses_the_flag()
 #[tokio::test]
 async fn a_wanted_blob_whose_object_is_gone_keeps_the_flag_for_the_next_writer() {
     let Some(t) = app().await else { return };
-    let (vid, cid, base) = home(&t).await;
+    let (vid, store) = home(&t).await;
     t.upload("a.bin", &pseudo(1000, 6)).await;
     let [h] = chunks_of(&t, "a.bin").await.try_into().unwrap();
     delete_for_good(&t, "a.bin").await;
@@ -225,7 +222,7 @@ async fn a_wanted_blob_whose_object_is_gone_keeps_the_flag_for_the_next_writer()
         .unwrap();
 
     assert_eq!(
-        background::sweep(&t.st, vid, cid, &base, 24, marked)
+        background::sweep(&t.st, vid, 24, &store, marked)
             .await
             .unwrap(),
         0
@@ -274,7 +271,7 @@ async fn an_object_that_cannot_be_deleted_keeps_its_row_for_the_next_run() {
 #[tokio::test]
 async fn a_volume_whose_storage_is_gone_fails_alone_and_loses_nothing() {
     let Some(t) = app().await else { return };
-    let (home_vid, ..) = home(&t).await;
+    let (home_vid, _) = home(&t).await;
     let c = t
         .ok(
             "POST",

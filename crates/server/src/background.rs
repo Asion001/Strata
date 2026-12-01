@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use strata_storage::Hash;
+use strata_storage::{Hash, HashedStore};
 
 use crate::mounts::Mount;
 use crate::state::AppState;
@@ -99,11 +99,11 @@ async fn gc_volume(
 ) -> anyhow::Result<usize> {
     // Storage that can't be reached (offline, a disk not mounted) is left
     // alone: nothing of it is marked.
-    vfs::hashed_store(st, &fake_mount(vid, cid, base))
+    let store = vfs::hashed_store(st, &fake_mount(vid, cid, base))
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let marked = mark(st, vid, grace_hours).await?;
-    sweep(st, vid, cid, base, grace_hours, marked).await
+    sweep(st, vid, grace_hours, &store, marked).await
 }
 
 /// Old and unreferenced (by files, pending uploads or the trash).
@@ -132,17 +132,10 @@ pub async fn mark(st: &AppState, vid: i64, grace_hours: i64) -> anyhow::Result<V
 pub async fn sweep(
     st: &AppState,
     vid: i64,
-    cid: i64,
-    base: &str,
     grace_hours: i64,
+    store: &HashedStore,
     marked: Vec<Vec<u8>>,
 ) -> anyhow::Result<usize> {
-    if marked.is_empty() {
-        return Ok(0);
-    }
-    let store = vfs::hashed_store(st, &fake_mount(vid, cid, base))
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut removed = 0;
     for h in marked {
         let Some(hash) = Hash::from_slice(&h) else {
