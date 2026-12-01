@@ -15,32 +15,31 @@ pub fn spawn(st: AppState) {
         let mut t = tokio::time::interval(Duration::from_secs(3600));
         loop {
             t.tick().await;
-            // Settle trash moves a crash interrupted, then purge expired items
-            // (before GC, so their blobs can go in this run).
-            if let Err(e) = crate::trash::reconcile(&st).await {
-                tracing::warn!("trash reconcile failed: {e}");
-            }
-            // Replaces a crash interrupted (part of a move is shown again).
-            match crate::conflicts::reconcile(&st).await {
-                Ok(n) if n > 0 => tracing::info!("settled {n} interrupted replaces"),
-                Ok(_) => {}
-                Err(e) => tracing::warn!("replace reconcile failed: {e}"),
-            }
-            match crate::trash::purge_expired(&st).await {
-                Ok(n) if n > 0 => tracing::info!("trash purged {n} expired items"),
-                Ok(_) => {}
-                Err(e) => tracing::warn!("trash purge failed: {e}"),
-            }
-            if let Err(e) = crate::journal::prune(&st).await {
-                tracing::warn!("journal prune failed: {e}");
-            }
-            match gc(&st, st.cfg.gc_grace_hours).await {
-                Ok(n) if n > 0 => tracing::info!("gc removed {n} blobs"),
-                Ok(_) => {}
-                Err(e) => tracing::warn!("gc failed: {e:#}"),
-            }
+            hourly(&st).await;
         }
     });
+}
+
+/// The hourly maintenance run (`spawn`), in order: settle trash moves a crash
+/// interrupted, then replaces a crash interrupted (part of a move is shown
+/// again), purge expired trash (before GC, so its blobs can go in this run),
+/// prune the journal, then GC.
+pub async fn hourly(st: &AppState) {
+    report("trash reconcile", crate::trash::reconcile(st).await);
+    report("replace reconcile", crate::conflicts::reconcile(st).await);
+    report("trash purge", crate::trash::purge_expired(st).await);
+    report("journal prune", crate::journal::prune(st).await.map(|()| 0));
+    report("gc", gc(st, st.cfg.gc_grace_hours).await);
+}
+
+/// One job's outcome in the log: how much it did, or why it failed (the
+/// next run tries again).
+fn report<E: std::fmt::Display>(job: &str, r: Result<usize, E>) {
+    match r {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("{job}: {n} done"),
+        Err(e) => tracing::warn!("{job} failed: {e:#}"),
+    }
 }
 
 /// Delete blobs no file or pending upload references, older than the grace
@@ -98,11 +97,26 @@ async fn gc_volume(
     base: &str,
     grace_hours: i64,
 ) -> anyhow::Result<usize> {
-    const UNREFERENCED: &str = "b.volume_id = $1 AND b.created_at < now() - make_interval(hours => $2)
-           AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.volume_id = $1 AND n.chunks @> ARRAY[b.hash])
-           AND NOT EXISTS (SELECT 1 FROM uploads u WHERE u.volume_id = $1 AND u.chunks @> ARRAY[b.hash])
-           AND NOT EXISTS (SELECT 1 FROM trash_nodes t WHERE t.volume_id = $1 AND t.chunks @> ARRAY[b.hash])";
-    let marked: Vec<Vec<u8>> = sqlx::query_scalar(&format!(
+    // Storage that can't be reached (offline, a disk not mounted) is left
+    // alone: nothing of it is marked.
+    vfs::hashed_store(st, &fake_mount(vid, cid, base))
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let marked = mark(st, vid, grace_hours).await?;
+    sweep(st, vid, cid, base, grace_hours, marked).await
+}
+
+/// Old and unreferenced (by files, pending uploads or the trash).
+const UNREFERENCED: &str = "b.volume_id = $1 AND b.created_at < now() - make_interval(hours => $2)
+       AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.volume_id = $1 AND n.chunks @> ARRAY[b.hash])
+       AND NOT EXISTS (SELECT 1 FROM uploads u WHERE u.volume_id = $1 AND u.chunks @> ARRAY[b.hash])
+       AND NOT EXISTS (SELECT 1 FROM trash_nodes t WHERE t.volume_id = $1 AND t.chunks @> ARRAY[b.hash])";
+
+/// GC step 1 for one volume: mark old, unreferenced blobs `deleting` and
+/// commit. Returns their hashes. (Public for tests of what happens between
+/// the steps.)
+pub async fn mark(st: &AppState, vid: i64, grace_hours: i64) -> anyhow::Result<Vec<Vec<u8>>> {
+    Ok(sqlx::query_scalar(&format!(
         "UPDATE blobs b SET deleting = TRUE
          WHERE (b.volume_id, b.hash) IN (SELECT b.volume_id, b.hash FROM blobs b WHERE {UNREFERENCED} LIMIT 10000)
          RETURNING b.hash"
@@ -110,7 +124,19 @@ async fn gc_volume(
     .bind(vid)
     .bind(grace_hours as i32)
     .fetch_all(&st.db)
-    .await?;
+    .await?)
+}
+
+/// GC step 2 for one volume: for each marked blob, lock its row, re-check
+/// it, delete the object, then the row. Returns how many went.
+pub async fn sweep(
+    st: &AppState,
+    vid: i64,
+    cid: i64,
+    base: &str,
+    grace_hours: i64,
+    marked: Vec<Vec<u8>>,
+) -> anyhow::Result<usize> {
     if marked.is_empty() {
         return Ok(0);
     }
@@ -209,4 +235,16 @@ async fn clean_dir(dir: &std::path::Path, age: Duration) {
         walk(&dir, age)
     })
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::report;
+
+    #[test]
+    fn reports_counts_and_failures_without_panicking() {
+        report::<String>("job", Ok(0));
+        report::<String>("job", Ok(3));
+        report("job", Err::<usize, _>("storage offline"));
+    }
 }
