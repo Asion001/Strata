@@ -176,7 +176,7 @@ export async function transferPicked(c: FilesController, copy: boolean) {
   });
   if (to === null) return;
   // (Loaded first: no other action starts between the check and the start.)
-  const { Batch, Transfer, partly } = await import('./transfer');
+  const { Batch, Transfer, partly, keptInside } = await import('./transfer');
   if (c.busy) return c.waitForBusy();
   const o = outcome();
   c.busy = true;
@@ -205,5 +205,6 @@ export async function transferPicked(c: FilesController, copy: boolean) {
   if (t.partial.length) toast(partly(t.partial, x.errors), x.errors.length ? 'error' : 'info');
   // (With failures, the done toast isn't shown: the new names are said anyway.)
   if (kept.length && o.failed.length) toast(`Kept both as ${kept.join(', ')}.`, 'info');
+  if (x.keptInside.length) toast(keptInside(x.keptInside), 'info');
   return finish(c, o, copy ? 'copy' : 'move', dir, true, undefined, doneText);
 }

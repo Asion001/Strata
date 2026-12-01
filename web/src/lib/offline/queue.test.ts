@@ -314,7 +314,10 @@ describe('a taken name', () => {
       if (u.endsWith('/commit')) throw new TypeError('network');
       return srv.fetch(u, i);
     }) as unknown as typeof fetch;
-    await q.run(j, deps({ fetch: f })).catch(() => {});
+    // (Offline: it never left the device.)
+    await q.run(j, deps({ fetch: f, online: () => false })).catch(() => {});
+    expect((await q.load(j.id))!.unsure).toBeUndefined();
+    await q.run((await q.load(j.id))!, deps({ fetch: f })).catch(() => {});
     const again = (await q.load(j.id))!;
     expect(again).toMatchObject({ state: 'committing', unsure: true });
     // (Once more: still so.)

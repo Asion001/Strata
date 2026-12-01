@@ -592,8 +592,18 @@ export async function run(job: Job, d: Deps, signal?: AbortSignal, restarts = 0)
       live();
       // (Written first: a cancel from now on is too late, as for any commit.)
       await go({ t: 'sending' });
+      // (Whether a request may have reached the server: one tried while
+      // the device was online, or stopped on its way.)
+      let reached = false;
+      const tracked: Deps = {
+        ...d,
+        fetch: ((u: string, i: RequestInit) => {
+          reached = d.online?.() !== false;
+          return d.fetch(u, i);
+        }) as typeof fetch
+      };
       try {
-        await call(d, `/api/uploads/${j.session}/commit`, { ...json({ on_conflict: j.conflict ?? 'fail' }), signal });
+        await call(tracked, `/api/uploads/${j.session}/commit`, { ...json({ on_conflict: j.conflict ?? 'fail' }), signal });
         await go({ t: 'committed' });
       } catch (e) {
         // Taken meanwhile: asked about now (the chunks stay on the server).
@@ -603,9 +613,10 @@ export async function run(job: Job, d: Deps, signal?: AbortSignal, restarts = 0)
           return j;
         }
         if (!(e instanceof HttpError && e.status === 404)) {
-          // (No answer: it may have gone through. Kept, even when stopped.
-          // Not for a sign-in asked for: that one went nowhere.)
-          if (!(e instanceof HttpError) && !(e instanceof Offline && e.message === SIGNED_OUT) && (e as Error)?.name !== 'AbortError') {
+          // (No answer to a request that may have reached the server: it
+          // may have gone through. Kept, even when stopped. Not for a
+          // sign-in asked for: that one went nowhere.)
+          if (reached && !(e instanceof HttpError) && !(e instanceof Offline && e.message === SIGNED_OUT)) {
             const n = step(j, { t: 'unsure' });
             if (n !== j && (await update(n))) {
               j = n;
@@ -689,12 +700,12 @@ export function halt() {
   for (const [, ctl] of running) ctl.abort();
 }
 
-/** Cancel a job: stop it if it is running, drop it and its server session. */
-/** Resolves false when it is too late: the file is being saved (here or
- *  in another context), so cancelling could only pretend. */
 /** Its commit is (or may be) on its way: too late to cancel. */
 export const sendingCommit = (j: Job | undefined) => j?.state === 'committing' && j.sending !== false;
 
+/** Cancel a job: stop it if it is running, drop it and its server session. */
+/** Resolves false when it is too late: the file is being saved (here or
+ *  in another context), so cancelling could only pretend. */
 export async function cancel(id: string, d: Pick<Deps, 'fetch' | 'changed'>): Promise<boolean> {
   // Checked and removed in one transaction: a runner (any context) writes
   // 'committing' before it sends the commit, and writes nothing once the

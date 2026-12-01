@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from '$lib/api';
 import type { Choice, ConflictOpts } from '$lib/dialogs.svelte';
-import { Batch, Stopped, Transfer, partly, type Call } from './transfer';
+import { Batch, Stopped, Transfer, keptInside, partly, type Call } from './transfer';
 
 type Node = { dir: true; kids: Map<string, Node> } | { dir: false; data: string };
 
@@ -349,6 +349,13 @@ describe('merging a folder into one of its name', () => {
     expect(t.dump()).toMatchObject({ 'a/d/same': 'new', 'b/d/same': 'old' });
   });
 
+  it('a name kept both inside a merge is said, with where it went', async () => {
+    const t = tree();
+    const x = new Transfer(t.call, new Batch(answers({ action: 'replace', all: false }, { action: 'rename', all: false }, { action: 'replace', all: false }).ask), false);
+    await x.all([entry(t, 'a/d')], 'a', 'b');
+    expect(x.keptInside).toEqual(['b/d/same (2)']);
+  });
+
   it('keeping both folders needs no merge', async () => {
     const t = tree();
     const { ask } = answers({ action: 'rename', all: false });
@@ -412,6 +419,12 @@ describe('one item', () => {
       throw new ApiError(409, 'something is mounted at the destination');
     });
     await expect(new Transfer(call, new Batch(answers().ask), false).one({ is_dir: false }, 'a', 'b')).rejects.toThrow('mounted');
+  });
+});
+
+describe('keptInside', () => {
+  it('names where each went', () => {
+    expect(keptInside(['b/d/x (2)'])).toBe('Kept both inside: “b/d/x (2)”.');
   });
 });
 

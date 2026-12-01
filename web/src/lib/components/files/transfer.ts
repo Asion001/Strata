@@ -96,6 +96,9 @@ export type Tally = {
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
+/** Said after a merge that kept both of some names inside. */
+export const keptInside = (paths: string[]) => `Kept both inside: ${paths.map((p) => `“${p}”`).join(', ')}.`;
+
 /** Said after a merge that left some of it behind. */
 export const partly = (names: string[], errors: string[]) =>
   `Merged ${names.map((n) => `“${n}”`).join(', ')} in part: what was skipped${errors.length ? ' or failed' : ''} stayed where it was.${errors.length ? ` ${errors.at(-1)}` : ''}`;
@@ -111,6 +114,8 @@ const listing = async (call: Call, path: string): Promise<Entry[]> => {
 export class Transfer {
   /** What failed inside merged folders (path: error). */
   errors: string[] = [];
+  /** Kept both inside merged folders: the paths they got. */
+  keptInside: string[] = [];
   constructor(
     private call: Call,
     private batch: Batch,
@@ -150,8 +155,9 @@ export class Transfer {
   async one(item: Side, from: string, to: string, mode: Mode = 'fail', batch = this.batch): Promise<{ path: string; renamed: boolean; partial?: boolean } | 'skipped'> {
     try {
       const r = await this.call<{ path: string }>('POST', this.copy ? '/api/files/copy' : '/api/files/move', { from, to, on_conflict: mode });
-      // (Compared as the server writes paths: no empty parts.)
-      return { path: r.path, renamed: r.path !== to.split('/').filter(Boolean).join('/') };
+      // (Only "keep both" picks another name; compared as the server writes
+      // paths: no empty parts.)
+      return { path: r.path, renamed: mode === 'rename' && r.path !== to.split('/').filter(Boolean).join('/') };
     } catch (e) {
       if (!(e instanceof ApiError && e.status === 409 && e.code === 'exists' && mode === 'fail')) throw e;
       const there: Existing | Side = e.details ?? { is_dir: false };
@@ -208,6 +214,7 @@ export class Transfer {
       try {
         const r = await this.one(e, join(from, e.name), join(to, e.name), 'fail', batch);
         if (r === 'skipped' || r.partial) whole = false;
+        if (r !== 'skipped' && r.renamed) this.keptInside.push(r.path);
         if (r !== 'skipped') any = true;
       } catch (err) {
         // (A folder inside that failed as a whole said where already.)

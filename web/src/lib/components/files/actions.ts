@@ -24,7 +24,7 @@ export async function rename(c: FilesController, e: Entry) {
 
 /** Move or copy one item, asking when its name is taken there. */
 async function transfer(c: FilesController, e: Entry, from: string, to: string, copy: boolean, verb = copy ? 'Copied' : 'Moved', noMerge = false) {
-  const { Batch, Stopped, Transfer, partly } = await import('./transfer');
+  const { Batch, Stopped, Transfer, partly, keptInside } = await import('./transfer');
   // (A merge is many requests: nothing else starts meanwhile.)
   if (c.busy) return c.waitForBusy();
   c.busy = true;
@@ -40,11 +40,13 @@ async function transfer(c: FilesController, e: Entry, from: string, to: string, 
   if (r === 'skipped') toast(`${batch.stopped ? 'Stopped' : 'Skipped'}: “${e.name}” stays where it was.`, 'info');
   if (r !== 'skipped' && r.renamed) toast(`${verb} as “${r.path.slice(r.path.lastIndexOf('/') + 1)}”.`, 'success');
   if (r !== 'skipped' && r.partial) toast(partly([e.name], x.errors), x.errors.length ? 'error' : 'info');
+  if (x.keptInside.length) toast(keptInside(x.keptInside), 'info');
 }
 
 /** A copy beside it, as "name (2)". */
 export async function duplicate(c: FilesController, e: Entry) {
   c.menu = null;
+  if (c.busy) return c.waitForBusy();
   const p = join(c.listedPath, e.name);
   void c.act(async () => {
     const r = await api<{ path: string }>('POST', '/api/files/copy', { from: p, to: p, on_conflict: 'rename' });
