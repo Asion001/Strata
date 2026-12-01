@@ -267,7 +267,7 @@ describe('merging a folder into one of its name', () => {
     const t = tree();
     t.broken.add('delete:a/d');
     const r = await run(t, answers({ action: 'replace', all: true }, { action: 'replace', all: true }).ask, false, 'a', 'b', ['d']);
-    expect(r).toMatchObject({ done: ['d'], partial: ['d'], failed: [] });
+    expect(r).toMatchObject({ done: ['d'], partial: [], failed: [] });
     expect(t.dump()).toMatchObject({ 'a/d': '<dir>', 'b/d/same': 'new' });
   });
 

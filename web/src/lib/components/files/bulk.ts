@@ -194,7 +194,7 @@ export async function transferPicked(c: FilesController, copy: boolean) {
   // (Kept both under another name: said so, when it is just one.)
   const kept = [...t.renamed.values()];
   const doneText = kept.length === 1 && o.done.length === 1 ? `${copy ? 'Copied' : 'Moved'} as “${kept[0].slice(kept[0].lastIndexOf('/') + 1)}”.` : undefined;
-  if (!o.done.length && !o.failed.length && o.skipped.length) toast(`Nothing ${copy ? 'copied' : 'moved'}: skipped.`, 'info');
+  if (!o.done.length && !o.failed.length && !t.partial.length && o.skipped.length) toast(`Nothing ${copy ? 'copied' : 'moved'}: skipped.`, 'info');
   if (t.partial.length) toast(partly(t.partial, x.errors), x.errors.length ? 'error' : 'info');
   return finish(c, o, copy ? 'copy' : 'move', dir, true, undefined, doneText);
 }

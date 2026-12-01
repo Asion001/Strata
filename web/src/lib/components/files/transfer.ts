@@ -208,7 +208,7 @@ export class Transfer {
       try {
         if (!(await listing(this.call, from)).length) await this.call('POST', '/api/files/delete', { paths: [from] });
       } catch {
-        return { whole: false, any };
+        // (Left over: all the same, all of it went.)
       }
     }
     return { whole, any };

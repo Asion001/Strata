@@ -267,6 +267,9 @@ describe('runner', () => {
     srv = new Server();
     const f = (async () => new Response('<html>', { status: 400, statusText: 'Bad' })) as unknown as typeof fetch;
     expect((await q.run(await fresh(), deps({ fetch: f }))).error).toBe('HTTP 400');
+    // (A JSON null too.)
+    const g = (async () => new Response('null', { status: 400 })) as unknown as typeof fetch;
+    expect((await q.run(await fresh(), deps({ fetch: g }))).error).toBe('HTTP 400');
   });
 
   it('a finished or failed job runs no further', async () => {

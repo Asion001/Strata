@@ -399,7 +399,7 @@ async function call(d: Deps, url: string, init: RequestInit = {}): Promise<Respo
       if (UNREACHABLE.has(r.status) && !own) throw new Offline(`HTTP ${r.status}`);
       // Signed out meanwhile (the session expired): wait for a sign-in.
       if (r.status === 401) throw new Offline('signed out');
-      const b = (await r.json().catch(() => ({}))) as { error?: string; code?: string; details?: Job['existing'] };
+      const b = ((await r.json().catch(() => null)) ?? {}) as { error?: string; code?: string; details?: Job['existing'] };
       throw new HttpError(r.status, b.error ?? `HTTP ${r.status}`, b.code, b.details ?? undefined);
     }
     await d.sleep(attempt);

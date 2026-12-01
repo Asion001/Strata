@@ -146,6 +146,11 @@ function changed(j: Job) {
   // (Another user's job, e.g. still being queued as they left: not listed.)
   if (queueUser !== null && j.user !== queueUser) return;
   const i = uploads.jobs.findIndex((x) => x.id === j.id);
+  // (Out of `decide`: if it comes back there, it is asked about afresh.)
+  if (i >= 0 && uploads.jobs[i].state === 'decide' && j.state !== 'decide') {
+    dismissed.delete(j.id);
+    sticky?.jobs.delete(j.id);
+  }
   if (i >= 0) uploads.jobs[i] = j;
   else uploads.jobs.push(j);
   if (open?.id === j.id && j.state !== 'decide') open.ctl.abort();
@@ -221,9 +226,10 @@ export async function startQueue(user: number, done: (j: Job) => void) {
   if (queueUser !== null && queueUser !== user) {
     // (The new user first, so nothing that ends meanwhile pumps the old.)
     queueUser = user;
-    // (Their answers aren't the new user's.)
+    // (Their answers aren't the new user's, nor their dialog.)
     sticky = null;
     dismissed.clear();
+    open?.ctl.abort();
     again = false;
     drainStop?.abort();
     clearTimeout(retryTimer);
@@ -354,7 +360,12 @@ export async function resolveUpload(id: string, choice: 'replace' | 'rename' | '
   if (choice === 'skip') return cancelUpload(id);
   const queue = await Queue();
   const j = await queue.load(id);
-  if (!j || j.state !== 'decide') return false;
+  if (!j || j.state !== 'decide') {
+    // (Moved on or gone meanwhile, e.g. failed for its lost bytes: shown so.)
+    if (j) changed(j);
+    else uploads.jobs = uploads.jobs.filter((x) => x.id !== id);
+    return false;
+  }
   const n = queue.step(j, { t: 'resolve', choice });
   if (!(await queue.update(n))) {
     uploads.jobs = uploads.jobs.filter((x) => x.id !== id);

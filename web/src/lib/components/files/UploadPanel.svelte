@@ -6,7 +6,10 @@
   import { toast } from '$lib/toast.svelte';
 
   const answer = (id: string, choice: 'replace' | 'rename') =>
-    resolveUpload(id, choice).catch((e) => toast(`Couldn't go on with this upload: ${e instanceof Error ? e.message : e}`, 'error'));
+    resolveUpload(id, choice).then(
+      (ok) => ok || toast('This upload was answered or ended meanwhile.', 'info'),
+      (e) => toast(`Couldn't go on with this upload: ${e instanceof Error ? e.message : e}`, 'error')
+    );
 
   // The last few, and every one waiting for an answer.
   const shown = $derived(uploads.jobs.filter((u, i) => u.state === 'decide' || i >= uploads.jobs.length - 6));
