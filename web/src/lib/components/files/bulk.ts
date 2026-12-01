@@ -193,5 +193,6 @@ export async function transferPicked(c: FilesController, copy: boolean) {
   const kept = [...t.renamed.values()];
   const doneText = kept.length === 1 && o.done.length === 1 ? `${copy ? 'Copied' : 'Moved'} as “${kept[0].slice(kept[0].lastIndexOf('/') + 1)}”.` : undefined;
   if (!o.done.length && !o.failed.length && o.skipped.length) toast(`Nothing ${copy ? 'copied' : 'moved'}: skipped.`, 'info');
+  if (t.partial.length) toast(`Merged ${t.partial.map((n) => `“${n}”`).join(', ')}; what you skipped stayed where it was.`, 'info');
   return finish(c, o, copy ? 'copy' : 'move', dir, true, undefined, doneText);
 }

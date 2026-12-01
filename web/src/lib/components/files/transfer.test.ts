@@ -184,6 +184,7 @@ describe('merging a folder into one of its name', () => {
     const { ask, asked } = answers({ action: 'replace', all: false }, { action: 'replace', all: false }, { action: 'replace', all: false });
     const r = await run(t, ask, false, 'a', 'b', ['d']);
     expect(r.done).toEqual(['d']);
+    expect(r.partial).toEqual([]);
     expect(asked.map((a) => [a.name, a.existing.is_dir])).toEqual([
       ['d', true],
       ['same', false],
@@ -206,8 +207,18 @@ describe('merging a folder into one of its name', () => {
     const { ask } = answers({ action: 'replace', all: false }, { action: 'skip', all: false }, { action: 'replace', all: false });
     const r = await run(t, ask, false, 'a', 'b', ['d']);
     expect(r.done).toEqual(['d']);
+    expect(r.partial).toEqual(['d']);
     expect(t.dump()).toMatchObject({ 'a/d/same': 'new', 'a/d/mnt1/x': 'm', 'b/d/same': 'old', 'b/d/only-new': 'n' });
     expect(t.get('a/d/sub')).toBeUndefined();
+  });
+
+  it('skipped deeper down, the folders above it stay too, and it says so', async () => {
+    const t = tree().add('b/d/sub/deep', 'old2');
+    const replace = { action: 'replace', all: false } as const;
+    const { ask } = answers(replace, replace, replace, { action: 'skip', all: false });
+    const r = await run(t, ask, false, 'a', 'b', ['d']);
+    expect(r.partial).toEqual(['d']);
+    expect(t.dump()).toEqual({ 'a/d/sub/deep': 'n2', 'b/d/same': 'new', 'b/d/only-old': 'o', 'b/d/only-new': 'n', 'b/d/sub/deeper': 'o2', 'b/d/sub/deep': 'old2' });
   });
 
   it('keeping both folders needs no merge', async () => {

@@ -139,6 +139,37 @@ pub async fn check_not_busy_inside(st: &AppState, user_id: i64, path: &str) -> A
     settle_inside(st, &inside).await
 }
 
+/// A replace that stops before the old item goes: the old one stays; so
+/// does the source of a move, which is now the staged item: put it back
+/// where it was. A copy's staged item goes. Answers `e`, or what is kept
+/// where, if a move can't go back.
+#[allow(clippy::too_many_arguments)]
+async fn undo_staged(
+    st: &AppState,
+    user_id: i64,
+    staged: &str,
+    to: &str,
+    is_dir: bool,
+    is_move: bool,
+    from: &str,
+    e: ApiError,
+) -> ApiError {
+    if !is_move {
+        let _ = vfs::delete(st, user_id, staged, false).await;
+        return e;
+    }
+    if vfs::move_path(st, user_id, staged, from).await.is_ok() {
+        return e;
+    }
+    e.log_internal();
+    let name = paths::split(to).unwrap().1;
+    conflict(format!(
+        "couldn't replace “{name}” ({}); the item is kept as {}",
+        e.public_message(),
+        kept_where(st, user_id, staged, to, is_dir).await
+    ))
+}
+
 /// Settle what crashed replaces left inside a folder (its claim key and a
 /// "/") now, before it moves or goes: a staged item carried off with it
 /// would lose its row and stay hidden. Compared in storage, whoever staged
@@ -485,9 +516,10 @@ where
         }
         return Err(e);
     }
-    // (Once more, just before: a write inside may have started meanwhile.)
-    if is_dir {
-        check_not_busy_inside(st, user_id, to).await?;
+    // (Once more, just before: a write inside may have started meanwhile.
+    // Then the new one may not stay hidden: put back as below.)
+    if is_dir && let Err(e) = check_not_busy_inside(st, user_id, to).await {
+        return Err(undo_staged(st, user_id, staged, to, is_dir, is_move, from, e).await);
     }
     // Whole now (recorded first: after a crash past this point, a copy may
     // be all there is). Only now does the old one go (to the trash where
@@ -506,21 +538,7 @@ where
         Err(e) => Err(e.into()),
     };
     if let Err(e) = gone {
-        // The old one stays; so does the source of a move, which is now
-        // the staged item: put it back where it was.
-        if is_move {
-            if vfs::move_path(st, user_id, staged, from).await.is_err() {
-                e.log_internal();
-                return Err(conflict(format!(
-                    "couldn't replace “{name}” ({}); the item is kept as {}",
-                    e.public_message(),
-                    kept_where(st, user_id, staged, to, is_dir).await
-                )));
-            }
-        } else {
-            let _ = vfs::delete(st, user_id, staged, false).await;
-        }
-        return Err(e);
+        return Err(undo_staged(st, user_id, staged, to, is_dir, is_move, from, e).await);
     }
     // (Once more if the first try fails: the name is free now, and the new
     // item belongs there.)
@@ -554,8 +572,12 @@ pub async fn reconcile(st: &AppState) -> ApiResult<usize> {
     .await?;
     let mut settled = 0;
     for row in rows {
-        if settle(st, row).await? {
-            settled += 1;
+        // (One that fails waits for the next run; the others go on.)
+        let id = row.0;
+        match settle(st, row).await {
+            Ok(true) => settled += 1,
+            Ok(false) => {}
+            Err(e) => tracing::warn!("staged item {id} not settled, the next run tries again: {e}"),
         }
     }
     Ok(settled)

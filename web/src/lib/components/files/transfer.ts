@@ -54,6 +54,8 @@ export type Tally = {
   failed: { name: string; error: string }[];
   /** Kept both: name -> the path it got. */
   renamed: Map<string, string>;
+  /** Merged, but what was skipped inside stayed where it was. */
+  partial: string[];
 };
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -69,7 +71,7 @@ export class Transfer {
 
   /** Move or copy `items` of `fromDir` into `toDir`, each under its name. */
   async all(items: Pick<Entry, 'name' | 'is_dir' | 'size' | 'mtime'>[], fromDir: string, toDir: string): Promise<Tally> {
-    const t: Tally = { done: [], skipped: [], failed: [], renamed: new Map() };
+    const t: Tally = { done: [], skipped: [], failed: [], renamed: new Map(), partial: [] };
     await this.#countAhead(items.map((i) => i.name), toDir);
     for (const item of items) {
       if (this.batch.stopped) {
@@ -82,6 +84,7 @@ export class Transfer {
         else {
           t.done.push(item.name);
           if (r.renamed) t.renamed.set(item.name, r.path);
+          if (r.partial) t.partial.push(item.name);
         }
       } catch (e) {
         if (e instanceof Stopped) t.skipped.push(item.name);
@@ -91,8 +94,9 @@ export class Transfer {
     return t;
   }
 
-  /** One item; a folder merged into another goes item by item. */
-  async one(item: Side, from: string, to: string, mode: Mode = 'fail'): Promise<{ path: string; renamed: boolean } | 'skipped'> {
+  /** One item; a folder merged into another goes item by item (`partial`
+   *  when some of it was skipped and stayed). */
+  async one(item: Side, from: string, to: string, mode: Mode = 'fail'): Promise<{ path: string; renamed: boolean; partial?: boolean } | 'skipped'> {
     try {
       const r = await this.call<{ path: string }>('POST', this.copy ? '/api/files/copy' : '/api/files/move', { from, to, on_conflict: mode });
       return { path: r.path, renamed: r.path !== to };
@@ -106,8 +110,8 @@ export class Transfer {
       if (d === 'rename') return this.one(item, from, to, 'rename');
       if (item.is_dir && there.is_dir) {
         // (What it skipped stays where it was, with its folder.)
-        await this.#merge(from, to);
-        return { path: to, renamed: false };
+        const whole = await this.#merge(from, to);
+        return { path: to, renamed: false, partial: !whole };
       }
       return this.one(item, from, to, 'replace');
     }
@@ -129,7 +133,7 @@ export class Transfer {
         continue;
       }
       const r = await this.one(e, join(from, e.name), join(to, e.name));
-      if (r === 'skipped') whole = false;
+      if (r === 'skipped' || r.partial) whole = false;
     }
     // (Only when nothing was left behind, and nothing came in meanwhile.)
     if (whole && !this.copy && !(await listing(this.call, from)).length) {

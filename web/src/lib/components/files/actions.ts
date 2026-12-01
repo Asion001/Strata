@@ -30,6 +30,7 @@ async function transfer(e: Entry, from: string, to: string, copy: boolean) {
     throw err;
   });
   if (r !== 'skipped' && r.renamed) toast(`${copy ? 'Copied' : 'Moved'} as “${r.path.slice(r.path.lastIndexOf('/') + 1)}”.`, 'success');
+  if (r !== 'skipped' && r.partial) toast(`Merged “${e.name}”; what you skipped stayed where it was.`, 'info');
 }
 
 /** A copy beside it, as "name (2)". */

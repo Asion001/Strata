@@ -894,3 +894,63 @@ async fn a_folder_is_settled_before_it_moves() {
         b"moved"
     );
 }
+
+#[tokio::test]
+async fn a_write_starting_inside_mid_replace_puts_the_new_folder_back() {
+    use std::sync::{Arc, Mutex};
+    use strata_server::conflicts::{OnConflict, Source, place, write_at};
+    let Some(t) = app_with(|c| c.busy_wait_ms = 100).await else {
+        return;
+    };
+    let uid: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'admin'")
+        .fetch_one(&t.st.db)
+        .await
+        .unwrap();
+    t.upload("m/src/new.txt", b"new").await;
+    t.upload("m/to/old.txt", b"old").await;
+    for copy in [false, true] {
+        let held = Arc::new(Mutex::new(None));
+        let st = t.st.clone();
+        let r = write_at(
+            &t.st,
+            uid,
+            "m/to",
+            true,
+            OnConflict::Replace,
+            if copy {
+                Source::Copy("m/src")
+            } else {
+                Source::Move("m/src")
+            },
+            |at, _| {
+                let (st, held) = (st.clone(), held.clone());
+                async move {
+                    if copy {
+                        strata_server::vfs::copy_path(&st, uid, "m/src", &at).await?;
+                    } else {
+                        strata_server::vfs::move_path(&st, uid, "m/src", &at).await?;
+                    }
+                    // (An upload into the old folder starts meanwhile.)
+                    let claim = place(&st, uid, "m/to/up.txt", false, OnConflict::Fail).await?;
+                    *held.lock().unwrap() = Some(claim);
+                    Ok(())
+                }
+            },
+        )
+        .await;
+        assert!(
+            matches!(r, Err(strata_server::error::ApiError::Unavailable(_))),
+            "copy {copy}: {r:?}"
+        );
+        drop(held);
+        // The old one stays, and the source is back where it was, shown.
+        assert_eq!(t.names("m/to").await, vec!["old.txt"], "copy {copy}");
+        assert_eq!(t.names("m").await, vec!["src", "to"], "copy {copy}");
+        assert_eq!(t.download("m/src/new.txt").await, b"new");
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM staged_items")
+            .fetch_one(&t.st.db)
+            .await
+            .unwrap();
+        assert_eq!(left, 0, "copy {copy}");
+    }
+}
