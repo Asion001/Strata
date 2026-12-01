@@ -341,6 +341,47 @@ describe('a taken name', () => {
     expect(r.unsure).toBeUndefined();
   });
 
+  it('an earlier commit attempt with no answer counts, whatever the last one met', async () => {
+    // (Unanswered while online, then the device went offline.)
+    let up = true;
+    const f = (async (u: string, i: RequestInit) => {
+      if (u.endsWith('/commit')) {
+        up = false;
+        throw new TypeError('network');
+      }
+      return srv.fetch(u, i);
+    }) as unknown as typeof fetch;
+    const j = await fresh();
+    await expect(q.run(j, deps({ fetch: f, online: () => up }))).rejects.toBeInstanceOf(q.Offline);
+    expect((await q.load(j.id))!.unsure).toBe(true);
+    // (Unanswered, then a 404: the session it may have used up. Restarted,
+    // as one that may be saved already.)
+    let once = true;
+    const g = (async (u: string, i: RequestInit) => {
+      if (u.endsWith('/commit') && once) {
+        once = false;
+        throw new TypeError('network');
+      }
+      return srv.fetch(u, i);
+    }) as unknown as typeof fetch;
+    let lost = true;
+    srv.fail = (u, m) => (u.endsWith('/commit') && m === 'POST' && lost ? ((lost = false), 404) : null);
+    const seen: q.Job[] = [];
+    const k = await q.run(await fresh(), deps({ fetch: g, online: () => true, changed: (x) => void seen.push(x) }));
+    expect(k.state).toBe('done');
+    expect(seen.some((x) => x.maybeSaved)).toBe(true);
+    // (Only a gateway's answer, a timeout: no answer from the server.)
+    srv.fail = (u, m) => (u.endsWith('/commit') && m === 'POST' ? 524 : null);
+    const h = (async (u: string, i: RequestInit) => {
+      const r = await srv.fetch(u, i);
+      return r.status === 524 ? new Response('timeout', { status: 524 }) : r;
+    }) as unknown as typeof fetch;
+    const l = await fresh();
+    await expect(q.run(l, deps({ fetch: h }))).rejects.toBeInstanceOf(q.Offline);
+    expect((await q.load(l.id))!.unsure).toBe(true);
+    srv.fail = null;
+  });
+
   it('lost at its commit, then its session too: a name taken now may be itself', () => {
     const sure = job({ state: 'committing', session: 's1' });
     // (A commit answered 404 went nowhere: nothing to doubt.)

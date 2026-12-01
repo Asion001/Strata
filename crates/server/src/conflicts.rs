@@ -216,6 +216,21 @@ pub fn claim_key(st: &AppState, key: String) -> Option<Claim> {
     }
 }
 
+/// Hold the folder at `key` (a claim key) while it is checked empty and
+/// deleted: nothing new is placed anywhere inside it meanwhile.
+pub fn hold_empty(st: &AppState, key: &str) -> Option<Claim> {
+    claim_key(st, format!("empty:{key}"))
+}
+
+/// Whether a folder `key` is inside is held by `hold_empty`.
+fn inside_held(st: &AppState, key: &str) -> bool {
+    let Some((at, path)) = key.split_once(':') else {
+        return false;
+    };
+    let held = |p: &str| st.claims.contains_key(&format!("empty:{at}:{p}"));
+    held("") || path.match_indices('/').any(|(i, _)| held(&path[..i]))
+}
+
 /// "a.txt" → "a (2).txt"; a folder or a leading-dot name keeps its whole
 /// name before the number ("v1.2 (2)", ".env (2)"). A number already in the
 /// name stays: it may be the user's own ("Report (2019) (2).pdf").
@@ -283,6 +298,12 @@ pub async fn place(
                     })?
             }
         };
+        // (After its own claim: a hold taken meanwhile sees that one.)
+        if inside_held(st, &claim_key_of(&m, &rel)) {
+            return Err(ApiError::Unavailable(
+                "the folder is being removed; try again".into(),
+            ));
+        }
         let node = match vfs::stat(st, &m, &rel).await {
             Err(ApiError::NotFound) => {
                 return Ok(Target {

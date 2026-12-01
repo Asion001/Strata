@@ -421,6 +421,10 @@ const PARALLEL = 3;
 /** Confirmed chunks are saved at most this often (ms). */
 export const SAVE_EVERY = 1000;
 
+/** A proxy's answer for a server it can't reach (not the server's own,
+ *  which is JSON). */
+const gateway = (r: Response) => UNREACHABLE.has(r.status) && !(r.headers.get('content-type') ?? '').includes('application/json');
+
 async function call(d: Deps, url: string, init: RequestInit = {}): Promise<Response> {
   for (let attempt = 0; ; attempt++) {
     let r: Response;
@@ -440,8 +444,7 @@ async function call(d: Deps, url: string, init: RequestInit = {}): Promise<Respo
       // down): that is "offline" too; the job waits instead of failing.
       // (The server's own 503, "this storage is offline", is JSON: that is a
       // real answer, about this job only.)
-      const own = (r.headers.get('content-type') ?? '').includes('application/json');
-      if (UNREACHABLE.has(r.status) && !own) throw new Offline(`HTTP ${r.status}`);
+      if (gateway(r)) throw new Offline(`HTTP ${r.status}`);
       // Signed out meanwhile (the session expired): wait for a sign-in.
       if (r.status === 401) throw new Offline(SIGNED_OUT);
       const b = ((await r.json().catch(() => null)) ?? {}) as { error?: string; code?: string; details?: Job['existing'] };
@@ -592,14 +595,22 @@ export async function run(job: Job, d: Deps, signal?: AbortSignal, restarts = 0)
       live();
       // (Written first: a cancel from now on is too late, as for any commit.)
       await go({ t: 'sending' });
-      // (Whether a request may have reached the server: one tried while
-      // the device was online, or stopped on its way.)
+      // (Whether any attempt may have reached the server and gone through
+      // with no answer back: one tried while the device was online that
+      // failed, was stopped on its way, or got only a gateway's answer.)
       let reached = false;
       const tracked: Deps = {
         ...d,
-        fetch: ((u: string, i: RequestInit) => {
-          reached = d.online?.() !== false;
-          return d.fetch(u, i);
+        fetch: (async (u: string, i: RequestInit) => {
+          const online = d.online?.() !== false;
+          try {
+            const r = await d.fetch(u, i);
+            if (gateway(r)) reached ||= online;
+            return r;
+          } catch (err) {
+            reached ||= online;
+            throw err;
+          }
         }) as typeof fetch
       };
       try {
@@ -612,19 +623,17 @@ export async function run(job: Job, d: Deps, signal?: AbortSignal, restarts = 0)
           await go({ t: 'conflict', existing: there });
           return j;
         }
-        if (!(e instanceof HttpError && e.status === 404)) {
-          // (No answer to a request that may have reached the server: it
-          // may have gone through. Kept, even when stopped. Not for a
-          // sign-in asked for: that one went nowhere.)
-          if (reached && !(e instanceof HttpError) && !(e instanceof Offline && e.message === SIGNED_OUT)) {
-            const n = step(j, { t: 'unsure' });
-            if (n !== j && (await update(n))) {
-              j = n;
-              d.changed?.(j);
-            }
+        // (An attempt with no answer may have gone through: kept so, even
+        // when stopped, and when a later one was answered: a 404 then is
+        // a session it may have used up.)
+        if (reached) {
+          const n = step(j, { t: 'unsure' });
+          if (n !== j && (await update(n))) {
+            j = n;
+            d.changed?.(j);
           }
-          throw e;
         }
+        if (!(e instanceof HttpError && e.status === 404)) throw e;
         if (restarts >= 2) throw e; // (never loop on a server that keeps losing it)
         await go({ t: 'gone' });
         // A new session needs the chunks again: with the bytes, read anew

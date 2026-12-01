@@ -983,4 +983,40 @@ async fn a_delete_if_empty_keeps_a_folder_that_has_something_in_it() {
     )
     .await;
     assert!(!t.names("").await.contains(&"full".to_string()));
+
+    // Held while it is checked and goes: nothing new is placed inside.
+    use strata_server::conflicts::{OnConflict, hold_empty, key_of, place};
+    let uid: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'admin'")
+        .fetch_one(&t.st.db)
+        .await
+        .unwrap();
+    t.upload("held/x.txt", b"x").await;
+    let key = key_of(&t.st, uid, "held").await.unwrap();
+    let h = hold_empty(&t.st, &key).unwrap();
+    for inside in ["held/new.txt", "held/sub/new.txt"] {
+        assert!(
+            place(&t.st, uid, inside, false, OnConflict::Fail)
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        place(&t.st, uid, "held-not/new.txt", false, OnConflict::Fail)
+            .await
+            .is_ok()
+    );
+    let (s, v) = t
+        .json(
+            "POST",
+            "/api/files/delete",
+            json!({"paths": ["held"], "if_empty": true}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    drop(h);
+    assert!(
+        place(&t.st, uid, "held/new.txt", false, OnConflict::Fail)
+            .await
+            .is_ok()
+    );
 }

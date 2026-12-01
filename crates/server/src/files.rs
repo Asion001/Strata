@@ -419,7 +419,8 @@ pub struct DeleteBody {
     #[serde(default)]
     pub keep_going: bool,
     /// Only folders with nothing in them (409 otherwise), checked here, just
-    /// before: what a client found empty a moment ago may not be now.
+    /// before: what a client found empty a moment ago may not be now. (The
+    /// root and mount points keep their own answer.)
     #[serde(default)]
     pub if_empty: bool,
 }
@@ -437,6 +438,25 @@ pub struct DeleteResult {
     /// would have had.
     pub error: Option<String>,
     pub status: Option<u16>,
+}
+
+/// Delete the folder `p` only while nothing is in it: held first, so that
+/// nothing new is placed inside between the check and the delete.
+async fn delete_if_empty(
+    st: &AppState,
+    user_id: i64,
+    p: &str,
+    trash: bool,
+) -> ApiResult<vfs::Deleted> {
+    let key = conflicts::key_of(st, user_id, p).await?;
+    let _hold = conflicts::hold_empty(st, &key)
+        .ok_or_else(|| ApiError::Unavailable("the folder is being removed; try again".into()))?;
+    conflicts::check_not_busy_inside(st, user_id, p).await?;
+    let (_, inside) = vfs::list(st, user_id, p).await?;
+    if !inside.is_empty() {
+        return Err(conflict("the folder isn't empty"));
+    }
+    vfs::delete(st, user_id, p, trash).await
 }
 
 pub async fn delete(
@@ -457,14 +477,8 @@ pub async fn delete(
             {
                 vfs::delete(&st, u.id, &p, !b.permanent).await
             }
+            Ok(p) if b.if_empty => delete_if_empty(&st, u.id, &p, !b.permanent).await,
             Ok(p) => match conflicts::check_not_busy_inside(&st, u.id, &p).await {
-                Ok(()) if b.if_empty => match vfs::list(&st, u.id, &p).await {
-                    Ok((_, inside)) if inside.is_empty() => {
-                        vfs::delete(&st, u.id, &p, !b.permanent).await
-                    }
-                    Ok(_) => Err(conflict("the folder isn't empty")),
-                    Err(e) => Err(e),
-                },
                 Ok(()) => vfs::delete(&st, u.id, &p, !b.permanent).await,
                 Err(e) => Err(e),
             },
