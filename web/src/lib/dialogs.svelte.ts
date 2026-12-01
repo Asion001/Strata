@@ -38,6 +38,8 @@ export type ConflictOpts = Common & {
   remaining?: number;
   /** The "apply to all" label, when not "Apply to the other N conflicts". */
   rest?: string;
+  /** Whether Replace (Merge) is offered; by default when both are of a kind. */
+  replace?: boolean;
 };
 /** Replace (Merge, for a folder onto a folder), keep both or skip; `all`:
  *  the same for the rest of the batch. */

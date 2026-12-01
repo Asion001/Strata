@@ -197,7 +197,7 @@ describe('merging a folder into one of its name', () => {
 
   it('a copy leaves the source as it was', async () => {
     const t = tree();
-    const { ask } = answers({ action: 'replace', all: true }, { action: 'replace', all: true });
+    const { ask } = answers({ action: 'replace', all: true }, { action: 'replace', all: true }, { action: 'replace', all: true });
     await run(t, ask, true, 'a', 'b', ['d']);
     expect(t.dump()).toMatchObject({ 'a/d/same': 'new', 'a/d/sub/deep': 'n2', 'b/d/same': 'new', 'b/d/only-old': 'o', 'b/d/sub/deep': 'n2', 'b/d/sub/deeper': 'o2' });
     expect(t.calls.some((c) => c.includes('delete'))).toBe(false);
@@ -266,7 +266,7 @@ describe('merging a folder into one of its name', () => {
   it('a source folder that can\'t be removed after is only left over', async () => {
     const t = tree();
     t.broken.add('delete:a/d');
-    const r = await run(t, answers({ action: 'replace', all: true }, { action: 'replace', all: true }).ask, false, 'a', 'b', ['d']);
+    const r = await run(t, answers({ action: 'replace', all: true }, { action: 'replace', all: true }, { action: 'replace', all: true }).ask, false, 'a', 'b', ['d']);
     expect(r).toMatchObject({ done: ['d'], partial: [], failed: [] });
     expect(t.dump()).toMatchObject({ 'a/d': '<dir>', 'b/d/same': 'new' });
   });
@@ -279,7 +279,7 @@ describe('merging a folder into one of its name', () => {
       if (url.endsWith(`path=${encodeURIComponent('a/d')}`) && ++lists === 2) t.add('a/d/late', 'l');
       return t.call(m, url, body);
     }) as Call;
-    const r = await new Transfer(call, new Batch(answers({ action: 'replace', all: true }, { action: 'replace', all: true }).ask), false).all([entry(t, 'a/d')], 'a', 'b');
+    const r = await new Transfer(call, new Batch(answers({ action: 'replace', all: true }, { action: 'replace', all: true }, { action: 'replace', all: true }).ask), false).all([entry(t, 'a/d')], 'a', 'b');
     expect(r).toMatchObject({ done: ['d'], partial: [] });
     expect(t.dump()).toMatchObject({ 'a/d/late': 'l', 'b/d/same': 'new' });
   });
@@ -287,15 +287,35 @@ describe('merging a folder into one of its name', () => {
   it('"apply to all" out here never covers what is inside: that asks, with a count of its own', async () => {
     const t = tree().add('a/e/same', 'new e').add('b/e/same', 'old e');
     const all = { action: 'replace', all: true } as const;
-    const { ask, asked } = answers(all, all, all);
+    const { ask, asked } = answers(all, all, all, all);
     await run(t, ask, false, 'a', 'b', ['d', 'e']);
-    // d (1 more out here), inside d: same (1 more: sub), inside e: same.
+    // d (1 more out here), inside d: same (1 more: sub), and sub (a folder:
+    // a Replace for files is no Merge), inside e: same.
     expect(asked.map((a) => [a.name, a.remaining])).toEqual([
       ['d', 1],
       ['same', 1],
+      ['sub', 0],
       ['same', 0]
     ]);
     expect(t.dump()).toMatchObject({ 'b/d/same': 'new', 'b/e/same': 'new e' });
+  });
+
+  it('a Replace for all given on a file never merges a folder, nor the other way round', async () => {
+    const t = new Tree().add('a/f', 'new').add('a/d/x', 'n').add('a/g', 'new g').add('b/f', 'old').add('b/d/y', 'o').add('b/g', 'old g');
+    const { ask, asked } = answers({ action: 'replace', all: true }, { action: 'rename', all: false });
+    const r = await run(t, ask, false, 'a', 'b', ['f', 'd', 'g']);
+    expect(asked.map((a) => a.name)).toEqual(['f', 'd']);
+    expect([...r.renamed]).toEqual([['d', 'b/d (2)']]);
+    expect(t.dump()).toMatchObject({ 'b/f': 'new', 'b/g': 'new g', 'b/d/y': 'o' });
+  });
+
+  it('a rename never merges: no Merge offered, and none done', async () => {
+    const t = new Tree().add('a/d/x', 'n').add('a/e/y', 'o');
+    const { ask, asked } = answers({ action: 'replace', all: false });
+    const x = new Transfer(t.call, new Batch(ask, undefined, true), false);
+    expect(await x.one({ is_dir: true }, 'a/d', 'a/e')).toEqual({ path: 'a/e (2)', renamed: true });
+    expect(asked[0].replace).toBe(false);
+    expect(t.dump()).toMatchObject({ 'a/e/y': 'o', 'a/e (2)/x': 'n' });
   });
 
   it('a folder never merges into itself (a rename to inside it)', async () => {

@@ -19,13 +19,13 @@ export async function rename(c: FilesController, e: Entry) {
   c.menu = null;
   const dir = c.listedPath;
   const name = await promptDialog({ title: `Rename “${e.name}”`, label: 'New name', value: e.name, confirm: 'Rename' });
-  if (name && name !== e.name) void c.act(() => transfer(e, join(dir, e.name), join(dir, name), false, 'Renamed'));
+  if (name && name !== e.name) void c.act(() => transfer(e, join(dir, e.name), join(dir, name), false, 'Renamed', true));
 }
 
 /** Move or copy one item, asking when its name is taken there. */
-async function transfer(e: Entry, from: string, to: string, copy: boolean, verb = copy ? 'Copied' : 'Moved') {
+async function transfer(e: Entry, from: string, to: string, copy: boolean, verb = copy ? 'Copied' : 'Moved', noMerge = false) {
   const { Batch, Stopped, Transfer, partly } = await import('./transfer');
-  const x = new Transfer(api, new Batch(conflictDialog), copy);
+  const x = new Transfer(api, new Batch(conflictDialog, undefined, noMerge), copy);
   const r = await x.one(e, from, to).catch((err) => {
     if (err instanceof Stopped) return 'skipped' as const;
     throw err;

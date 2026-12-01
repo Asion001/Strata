@@ -21,12 +21,17 @@ export class Stopped extends Error {
 /** The answers of one batch: asks, and remembers "apply to all". */
 export class Batch {
   #sticky: Choice['action'] | null = null;
+  /** Whether the sticky answer was given about a folder (a Replace for
+   *  files is no Merge for folders, nor the other way round). */
+  #stickyDir = false;
   #stop: { stopped: boolean };
   /** Paths known to be taken and not come to yet (for "apply to the other N"). */
   #ahead = new Set<string>();
   constructor(
     private ask: Ask,
-    stop = { stopped: false }
+    stop = { stopped: false },
+    /** No Merge offered (a rename: merging is no rename). */
+    private noMerge = false
   ) {
     this.#stop = stop;
   }
@@ -39,7 +44,7 @@ export class Batch {
    *  given out here never covers what no one was told about), the same
    *  cancel. */
   inner() {
-    return new Batch(this.ask, this.#stop);
+    return new Batch(this.ask, this.#stop, this.noMerge);
   }
 
   /** These paths are taken. */
@@ -56,17 +61,21 @@ export class Batch {
     if (this.stopped) return 'stop';
     this.passed(path);
     // (A file and a folder can't replace each other: that one asks.)
-    const canReplace = existing.is_dir === incoming.is_dir;
-    if (this.#sticky && (this.#sticky !== 'replace' || canReplace)) return this.#sticky;
+    const canReplace = existing.is_dir === incoming.is_dir && !(this.noMerge && existing.is_dir);
+    if (this.#sticky && (this.#sticky !== 'replace' || (canReplace && existing.is_dir === this.#stickyDir))) return this.#sticky;
     const name = path.slice(path.lastIndexOf('/') + 1);
     const kind = existing.is_dir ? 'A folder' : 'A file';
-    const c = await this.ask({ title: `${kind} named “${name}” is already there`, name, existing, incoming, remaining: this.#ahead.size });
+    const c = await this.ask({ title: `${kind} named “${name}” is already there`, name, existing, incoming, remaining: this.#ahead.size, replace: canReplace });
     if (!c) {
       this.#stop.stopped = true;
       return 'stop';
     }
-    if (c.all) this.#sticky = c.action;
-    return c.action;
+    if (c.all) {
+      this.#sticky = c.action;
+      this.#stickyDir = existing.is_dir;
+    }
+    // (Never a Replace where none was offered.)
+    return c.action === 'replace' && !canReplace ? 'rename' : c.action;
   }
 }
 

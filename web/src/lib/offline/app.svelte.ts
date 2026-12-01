@@ -360,7 +360,7 @@ export async function resolveUpload(id: string, choice: 'replace' | 'rename' | '
   if (choice === 'skip') return cancelUpload(id);
   const queue = await Queue();
   const j = await queue.load(id);
-  if (!j || j.state !== 'decide') {
+  if (!j || j.state !== 'decide' || j.user !== queueUser) {
     // (Moved on or gone meanwhile, e.g. failed for its lost bytes: shown so.)
     if (j) changed(j);
     else uploads.jobs = uploads.jobs.filter((x) => x.id !== id);
@@ -393,7 +393,8 @@ async function askAboutUploads() {
   try {
     const { conflictDialog, withdrawn } = await import('$lib/dialogs.svelte');
     for (;;) {
-      const waiting = uploads.jobs.filter((j) => j.state === 'decide' && !dismissed.has(j.id));
+      // (Only this user's: another's left during a switch is not theirs to answer.)
+      const waiting = uploads.jobs.filter((j) => j.state === 'decide' && j.user === queueUser && !dismissed.has(j.id));
       const j = waiting[0];
       if (!j) break;
       let action = sticky?.jobs.has(j.id) ? sticky.action : null;
@@ -432,7 +433,11 @@ async function askAboutUploads() {
       const choice = action === 'replace' && j.existing?.is_dir ? 'rename' : action;
       // (One that can't be answered now stays in the panel; the rest go on.)
       try {
-        if (!(await resolveUpload(j.id, choice))) dismissed.add(j.id);
+        if (!(await resolveUpload(j.id, choice))) {
+          dismissed.add(j.id);
+          const { toast } = await import('$lib/toast.svelte');
+          toast(`“${j.path}” was answered or ended meanwhile.`, 'info');
+        }
       } catch (e) {
         dismissed.add(j.id);
         const { toast } = await import('$lib/toast.svelte');

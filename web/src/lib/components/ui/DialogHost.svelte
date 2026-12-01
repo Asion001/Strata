@@ -151,7 +151,7 @@
       <!-- A folder onto a folder merges; a file and a folder can't replace
            each other (only keep both or skip). -->
       {@const merge = o.existing.is_dir && o.incoming.is_dir}
-      {@const canReplace = o.existing.is_dir === o.incoming.is_dir}
+      {@const canReplace = o.replace ?? o.existing.is_dir === o.incoming.is_dir}
       <form class="grid gap-4 p-6" onsubmit={(e) => { e.preventDefault(); r.done({ action: 'rename', all }); }}>
         <div class="grid gap-2">
           <h2 id={titleId} class="text-lg leading-none font-semibold">{o.title}</h2>

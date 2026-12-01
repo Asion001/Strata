@@ -570,17 +570,24 @@ pub async fn reconcile(st: &AppState) -> ApiResult<usize> {
     .bind(STALE_SECS as f64)
     .fetch_all(&st.db)
     .await?;
-    let mut settled = 0;
+    let (total, mut settled, mut failed) = (rows.len(), 0, None);
     for row in rows {
         // (One that fails waits for the next run; the others go on.)
         let id = row.0;
         match settle(st, row).await {
             Ok(true) => settled += 1,
             Ok(false) => {}
-            Err(e) => tracing::warn!("staged item {id} not settled, the next run tries again: {e}"),
+            Err(e) => {
+                tracing::warn!("staged item {id} not settled, the next run tries again: {e}");
+                failed = Some((failed.map_or(0, |(n, _)| n) + 1, e));
+            }
         }
     }
-    Ok(settled)
+    // (Every one failing is no "nothing to settle": the error is the answer.)
+    match failed {
+        Some((n, e)) if n == total => Err(e),
+        _ => Ok(settled),
+    }
 }
 
 /// Settle one stale row; whether it is done with.
