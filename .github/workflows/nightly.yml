@@ -182,8 +182,7 @@ jobs:
       - name: Web dependencies (BLAKE3 for the upload chunk)
         working-directory: web
         run: npm ci
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: oha
+      - name: oha (the HTTP load generator)
+        run: cargo install oha --version 1.17.0 --locked
       - name: Load test
         run: scripts/load-test.sh
