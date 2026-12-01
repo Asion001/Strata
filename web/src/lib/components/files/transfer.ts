@@ -144,7 +144,8 @@ export class Transfer {
   async one(item: Side, from: string, to: string, mode: Mode = 'fail', batch = this.batch): Promise<{ path: string; renamed: boolean; partial?: boolean } | 'skipped'> {
     try {
       const r = await this.call<{ path: string }>('POST', this.copy ? '/api/files/copy' : '/api/files/move', { from, to, on_conflict: mode });
-      return { path: r.path, renamed: r.path !== to };
+      // (Compared as the server writes paths: no empty parts.)
+      return { path: r.path, renamed: r.path !== to.split('/').filter(Boolean).join('/') };
     } catch (e) {
       if (!(e instanceof ApiError && e.status === 409 && e.code === 'exists' && mode === 'fail')) throw e;
       const there: Existing | Side = e.details ?? { is_dir: false };
@@ -161,12 +162,12 @@ export class Transfer {
         const { whole, any } = await this.#merge(from, to, batch.inner());
         // (Nothing of it went: said as for a file, and only once.)
         if (!whole && !any) {
-          if (batch.stopped) throw new Stopped();
           const last = this.errors.at(-1);
-          if (this.errors.length > errors) {
-            this.errors.length = errors;
-            throw new Inner(last!);
-          }
+          const failed = this.errors.length > errors;
+          // (Said once, or not at all for one cancelled.)
+          this.errors.length = errors;
+          if (batch.stopped) throw new Stopped();
+          if (failed) throw new Inner(last!);
           return 'skipped';
         }
         return { path: to, renamed: false, partial: !whole };

@@ -79,8 +79,10 @@ export function step(j: Job, e: Event): Job {
       if (j.state !== 'uploading' && j.state !== 'committing') return j;
       // Start over with a new session (the chunks stay hashed). Committing
       // the same bytes again is harmless; guessing "it went through" isn't.
-      // (Lost at its commit: if its name is taken now, that may be itself.)
-      return { ...j, state: 'uploading', session: null, sent: [], skipped: 0, maybeSaved: j.maybeSaved || j.state === 'committing' };
+      // (Lost at its commit: if its name is taken now, that may be itself,
+      // so a "keep both" is asked again rather than saving it twice.)
+      if (j.state === 'committing') return { ...j, state: 'uploading', session: null, sent: [], skipped: 0, maybeSaved: true, conflict: j.conflict === 'rename' ? undefined : j.conflict };
+      return { ...j, state: 'uploading', session: null, sent: [], skipped: 0 };
     case 'conflict':
       if (j.state !== 'uploading' && j.state !== 'committing') return j;
       // (Its session and chunks stay: an answer goes on from there.)
@@ -88,7 +90,7 @@ export function step(j: Job, e: Event): Job {
     case 'resolve':
       if (j.state !== 'decide') return j;
       // (Taken at its commit: only the commit is left, with no bytes needed.)
-      return { ...j, state: onlyCommitLeft(j) ? 'committing' : 'queued', conflict: e.choice, existing: undefined };
+      return { ...j, state: onlyCommitLeft(j) ? 'committing' : 'queued', conflict: e.choice, existing: undefined, maybeSaved: undefined };
     case 'fail':
       if (!isActive(j) || j.state === 'decide') return j;
       return { ...j, state: 'failed', error: e.error };
@@ -96,7 +98,7 @@ export function step(j: Job, e: Event): Job {
       if (j.state !== 'failed') return j;
       // A new session (the old one may be what failed: a changed folder).
       // A taken name is asked about again: what is there may be new.
-      return { ...j, state: 'queued', error: undefined, session: null, sent: [], skipped: 0, conflict: undefined };
+      return { ...j, state: 'queued', error: undefined, session: null, sent: [], skipped: 0, conflict: undefined, maybeSaved: undefined };
     case 'cancel':
       if (!isActive(j) && j.state !== 'failed') return j;
       return { ...j, state: 'cancelled' };

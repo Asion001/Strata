@@ -313,7 +313,14 @@ describe('a taken name', () => {
     const g = q.step(c, { t: 'gone' });
     expect(g).toMatchObject({ state: 'uploading', session: null, maybeSaved: true });
     // (Not from a session lost while sending.)
-    expect(q.step(job({ state: 'uploading', session: 's1' }), { t: 'gone' }).maybeSaved).toBe(false);
+    expect(q.step(job({ state: 'uploading', session: 's1' }), { t: 'gone' }).maybeSaved).toBeUndefined();
+    // "Keep both" is asked again (saving it twice would be two copies); Replace stays.
+    expect(q.step({ ...c, conflict: 'rename' }, { t: 'gone' }).conflict).toBeUndefined();
+    expect(q.step({ ...c, conflict: 'replace' }, { t: 'gone' }).conflict).toBe('replace');
+    // An answer, or a retry, is past it.
+    const d = q.step({ ...g, state: 'decide' }, { t: 'resolve', choice: 'replace' });
+    expect(d.maybeSaved).toBeUndefined();
+    expect(q.step({ ...g, state: 'failed' }, { t: 'retry' }).maybeSaved).toBeUndefined();
   });
 
   it('waits for a decision at create, before any byte is sent', async () => {
