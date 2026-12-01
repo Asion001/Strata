@@ -69,7 +69,8 @@ class Tree {
     const { from, to, on_conflict: mode } = body;
     if (this.broken.has(from)) throw new ApiError(500, `can't ${copy ? 'copy' : 'move'} ${from}`);
     const src = this.get(from)!;
-    let [dir, name] = this.#parent(to);
+    const [dir, first] = this.#parent(to);
+    let name = first;
     const there = dir.kids.get(name);
     if (there) {
       if (mode === 'fail') {

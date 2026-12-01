@@ -8,7 +8,7 @@
 // what is still missing and sends only that, never a finished chunk again.
 
 import { byUser, db, tx } from './idb';
-import { isActive, type Chunk, type Job, type State } from './jobs';
+import { isActive, type Chunk, type Job } from './jobs';
 
 export * from './jobs';
 
@@ -566,7 +566,7 @@ export async function run(job: Job, d: Deps, signal?: AbortSignal, restarts = 0)
             try {
               body = await j.blob.slice(c.offset, c.offset + c.size).arrayBuffer();
             } catch (e) {
-              throw new Error(`The file can't be read any more (${(e as Error)?.name ?? 'error'}); add it again.`);
+              throw new Error(`The file can't be read any more (${(e as Error)?.name ?? 'error'}); add it again.`, { cause: e });
             }
             try {
               await call(d, `/api/uploads/${session}/chunks/${c.hash}`, { method: 'PUT', body, signal });

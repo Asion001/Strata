@@ -1,0 +1,123 @@
+name: Bench
+
+# Criterion benches (crates/*/benches). On a pull request, the base commit and
+# this change are benched one after the other in this job, on this runner,
+# and the job fails on a regression over 10% (shared runners vary too much
+# between machines for a stored wall-clock baseline). Every run also checks
+# the performance targets (scripts/bench-check.py). On main, the results are
+# kept as the baseline artifact. The load test runs nightly (nightly.yml).
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: bench-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  bench:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: strata
+          POSTGRES_PASSWORD: strata
+          POSTGRES_DB: strata
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U strata" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      STRATA_TEST_DATABASE_URL: postgres://strata:strata@localhost:5432/strata
+      CARGO_TERM_COLOR: always
+      # Base and head share one target dir (and so target/criterion).
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: bench
+      - name: Runner
+        run: |
+          {
+            echo "### Runner"
+            echo
+            echo "$(nproc) cores: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2-)"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+      # Postgres for timing: no checkpoint during the run, WAL files not
+      # zero-filled, no autovacuum (the db bench vacuums by itself). Shared
+      # by the base and head runs, so it doesn't favour either.
+      - name: Postgres settings
+        env:
+          PGPASSWORD: strata
+        run: |
+          for s in "checkpoint_timeout = '1h'" "max_wal_size = '16GB'" "min_wal_size = '4GB'" "wal_init_zero = off" "autovacuum = off"; do
+            psql -h localhost -U strata -d strata -qc "ALTER SYSTEM SET $s"
+          done
+          psql -h localhost -U strata -d strata -qAtc "SELECT pg_reload_conf()" >/dev/null
+          # WAL files made now and kept for reuse (min_wal_size), so neither
+          # run pays for making them (the first one did, by 5% to 50%).
+          psql -h localhost -U strata -d strata -qc "CREATE TABLE wal_fill AS SELECT g, md5(g::text) AS m FROM generate_series(1, 15000000) g" \
+            -c "DROP TABLE wal_fill" -c "CHECKPOINT"
+          psql -h localhost -U strata -d strata -qAtc "SHOW checkpoint_timeout; SHOW wal_init_zero; SHOW autovacuum"
+      # (The cache may bring results of an earlier run along.)
+      - name: Clear earlier results
+        run: rm -rf target/criterion
+      - name: Bench the base
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git worktree add "$RUNNER_TEMP/base" "$BASE"
+          cd "$RUNNER_TEMP/base"
+          # (A base from before the benches existed has nothing to compare.)
+          if cargo bench --workspace --bench '*' --no-run; then
+            cargo bench --workspace --bench '*' -- --save-baseline base
+          else
+            echo "The base doesn't build its benches: nothing to compare." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Bench this change
+        run: cargo bench --workspace --bench '*' -- --save-baseline head
+      # (`shell: bash` sets pipefail: tee must not hide a failure.)
+      - name: Targets
+        shell: bash
+        run: python3 scripts/bench-check.py targets head | tee -a "$GITHUB_STEP_SUMMARY"
+      # A bench over 10% is measured again, base then head, and fails only
+      # if it regresses again (A/A runs here showed a rare +12% blip on a
+      # memory-bound bench; everything else stayed within ±5%).
+      - name: Compare with the base
+        if: always() && github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          check=scripts/bench-check.py
+          if python3 $check compare base head --failed "$RUNNER_TEMP/regressed" | tee -a "$GITHUB_STEP_SUMMARY"; then
+            exit 0
+          fi
+          [ -s "$RUNNER_TEMP/regressed" ] || exit 1
+          filter="^($(sed 's/[][\.*^$+?(){}|]/\\&/g' "$RUNNER_TEMP/regressed" | paste -sd'|' -))\$"
+          echo "Measuring again: $(paste -sd' ' "$RUNNER_TEMP/regressed")"
+          (cd "$RUNNER_TEMP/base" && cargo bench --workspace --bench '*' -- --save-baseline base2 "$filter")
+          cargo bench --workspace --bench '*' -- --save-baseline head2 "$filter"
+          python3 $check compare base2 head2 --only "$RUNNER_TEMP/regressed" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          # On main: the baseline. The attempt keeps reruns apart.
+          name: criterion-${{ github.event_name == 'pull_request' && 'pr' || 'main' }}-${{ github.run_attempt }}
+          path: target/criterion
+          retention-days: ${{ github.event_name == 'pull_request' && 14 || 90 }}

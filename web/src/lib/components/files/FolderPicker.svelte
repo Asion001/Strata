@@ -168,7 +168,6 @@
     {#if naming !== null}
       <form class="flex items-start gap-2 border-b border-border p-2" onsubmit={(e) => (e.preventDefault(), create())}>
         <div class="grid flex-1 gap-1">
-          <!-- svelte-ignore a11y_autofocus -->
           <Input
             bind:value={naming}
             oninput={() => (createError = '')}
