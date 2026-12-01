@@ -13,9 +13,9 @@ fn covering(c: &mut Criterion) {
     let mut g = c.benchmark_group("range");
     for (name, start, end) in [
         // A media player's first request, a seek to the middle, the tail.
-        ("covering/head-1MiB", 0, 1 << 20),
-        ("covering/middle-8MiB", total / 2, total / 2 + (8 << 20)),
-        ("covering/last-byte", total - 1, total),
+        ("covering_head-1MiB", 0, 1 << 20),
+        ("covering_middle-8MiB", total / 2, total / 2 + (8 << 20)),
+        ("covering_last-byte", total - 1, total),
     ] {
         g.bench_function(name, |b| {
             b.iter(|| range::covering(black_box(&sizes), black_box(start), black_box(end)))

@@ -3,7 +3,9 @@
 compare two saved baselines of the same machine.
 
   bench-check.py targets BASELINE           the targets, on one run
-  bench-check.py compare BASE HEAD          fail on a regression over 10%
+  bench-check.py compare BASE HEAD [--failed FILE] [--only FILE]
+      fail on a regression over 10%; --failed writes the ids that regressed
+      (to measure them again), --only compares just the ids in FILE
 
 Both print a Markdown table (for the job summary) and exit 1 on a failure.
 """
@@ -92,9 +94,11 @@ def targets(baseline):
     return not failed
 
 
-def compare(base, head):
+def compare(base, head, failed_out=None, only=None):
     rows, failed, new = [], [], []
     for bench in bench_ids():
+        if only is not None and bench not in only:
+            continue
         b, h = median_ns(bench, base), median_ns(bench, head)
         if h is None:
             continue
@@ -107,7 +111,7 @@ def compare(base, head):
         rows.append(f"| `{bench}` | {fmt_ns(b)} | {fmt_ns(h)} | {delta:+.1%} | {mark} |")
         if bad:
             failed.append(bench)
-    print(f"### Benchmarks: this change against its base (same runner, median)\n")
+    print(f"### Benchmarks: {head} against {base} (same runner, median)\n")
     if rows:
         print("| Bench | Base | Head | Change | |\n|---|---|---|---|---|")
         print("\n".join(rows))
@@ -117,13 +121,23 @@ def compare(base, head):
         print(f"\nNew (no base to compare): {', '.join(f'`{n}`' for n in new)}")
     if failed:
         print(f"\n**Regressed over {THRESHOLD:.0%}:** {', '.join(failed)}")
+    if failed_out:
+        Path(failed_out).write_text("".join(f"{b}\n" for b in failed))
     return not failed
 
 
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "targets":
         sys.exit(0 if targets(sys.argv[2]) else 1)
-    if len(sys.argv) == 4 and sys.argv[1] == "compare":
-        sys.exit(0 if compare(sys.argv[2], sys.argv[3]) else 1)
+    if len(sys.argv) >= 4 and sys.argv[1] == "compare":
+        opts = dict(zip(sys.argv[4::2], sys.argv[5::2]))
+        only = opts.get("--only")
+        ok = compare(
+            sys.argv[2],
+            sys.argv[3],
+            failed_out=opts.get("--failed"),
+            only=set(Path(only).read_text().split()) if only else None,
+        )
+        sys.exit(0 if ok else 1)
     print(__doc__, file=sys.stderr)
     sys.exit(2)

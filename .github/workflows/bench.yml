@@ -91,19 +91,26 @@ jobs:
       - name: Bench this change
         run: cargo bench --workspace --bench '*' -- --save-baseline head
       # (`shell: bash` sets pipefail: tee must not hide a failure.)
-      # TEMPORARY (stability check): the same code again, compared.
-      - name: Bench this change again
-        run: cargo bench --workspace --bench '*' -- --save-baseline again
-      - name: A/A
-        shell: bash
-        run: python3 scripts/bench-check.py compare head again | tee -a "$GITHUB_STEP_SUMMARY" || true
       - name: Targets
         shell: bash
         run: python3 scripts/bench-check.py targets head | tee -a "$GITHUB_STEP_SUMMARY"
+      # A bench over 10% is measured again, base then head, and fails only
+      # if it regresses again (A/A runs here showed a rare +12% blip on a
+      # memory-bound bench; everything else stayed within ±5%).
       - name: Compare with the base
         if: always() && github.event_name == 'pull_request'
         shell: bash
-        run: python3 scripts/bench-check.py compare base head | tee -a "$GITHUB_STEP_SUMMARY"
+        run: |
+          check=scripts/bench-check.py
+          if python3 $check compare base head --failed "$RUNNER_TEMP/regressed" | tee -a "$GITHUB_STEP_SUMMARY"; then
+            exit 0
+          fi
+          [ -s "$RUNNER_TEMP/regressed" ] || exit 1
+          filter="^($(sed 's/[][\.*^$+?(){}|]/\\&/g' "$RUNNER_TEMP/regressed" | paste -sd'|' -))\$"
+          echo "Measuring again: $(paste -sd' ' "$RUNNER_TEMP/regressed")"
+          (cd "$RUNNER_TEMP/base" && cargo bench --workspace --bench '*' -- --save-baseline base2 "$filter")
+          cargo bench --workspace --bench '*' -- --save-baseline head2 "$filter"
+          python3 $check compare base2 head2 --only "$RUNNER_TEMP/regressed" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
