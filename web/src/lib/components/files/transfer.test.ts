@@ -197,7 +197,7 @@ describe('merging a folder into one of its name', () => {
 
   it('a copy leaves the source as it was', async () => {
     const t = tree();
-    const { ask } = answers({ action: 'replace', all: true });
+    const { ask } = answers({ action: 'replace', all: true }, { action: 'replace', all: true });
     await run(t, ask, true, 'a', 'b', ['d']);
     expect(t.dump()).toMatchObject({ 'a/d/same': 'new', 'a/d/sub/deep': 'n2', 'b/d/same': 'new', 'b/d/only-old': 'o', 'b/d/sub/deep': 'n2', 'b/d/sub/deeper': 'o2' });
     expect(t.calls.some((c) => c.includes('delete'))).toBe(false);
@@ -256,7 +256,7 @@ describe('merging a folder into one of its name', () => {
   it('a source folder that can\'t be removed after is only left over', async () => {
     const t = tree();
     t.broken.add('delete:a/d');
-    const r = await run(t, answers({ action: 'replace', all: true }).ask, false, 'a', 'b', ['d']);
+    const r = await run(t, answers({ action: 'replace', all: true }, { action: 'replace', all: true }).ask, false, 'a', 'b', ['d']);
     expect(r).toMatchObject({ done: ['d'], partial: ['d'], failed: [] });
     expect(t.dump()).toMatchObject({ 'a/d': '<dir>', 'b/d/same': 'new' });
   });
@@ -269,9 +269,38 @@ describe('merging a folder into one of its name', () => {
       if (url.endsWith(`path=${encodeURIComponent('a/d')}`) && ++lists === 2) t.add('a/d/late', 'l');
       return t.call(m, url, body);
     }) as Call;
-    const r = await new Transfer(call, new Batch(answers({ action: 'replace', all: true }).ask), false).all([entry(t, 'a/d')], 'a', 'b');
+    const r = await new Transfer(call, new Batch(answers({ action: 'replace', all: true }, { action: 'replace', all: true }).ask), false).all([entry(t, 'a/d')], 'a', 'b');
     expect(r).toMatchObject({ done: ['d'], partial: [] });
     expect(t.dump()).toMatchObject({ 'a/d/late': 'l', 'b/d/same': 'new' });
+  });
+
+  it('"apply to all" out here never covers what is inside: that asks, with a count of its own', async () => {
+    const t = tree().add('a/e/same', 'new e').add('b/e/same', 'old e');
+    const all = { action: 'replace', all: true } as const;
+    const { ask, asked } = answers(all, all, all);
+    await run(t, ask, false, 'a', 'b', ['d', 'e']);
+    // d (1 more out here), inside d: same (1 more: sub), inside e: same.
+    expect(asked.map((a) => [a.name, a.remaining])).toEqual([
+      ['d', 1],
+      ['same', 1],
+      ['same', 0]
+    ]);
+    expect(t.dump()).toMatchObject({ 'b/d/same': 'new', 'b/e/same': 'new e' });
+  });
+
+  it('a folder never merges into itself (a rename to inside it)', async () => {
+    const t = new Tree().add('x/a.txt', 'a').add('x/sub/b.txt', 'b');
+    const x = new Transfer(t.call, new Batch(answers({ action: 'replace', all: false }).ask), false);
+    await expect(x.one({ is_dir: true }, 'x', 'x/sub')).rejects.toThrow('inside itself');
+    expect(t.dump()).toEqual({ 'x/a.txt': 'a', 'x/sub/b.txt': 'b' });
+  });
+
+  it('the count goes down for one that failed before it was asked about', async () => {
+    const t = new Tree().add('a/1', '1').add('a/2', '2').add('a/3', '3').add('b/1', 'o').add('b/2', 'o').add('b/3', 'o');
+    t.broken.add('a/1');
+    const { ask, asked } = answers({ action: 'skip', all: false }, { action: 'skip', all: false });
+    await run(t, ask, false, 'a', 'b', ['1', '2', '3']);
+    expect(asked.map((a) => a.remaining)).toEqual([1, 0]);
   });
 
   it('keeping both folders needs no merge', async () => {

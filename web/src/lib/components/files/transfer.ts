@@ -21,25 +21,48 @@ export class Stopped extends Error {
 /** The answers of one batch: asks, and remembers "apply to all". */
 export class Batch {
   #sticky: Choice['action'] | null = null;
-  #stopped = false;
-  /** Conflicts known to be still ahead (for "apply to the other N"). */
-  ahead = 0;
-  constructor(private ask: Ask) {}
-
-  get stopped() {
-    return this.#stopped;
+  #stop: { stopped: boolean };
+  /** Paths known to be taken and not come to yet (for "apply to the other N"). */
+  #ahead = new Set<string>();
+  constructor(
+    private ask: Ask,
+    stop = { stopped: false }
+  ) {
+    this.#stop = stop;
   }
 
-  async decide(name: string, existing: Side, incoming: Side): Promise<Decision> {
-    if (this.#stopped) return 'stop';
-    if (this.ahead > 0) this.ahead--;
+  get stopped() {
+    return this.#stop.stopped;
+  }
+
+  /** For what is inside a merged folder: its own "apply to all" (an answer
+   *  given out here never covers what no one was told about), the same
+   *  cancel. */
+  inner() {
+    return new Batch(this.ask, this.#stop);
+  }
+
+  /** These paths are taken. */
+  expect(paths: string[]) {
+    for (const p of paths) this.#ahead.add(p);
+  }
+
+  /** `path` is come to, asked about or not. */
+  passed(path: string) {
+    this.#ahead.delete(path);
+  }
+
+  async decide(path: string, existing: Side, incoming: Side): Promise<Decision> {
+    if (this.stopped) return 'stop';
+    this.passed(path);
     // (A file and a folder can't replace each other: that one asks.)
     const canReplace = existing.is_dir === incoming.is_dir;
     if (this.#sticky && (this.#sticky !== 'replace' || canReplace)) return this.#sticky;
+    const name = path.slice(path.lastIndexOf('/') + 1);
     const kind = existing.is_dir ? 'A folder' : 'A file';
-    const c = await this.ask({ title: `${kind} named “${name}” is already there`, name, existing, incoming, remaining: this.ahead });
+    const c = await this.ask({ title: `${kind} named “${name}” is already there`, name, existing, incoming, remaining: this.#ahead.size });
     if (!c) {
-      this.#stopped = true;
+      this.#stop.stopped = true;
       return 'stop';
     }
     if (c.all) this.#sticky = c.action;
@@ -78,14 +101,15 @@ export class Transfer {
   /** Move or copy `items` of `fromDir` into `toDir`, each under its name. */
   async all(items: Pick<Entry, 'name' | 'is_dir' | 'size' | 'mtime'>[], fromDir: string, toDir: string): Promise<Tally> {
     const t: Tally = { done: [], skipped: [], failed: [], renamed: new Map(), partial: [] };
-    await this.#countAhead(items.map((i) => i.name), toDir);
+    await this.#countAhead(this.batch, items.map((i) => i.name), toDir);
     for (const item of items) {
+      const to = join(toDir, item.name);
       if (this.batch.stopped) {
         t.skipped.push(item.name);
         continue;
       }
       try {
-        const r = await this.one(item, join(fromDir, item.name), join(toDir, item.name));
+        const r = await this.one(item, join(fromDir, item.name), to);
         if (r === 'skipped') t.skipped.push(item.name);
         else {
           t.done.push(item.name);
@@ -95,6 +119,8 @@ export class Transfer {
       } catch (e) {
         if (e instanceof Stopped) t.skipped.push(item.name);
         else t.failed.push({ name: item.name, error: message(e) });
+      } finally {
+        this.batch.passed(to);
       }
     }
     return t;
@@ -102,40 +128,46 @@ export class Transfer {
 
   /** One item; a folder merged into another goes item by item (`partial`
    *  when some of it was skipped and stayed). */
-  async one(item: Side, from: string, to: string, mode: Mode = 'fail'): Promise<{ path: string; renamed: boolean; partial?: boolean } | 'skipped'> {
+  async one(item: Side, from: string, to: string, mode: Mode = 'fail', batch = this.batch): Promise<{ path: string; renamed: boolean; partial?: boolean } | 'skipped'> {
     try {
       const r = await this.call<{ path: string }>('POST', this.copy ? '/api/files/copy' : '/api/files/move', { from, to, on_conflict: mode });
       return { path: r.path, renamed: r.path !== to };
     } catch (e) {
       if (!(e instanceof ApiError && e.status === 409 && e.code === 'exists' && mode === 'fail')) throw e;
       const there: Existing | Side = e.details ?? { is_dir: false };
-      const name = to.slice(to.lastIndexOf('/') + 1);
-      const d = await this.batch.decide(name, there, item);
+      const d = await batch.decide(to, there, item);
       if (d === 'stop') throw new Stopped();
       if (d === 'skip') return 'skipped';
-      if (d === 'rename') return this.one(item, from, to, 'rename');
+      if (d === 'rename') return this.one(item, from, to, 'rename', batch);
       if (item.is_dir && there.is_dir) {
+        // (Never into itself, as a rename to "x/sub" would.)
+        if (to.startsWith(`${from}/`)) throw new Error('A folder can’t go inside itself.');
         // (What it skipped stays where it was, with its folder.)
         const errors = this.errors.length;
-        const { whole, any } = await this.#merge(from, to);
-        // (Nothing of it went: said as for a file.)
+        const { whole, any } = await this.#merge(from, to, batch.inner());
+        // (Nothing of it went: said as for a file, and only once.)
         if (!whole && !any) {
-          if (this.batch.stopped) throw new Stopped();
-          if (this.errors.length > errors) throw new Error(this.errors.at(-1));
+          if (batch.stopped) throw new Stopped();
+          const last = this.errors.at(-1);
+          if (this.errors.length > errors) {
+            this.errors.length = errors;
+            throw new Error(last);
+          }
           return 'skipped';
         }
         return { path: to, renamed: false, partial: !whole };
       }
-      return this.one(item, from, to, 'replace');
+      return this.one(item, from, to, 'replace', batch);
     }
   }
 
   /** Put what is in folder `from` into folder `to`, asking per name taken.
    *  A move removes `from` once it is empty. Whether all of it went, and
    *  whether any of it did. */
-  async #merge(from: string, to: string): Promise<{ whole: boolean; any: boolean }> {
+  async #merge(from: string, to: string, batch: Batch): Promise<{ whole: boolean; any: boolean }> {
     const inside = await listing(this.call, from);
     await this.#countAhead(
+      batch,
       inside.map((e) => e.name),
       to
     );
@@ -143,7 +175,7 @@ export class Transfer {
     let any = false;
     for (const e of inside) {
       // (Cancelled: the rest stays where it is.)
-      if (this.batch.stopped) return { whole: false, any };
+      if (batch.stopped) return { whole: false, any };
       // (A mount inside stays: mounts move on the Mounts page.)
       if (e.mount_id) {
         whole = false;
@@ -152,12 +184,14 @@ export class Transfer {
       // (One that fails stays, and the others go on: what went already
       // can't be told apart from it.)
       try {
-        const r = await this.one(e, join(from, e.name), join(to, e.name));
+        const r = await this.one(e, join(from, e.name), join(to, e.name), 'fail', batch);
         if (r === 'skipped' || r.partial) whole = false;
         if (r !== 'skipped') any = true;
       } catch (err) {
         if (!(err instanceof Stopped)) this.errors.push(`${join(from, e.name)}: ${message(err)}`);
         whole = false;
+      } finally {
+        batch.passed(join(to, e.name));
       }
     }
     // (Only when nothing was left behind, and nothing came in meanwhile. A
@@ -173,10 +207,10 @@ export class Transfer {
   }
 
   /** How many of `names` are taken in `dir` (best effort). */
-  async #countAhead(names: string[], dir: string) {
+  async #countAhead(batch: Batch, names: string[], dir: string) {
     try {
       const there = new Set((await listing(this.call, dir)).map((e) => e.name));
-      this.batch.ahead += names.filter((n) => there.has(n)).length;
+      batch.expect(names.filter((n) => there.has(n)).map((n) => join(dir, n)));
     } catch {
       // (Not listed: "apply to all" shows without a count.)
     }

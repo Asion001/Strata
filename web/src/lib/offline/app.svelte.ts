@@ -393,7 +393,13 @@ async function askAboutUploads() {
         asked.add(w.id);
         // (A folder can't be replaced by a file: that one keeps both.)
         const choice = c.action === 'replace' && w.existing?.is_dir ? 'rename' : c.action;
-        await resolveUpload(w.id, choice);
+        // (One that can't be answered now stays in the panel; the rest go on.)
+        try {
+          await resolveUpload(w.id, choice);
+        } catch (e) {
+          const { toast } = await import('$lib/toast.svelte');
+          toast(`Couldn't go on with “${w.path}”: ${e instanceof Error ? e.message : e}`, 'error');
+        }
       }
     }
   } finally {
