@@ -458,9 +458,14 @@ pub async fn delete(
             {
                 vfs::delete(&st, u.id, &p, !b.permanent).await
             }
-            Ok(p) if b.if_empty => vfs::delete_empty_dir(&st, u.id, &p)
-                .await
-                .map(|()| vfs::Deleted::Permanently),
+            // (Not while a write inside is under way: it would put the
+            // folder back.)
+            Ok(p) if b.if_empty => match conflicts::check_not_busy_inside(&st, u.id, &p).await {
+                Ok(()) => vfs::delete_empty_dir(&st, u.id, &p)
+                    .await
+                    .map(|()| vfs::Deleted::Permanently),
+                Err(e) => Err(e),
+            },
             Ok(p) => match conflicts::check_not_busy_inside(&st, u.id, &p).await {
                 Ok(()) => vfs::delete(&st, u.id, &p, !b.permanent).await,
                 Err(e) => Err(e),

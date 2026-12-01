@@ -18,7 +18,8 @@
   // A conflict's "apply to the rest".
   let all = $state(false);
   // A click only cancels when it also started on the backdrop, not when a
-  // text selection inside the dialog ends outside it.
+  // text selection inside the dialog ends outside it. Never a conflict's:
+  // its cancel stops the whole batch, too much for a stray click.
   let downOnBackdrop = false;
   // Focused before the first of a run of dialogs; each reopen would
   // otherwise hand focus back to the previous dialog's button.
@@ -127,7 +128,7 @@
   }}
   onclose={() => { if (req && el && !el.open) el.showModal(); }}
   onpointerdown={(e) => (downOnBackdrop = e.target === el)}
-  onclick={(e) => { if (e.target === el && downOnBackdrop) cancel(); }}
+  onclick={(e) => { if (e.target === el && downOnBackdrop && req?.kind !== 'conflict') cancel(); }}
   class={[
     'm-auto rounded-xl border border-border bg-popover p-0 text-popover-foreground shadow-lg backdrop:bg-black/50',
     // The folder browser: a full-height sheet on phones.

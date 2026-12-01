@@ -455,6 +455,12 @@ async function askAboutUploads() {
         toast(`Couldn't go on with “${j.path}”: ${e instanceof Error ? e.message : e}`, 'error');
       }
     }
+  } catch (e) {
+    // The dialog itself couldn't be shown (its code didn't load, offline
+    // after an update): they wait in the uploads panel, not asked about in
+    // a loop.
+    console.error('could not ask about uploads', e);
+    for (const w of uploads.jobs) if (w.state === 'decide' && w.user === queueUser) dismissed.add(w.id);
   } finally {
     asking = false;
     // (One found taken meanwhile, e.g. while "Later" was being said, or a

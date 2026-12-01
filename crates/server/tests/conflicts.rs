@@ -792,6 +792,14 @@ async fn a_folder_with_a_write_inside_stays_put_until_it_ends() {
         .json("POST", "/api/files/delete", json!({"paths": ["busy"]}))
         .await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    let (s, v) = t
+        .json(
+            "POST",
+            "/api/files/delete",
+            json!({"paths": ["busy/sub"], "if_empty": true}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
     // Nor can it be replaced.
     t.upload("other/sub/z.txt", b"z").await;
     let (s, v) = op(&t, "copy", "other/sub", "busy/sub", "replace").await;

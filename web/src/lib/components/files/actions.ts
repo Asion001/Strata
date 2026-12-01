@@ -48,9 +48,16 @@ export async function duplicate(c: FilesController, e: Entry) {
   c.menu = null;
   if (c.busy) return c.waitForBusy();
   const p = join(c.listedPath, e.name);
+  // (Busy meanwhile, as a move or copy: a merge starting now would find it
+  // half copied.)
+  c.busy = true;
   void c.act(async () => {
-    const r = await api<{ path: string }>('POST', '/api/files/copy', { from: p, to: p, on_conflict: 'rename' });
-    toast(`Duplicated as “${r.path.slice(r.path.lastIndexOf('/') + 1)}”.`, 'success');
+    try {
+      const r = await api<{ path: string }>('POST', '/api/files/copy', { from: p, to: p, on_conflict: 'rename' });
+      toast(`Duplicated as “${r.path.slice(r.path.lastIndexOf('/') + 1)}”.`, 'success');
+    } finally {
+      c.busy = false;
+    }
   });
 }
 
