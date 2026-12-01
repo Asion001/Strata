@@ -203,5 +203,7 @@ export async function transferPicked(c: FilesController, copy: boolean) {
       : `${names(o.done)} ${copy ? 'copied' : 'moved'}; kept both as ${kept.join(', ')}.`;
   if (!o.done.length && !o.failed.length && !t.partial.length && t.skipped.length) toast(`${batch.stopped ? 'Stopped' : 'Skipped'}: nothing ${copy ? 'copied' : 'moved'}.`, 'info');
   if (t.partial.length) toast(partly(t.partial, x.errors), x.errors.length ? 'error' : 'info');
+  // (With failures, the done toast isn't shown: the new names are said anyway.)
+  if (kept.length && o.failed.length) toast(`Kept both as ${kept.join(', ')}.`, 'info');
   return finish(c, o, copy ? 'copy' : 'move', dir, true, undefined, doneText);
 }

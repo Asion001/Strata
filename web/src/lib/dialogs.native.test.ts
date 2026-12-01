@@ -45,5 +45,9 @@ describe('a name conflict without the dialog component', () => {
     expect(confirm).toHaveBeenCalledWith(expect.stringContaining('Keep both?'));
     stub(null, false);
     expect(await conflictDialog({ title: 'Taken', name: 'x', existing: side, incoming: side })).toEqual({ action: 'skip', all: false });
+    // (An upload's Cancel is "Later": it waits, never dropped.)
+    const { confirm: c2 } = stub(null, false);
+    expect(await conflictDialog({ title: 'Taken', name: 'x', existing: side, incoming: side, stop: 'Later' })).toBeNull();
+    expect(c2).toHaveBeenCalledWith(expect.stringContaining('Cancel is “Later”'));
   });
 });

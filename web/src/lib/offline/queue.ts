@@ -597,7 +597,10 @@ export async function run(job: Job, d: Deps, signal?: AbortSignal, restarts = 0)
           // Not for a sign-in asked for: that one went nowhere.)
           if (!(e instanceof HttpError) && !(e instanceof Offline && e.message === SIGNED_OUT)) {
             const n = step(j, { t: 'unsure' });
-            if (n !== j && (await update(n))) j = n;
+            if (n !== j && (await update(n))) {
+              j = n;
+              d.changed?.(j);
+            }
           }
           throw e;
         }

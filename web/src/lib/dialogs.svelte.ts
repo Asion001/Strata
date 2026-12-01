@@ -80,8 +80,11 @@ export function native(r: Request) {
   const text = r.opts.body ? `${r.opts.title}\n\n${r.opts.body}` : r.opts.title;
   if (r.kind === 'confirm') r.done(window.confirm(text));
   else if (r.kind === 'conflict') {
-    // (The safe answers only: keep both, or skip.)
-    r.done({ action: window.confirm(`${text}\n\nKeep both? (Cancel skips it.)`) ? 'rename' : 'skip', all: false });
+    // (The safe answers only: keep both, or skip; where the dialog's own
+    // way out is not Stop, as an upload's "Later", Cancel is that.)
+    const stop = r.opts.stop;
+    const both = window.confirm(`${text}\n\nKeep both? (Cancel ${stop ? `is “${stop}”` : 'skips it'}.)`);
+    r.done(both ? { action: 'rename', all: false } : stop ? null : { action: 'skip', all: false });
   } else if (r.kind === 'folder') {
     // (The rules stay with the picker, out of the startup bundle: the
     // server refuses a move into itself, and the same folder does nothing.)
