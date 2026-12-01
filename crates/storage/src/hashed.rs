@@ -177,8 +177,4 @@ impl HashedStore {
         self.op.delete(&self.blob_path(h)).await?;
         Ok(())
     }
-
-    pub fn operator(&self) -> &Operator {
-        &self.op
-    }
 }
