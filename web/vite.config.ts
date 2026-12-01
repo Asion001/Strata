@@ -16,8 +16,14 @@ export default defineConfig({
     // The offline queue and cache hold users' data: fully covered, always.
     coverage: {
       provider: 'v8',
-      include: ['src/lib/offline/{queue,jobs,recent,lru,idb,range}.ts'],
-      thresholds: { statements: 100, branches: 100, functions: 100, lines: 100 }
+      // Everything is measured (and reported to Codecov as lcov); the
+      // offline queue and cache must stay at 100%.
+      include: ['src/**/*.{ts,svelte}'],
+      exclude: ['src/**/*.test.ts', 'src/lib/openapi.d.ts', 'src/lib/testing/**'],
+      reporter: ['text-summary', 'lcov'],
+      thresholds: {
+        'src/lib/offline/{queue,jobs,recent,lru,idb,range}.ts': { statements: 100, branches: 100, functions: 100, lines: 100 }
+      }
     }
   }
 });

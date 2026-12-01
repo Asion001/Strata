@@ -13,7 +13,6 @@
   import { MAX_EDIT_BYTES, MAX_VIEW_BYTES, conflictName, decodeUtf8, fromEditor, looksBinary, toEditor, type Eol } from './textio';
   import {
     clearAfterSave,
-    clearDraft,
     markOfferSeen,
     offerSeen,
     clearTabDraft,
@@ -642,6 +641,7 @@
     <div class="cm" bind:this={host}>{#if loading}<div class="pad muted">Loading…</div>{/if}</div>
     {#if showPreview}
       <!-- Sanitised by DOMPurify (see markdown.ts); raw HTML is disabled. -->
+      <!-- eslint-disable-next-line svelte/no-at-html-tags -->
       <article class="preview">{@html preview}</article>
     {/if}
   </div>

@@ -13,8 +13,7 @@ on:
     branches: [main]
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: bench-${{ github.event.pull_request.number || github.ref }}
@@ -22,6 +21,8 @@ concurrency:
 
 jobs:
   bench:
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 60
     services:
@@ -40,12 +41,14 @@ jobs:
       # Base and head share one target dir (and so target/criterion).
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: bench
       - name: Runner
@@ -111,7 +114,7 @@ jobs:
           (cd "$RUNNER_TEMP/base" && cargo bench --workspace --bench '*' -- --save-baseline base2 "$filter")
           cargo bench --workspace --bench '*' -- --save-baseline head2 "$filter"
           python3 $check compare base2 head2 --only "$RUNNER_TEMP/regressed" | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           # On main: the baseline. The attempt keeps reruns apart.
