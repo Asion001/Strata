@@ -284,7 +284,7 @@ describe('runner', () => {
     expect((await q.load(j.id))!.state).toBe('queued');
     // Aborted mid-request: the fetch rejects with AbortError.
     const c2 = new AbortController();
-    const f = (async (_u: string, i: RequestInit) => {
+    const f = (async (_u: string, _i: RequestInit) => {
       c2.abort();
       throw Object.assign(new Error('aborted'), { name: 'AbortError' });
     }) as unknown as typeof fetch;
