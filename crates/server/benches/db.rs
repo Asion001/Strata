@@ -85,6 +85,7 @@ async fn setup() -> Bench {
         raw_ttl_secs: 0,
         probe_secs: 3600,
         trash_days: 30,
+        busy_wait_ms: 60_000,
     };
     let pool = sqlx::PgPool::connect(&url).await.unwrap();
     let st = AppState::with_pool(cfg, pool).await.unwrap();
