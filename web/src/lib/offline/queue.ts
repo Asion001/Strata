@@ -24,6 +24,8 @@ export type Event =
   | { t: 'gone' }
   /** A commit sent whose answer never came. */
   | { t: 'unsure' }
+  /** Its commit about to be sent (after an answer). */
+  | { t: 'sending' }
   /** The name is taken (and nothing was asked yet): wait for the user. */
   | { t: 'conflict'; existing: NonNullable<Job['existing']> }
   /** The user's answer: go on, replacing or keeping both. */
@@ -89,6 +91,9 @@ export function step(j: Job, e: Event): Job {
     case 'unsure':
       if (j.state !== 'committing' || j.unsure) return j;
       return { ...j, unsure: true };
+    case 'sending':
+      if (j.state !== 'committing' || j.sending !== false) return j;
+      return { ...j, sending: undefined };
     case 'conflict':
       if (j.state !== 'uploading' && j.state !== 'committing') return j;
       // (Its session and chunks stay: an answer goes on from there. A commit
@@ -97,7 +102,10 @@ export function step(j: Job, e: Event): Job {
     case 'resolve':
       if (j.state !== 'decide') return j;
       // (Taken at its commit: only the commit is left, with no bytes needed.)
-      return { ...j, state: onlyCommitLeft(j) ? 'committing' : 'queued', conflict: e.choice, existing: undefined, maybeSaved: undefined };
+      // (Not sent yet: it can still be cancelled until it is.)
+      return onlyCommitLeft(j)
+        ? { ...j, state: 'committing', sending: false, conflict: e.choice, existing: undefined, maybeSaved: undefined }
+        : { ...j, state: 'queued', conflict: e.choice, existing: undefined, maybeSaved: undefined };
     case 'fail':
       if (!isActive(j) || j.state === 'decide') return j;
       return { ...j, state: 'failed', error: e.error };
@@ -582,6 +590,8 @@ export async function run(job: Job, d: Deps, signal?: AbortSignal, restarts = 0)
     }
     if (j.state === 'committing') {
       live();
+      // (Written first: a cancel from now on is too late, as for any commit.)
+      await go({ t: 'sending' });
       try {
         await call(d, `/api/uploads/${j.session}/commit`, { ...json({ on_conflict: j.conflict ?? 'fail' }), signal });
         await go({ t: 'committed' });
@@ -595,7 +605,7 @@ export async function run(job: Job, d: Deps, signal?: AbortSignal, restarts = 0)
         if (!(e instanceof HttpError && e.status === 404)) {
           // (No answer: it may have gone through. Kept, even when stopped.
           // Not for a sign-in asked for: that one went nowhere.)
-          if (!(e instanceof HttpError) && !(e instanceof Offline && e.message === SIGNED_OUT)) {
+          if (!(e instanceof HttpError) && !(e instanceof Offline && e.message === SIGNED_OUT) && (e as Error)?.name !== 'AbortError') {
             const n = step(j, { t: 'unsure' });
             if (n !== j && (await update(n))) {
               j = n;
@@ -682,6 +692,9 @@ export function halt() {
 /** Cancel a job: stop it if it is running, drop it and its server session. */
 /** Resolves false when it is too late: the file is being saved (here or
  *  in another context), so cancelling could only pretend. */
+/** Its commit is (or may be) on its way: too late to cancel. */
+export const sendingCommit = (j: Job | undefined) => j?.state === 'committing' && j.sending !== false;
+
 export async function cancel(id: string, d: Pick<Deps, 'fetch' | 'changed'>): Promise<boolean> {
   // Checked and removed in one transaction: a runner (any context) writes
   // 'committing' before it sends the commit, and writes nothing once the
@@ -691,14 +704,14 @@ export async function cancel(id: string, d: Pick<Deps, 'fetch' | 'changed'>): Pr
   let late = false;
   if (m) {
     j = m.get(id);
-    late = j?.state === 'committing';
+    late = sendingCommit(j);
     if (!late) m.delete(id);
   } else {
     await tx('jobs', 'readwrite', (s) => {
       const g = s.get(id);
       g.onsuccess = () => {
         j = g.result;
-        late = j?.state === 'committing';
+        late = sendingCommit(j);
         if (j && !late) s.delete(id);
       };
     });

@@ -33,6 +33,9 @@ export interface Job {
   conflict?: 'replace' | 'rename';
   /** In `decide`: what is there. */
   existing?: { is_dir: boolean; size?: number | null; mtime?: string | null };
+  /** False: committing, but its commit not sent yet (an answer given
+   *  offline, say): it can still be cancelled. */
+  sending?: boolean;
   /** A commit was sent and its answer lost: it may have gone through. */
   unsure?: boolean;
   /** That, and then its session was lost too: what is there now may be

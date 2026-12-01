@@ -395,6 +395,21 @@ describe('a taken name', () => {
     expect(srv.puts.length).toBe(new Set(chunks.map((c) => c.hash)).size);
   });
 
+  it('answered at its commit, it can be cancelled until its commit is sent', async () => {
+    srv.taken = 'commit';
+    const j = await q.run(await fresh(), deps());
+    const { job } = await q.answer(j.id, 1, 'replace');
+    expect(job).toMatchObject({ state: 'committing', sending: false });
+    expect(q.sendingCommit(job)).toBe(false);
+    const f = srv.fetch as unknown as typeof fetch;
+    expect(await q.cancel(j.id, { fetch: f })).toBe(true);
+    // (Once it is on its way: too late, as for any commit.)
+    const sent = q.step(job!, { t: 'sending' });
+    expect(sent.sending).toBeUndefined();
+    expect(q.step(sent, { t: 'sending' })).toBe(sent);
+    expect(q.sendingCommit(sent)).toBe(true);
+  });
+
   it('taken at its commit, it needs no bytes to go on (only the commit is left)', async () => {
     srv.taken = 'commit';
     const j = await q.run(await fresh(), deps());

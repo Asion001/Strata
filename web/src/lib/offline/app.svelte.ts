@@ -426,10 +426,7 @@ async function askAboutUploads() {
           // Answered elsewhere (the panel, another tab): the next one.
           if (ctl.signal.aborted) continue;
           // Withdrawn by leaving the page: asked again on the next one.
-          if (withdrawn.all !== before) {
-            setTimeout(() => void askAboutUploads(), 0);
-            break;
-          }
+          if (withdrawn.all !== before) break;
           // Later: they wait in the uploads panel (those found taken while
           // it was open too), said so.
           const later = uploads.jobs.filter((w) => w.state === 'decide' && w.user === queueUser);
@@ -460,6 +457,9 @@ async function askAboutUploads() {
     }
   } finally {
     asking = false;
+    // (One found taken meanwhile, e.g. while "Later" was being said, or a
+    // dialog withdrawn by leaving the page: asked now.)
+    if (uploads.jobs.some((j) => j.state === 'decide' && j.user === queueUser && !dismissed.has(j.id))) setTimeout(() => void askAboutUploads(), 0);
   }
 }
 

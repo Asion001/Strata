@@ -23,7 +23,7 @@
       <div class="grid gap-1 text-sm" data-testid="upload">
         <div class="flex items-center gap-2"><span class="min-w-0 flex-1 truncate">{u.path}</span>
           <span class="text-muted-foreground">{u.state === 'failed' ? '' : u.state === 'decide' ? 'name taken' : u.state === 'done' ? (u.skipped ? `done, ${bytes(u.skipped)} deduped` : 'done') : u.state}</span>
-          {#if isActive(u) && u.state !== 'committing'}<Button variant="ghost" size="sm" class="h-6 px-2" onclick={async () => { if (!(await cancelUpload(u.id))) toast('Too late to cancel: the file is being saved.', 'info'); }} aria-label="Cancel upload of {u.path}">Cancel</Button>{/if}
+          {#if isActive(u) && !(u.state === 'committing' && u.sending !== false)}<Button variant="ghost" size="sm" class="h-6 px-2" onclick={async () => { if (!(await cancelUpload(u.id))) toast('Too late to cancel: the file is being saved.', 'info'); }} aria-label="Cancel upload of {u.path}">Cancel</Button>{/if}
           {#if u.state === 'failed'}<Button variant="ghost" size="sm" class="h-6 px-2" onclick={async () => { if (!(await retryUpload(u.id))) toast('The file is no longer available here; add it again.', 'error'); }}>Retry</Button>{/if}</div>
         {#if u.state === 'failed'}<div class="text-destructive">{u.error}</div>{/if}
         {#if u.state === 'decide'}

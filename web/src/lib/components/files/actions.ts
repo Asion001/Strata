@@ -19,17 +19,25 @@ export async function rename(c: FilesController, e: Entry) {
   c.menu = null;
   const dir = c.listedPath;
   const name = await promptDialog({ title: `Rename “${e.name}”`, label: 'New name', value: e.name, confirm: 'Rename' });
-  if (name && name !== e.name) void c.act(() => transfer(e, join(dir, e.name), join(dir, name), false, 'Renamed', true));
+  if (name && name !== e.name) void c.act(() => transfer(c, e, join(dir, e.name), join(dir, name), false, 'Renamed', true));
 }
 
 /** Move or copy one item, asking when its name is taken there. */
-async function transfer(e: Entry, from: string, to: string, copy: boolean, verb = copy ? 'Copied' : 'Moved', noMerge = false) {
+async function transfer(c: FilesController, e: Entry, from: string, to: string, copy: boolean, verb = copy ? 'Copied' : 'Moved', noMerge = false) {
   const { Batch, Stopped, Transfer, partly } = await import('./transfer');
-  const x = new Transfer(api, new Batch(conflictDialog, undefined, noMerge), copy);
-  const r = await x.one(e, from, to).catch((err) => {
-    if (err instanceof Stopped) return 'skipped' as const;
-    throw err;
-  });
+  // (A merge is many requests: nothing else starts meanwhile.)
+  if (c.busy) return c.waitForBusy();
+  c.busy = true;
+  const batch = new Batch(conflictDialog, undefined, noMerge);
+  const x = new Transfer(api, batch, copy);
+  const r = await x
+    .one(e, from, to)
+    .catch((err) => {
+      if (err instanceof Stopped) return 'skipped' as const;
+      throw err;
+    })
+    .finally(() => (c.busy = false));
+  if (r === 'skipped') toast(`${batch.stopped ? 'Stopped' : 'Skipped'}: “${e.name}” stays where it was.`, 'info');
   if (r !== 'skipped' && r.renamed) toast(`${verb} as “${r.path.slice(r.path.lastIndexOf('/') + 1)}”.`, 'success');
   if (r !== 'skipped' && r.partial) toast(partly([e.name], x.errors), x.errors.length ? 'error' : 'info');
 }
@@ -56,7 +64,7 @@ export async function moveTo(c: FilesController, e: Entry, copy = false) {
     // A folder can't go inside itself (a copy neither).
     exclude: e.is_dir ? [from] : []
   });
-  if (dest !== null) void c.act(() => transfer(e, from, join(dest, e.name), copy));
+  if (dest !== null) void c.act(() => transfer(c, e, from, join(dest, e.name), copy));
 }
 
 export async function share(c: FilesController, e: Entry) {
