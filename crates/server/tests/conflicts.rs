@@ -984,39 +984,50 @@ async fn a_delete_if_empty_keeps_a_folder_that_has_something_in_it() {
     .await;
     assert!(!t.names("").await.contains(&"full".to_string()));
 
-    // Held while it is checked and goes: nothing new is placed inside.
-    use strata_server::conflicts::{OnConflict, hold_empty, key_of, place};
-    let uid: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'admin'")
-        .fetch_one(&t.st.db)
-        .await
-        .unwrap();
-    t.upload("held/x.txt", b"x").await;
-    let key = key_of(&t.st, uid, "held").await.unwrap();
-    let h = hold_empty(&t.st, &key).unwrap();
-    for inside in ["held/new.txt", "held/sub/new.txt"] {
-        assert!(
-            place(&t.st, uid, inside, false, OnConflict::Fail)
-                .await
-                .is_err()
-        );
+    // For good: nothing was in it.
+    assert!(!trash_names(&t).await.contains(&"full".to_string()));
+    // The root and mount points: never this way.
+    let disk = local_mount(&t, "raw").await;
+    for p in ["", "Disk"] {
+        let (s, v) = t
+            .json(
+                "POST",
+                "/api/files/delete",
+                json!({"paths": [p], "if_empty": true}),
+            )
+            .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     }
-    assert!(
-        place(&t.st, uid, "held-not/new.txt", false, OnConflict::Fail)
-            .await
-            .is_ok()
-    );
+    // Checked against the storage, not a listing kept from before: what was
+    // written there directly meanwhile stays.
+    t.ok("POST", "/api/files/mkdir", json!({"path": "Disk/d"}))
+        .await;
+    assert!(t.names("Disk/d").await.is_empty());
+    std::fs::write(disk.join("d/late.txt"), b"l").unwrap();
     let (s, v) = t
         .json(
             "POST",
             "/api/files/delete",
-            json!({"paths": ["held"], "if_empty": true}),
+            json!({"paths": ["Disk/d"], "if_empty": true}),
         )
         .await;
-    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
-    drop(h);
-    assert!(
-        place(&t.st, uid, "held/new.txt", false, OnConflict::Fail)
-            .await
-            .is_ok()
-    );
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(std::fs::read(disk.join("d/late.txt")).unwrap(), b"l");
+    // A file is not a folder.
+    let (s, v) = t
+        .json(
+            "POST",
+            "/api/files/delete",
+            json!({"paths": ["Disk/d/late.txt"], "if_empty": true}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    std::fs::remove_file(disk.join("d/late.txt")).unwrap();
+    t.ok(
+        "POST",
+        "/api/files/delete",
+        json!({"paths": ["Disk/d"], "if_empty": true}),
+    )
+    .await;
+    assert!(!disk.join("d").exists());
 }

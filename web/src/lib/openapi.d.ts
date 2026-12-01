@@ -827,9 +827,9 @@ export interface components {
         };
         DeleteBody: {
             /**
-             * @description Only folders with nothing in them (409 otherwise), checked here, just
-             *     before: what a client found empty a moment ago may not be now. (The
-             *     root and mount points keep their own answer.)
+             * @description Only a folder with nothing in it (409 otherwise), checked as it goes:
+             *     what a client found empty a moment ago may not be now. Deleted for
+             *     good (nothing is lost), never taking what came in meanwhile.
              */
             if_empty?: boolean;
             /**

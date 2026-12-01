@@ -1594,6 +1594,35 @@ async fn is_empty_dir(st: &AppState, m: &Mount, rel: &str) -> ApiResult<bool> {
         .all(|e| e.path().trim_start_matches('/') == me))
 }
 
+/// Delete the folder at `path` for good, only while nothing is in it:
+/// checked under the volume lock, against the storage itself, and the
+/// delete itself never takes anything inside (a folder written into
+/// meanwhile stays). 409 when it isn't empty.
+pub async fn delete_empty_dir(st: &AppState, user_id: i64, path: &str) -> ApiResult<()> {
+    let all = mounts::user_mounts(st, user_id).await?;
+    if path.is_empty() || all.iter().any(|m| m.path == path) {
+        return Err(bad("the root and mount points can't be deleted this way"));
+    }
+    if all
+        .iter()
+        .any(|m| !m.path.is_empty() && paths::strip_prefix(&m.path, path).is_some())
+    {
+        return Err(conflict("the folder isn't empty"));
+    }
+    let (m, rel) = mounts::resolve(st, user_id, path).await?;
+    ensure_writable(st, &m).await?;
+    if !stat(st, &m, &rel).await?.is_dir {
+        return Err(bad("not a folder"));
+    }
+    if !remove_empty_dir(st, &m, &rel).await? {
+        return Err(conflict("the folder isn't empty"));
+    }
+    if !m.is_hashed() {
+        keep_parent(&m, &op(st, &m).await?, &rel).await?;
+    }
+    Ok(())
+}
+
 /// Remove a folder if it is (still) empty, checked under the volume lock.
 /// On object stores the folder may already be gone (it only existed through
 /// its contents). Returns false if something appeared in it meanwhile.
