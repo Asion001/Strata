@@ -104,6 +104,7 @@ fn app() -> &'static App {
                 session_days: 1,
                 gc_grace_hours: 24,
                 raw_ttl_secs: 0,
+                raw_background_rescan: false,
                 probe_secs: 3600,
                 trash_days: 30,
                 busy_wait_ms: 60_000,
