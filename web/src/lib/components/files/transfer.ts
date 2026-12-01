@@ -7,7 +7,7 @@ import { join } from '$lib/format';
 import type { Choice, ConflictOpts, Side } from '$lib/dialogs.svelte';
 
 export type Ask = (o: ConflictOpts) => Promise<Choice | null>;
-export type Call = <T = any>(method: string, url: string, body?: unknown) => Promise<T>;
+export type Call = <T = any>(method: string, url: string, body?: unknown, meta?: { offlineAt?: string | null }) => Promise<T>;
 export type Mode = 'fail' | 'replace' | 'rename';
 type Decision = Choice['action'] | 'stop';
 
@@ -99,8 +99,14 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 /** Said after a merge that left some of it behind. */
 export const partly = (names: string[], errors: string[]) =>
   `Merged ${names.map((n) => `“${n}”`).join(', ')} in part: what was skipped${errors.length ? ' or failed' : ''} stayed where it was.${errors.length ? ` ${errors.at(-1)}` : ''}`;
-const listing = async (call: Call, path: string): Promise<Entry[]> =>
-  (await call<{ entries: Entry[] }>('GET', `/api/files/list?path=${encodeURIComponent(path)}`)).entries;
+/** A folder's listing, from the server (never one cached for offline:
+ *  what moves, and whether a folder is empty, go by it). */
+const listing = async (call: Call, path: string): Promise<Entry[]> => {
+  const meta: { offlineAt?: string | null } = {};
+  const r = await call<{ entries: Entry[] }>('GET', `/api/files/list?path=${encodeURIComponent(path)}`, undefined, meta);
+  if (meta.offlineAt) throw new Error('The server can’t be reached; try again.');
+  return r.entries;
+};
 
 export class Transfer {
   /** What failed inside merged folders (path: error). */

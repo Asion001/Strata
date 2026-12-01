@@ -168,6 +168,7 @@
           </label>
         {/if}
         <div class="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+          <Button variant="ghost" class="sm:mr-auto" onclick={cancel}>{o.stop ?? 'Stop'}</Button>
           <Button variant="outline" onclick={() => r.done({ action: 'skip', all })}>Skip</Button>
           <!-- Keep both is the default (Enter): it never loses anything. -->
           <Button type="submit" variant={canReplace ? 'outline' : 'default'} data-autofocus>Keep both</Button>

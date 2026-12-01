@@ -12,6 +12,8 @@ class Tree {
   calls: string[] = [];
   /** Requests that fail, by path. */
   broken = new Set<string>();
+  /** Listings answered from the offline cache. */
+  stale = new Set<string>();
 
   add(path: string, data?: string) {
     const parts = path.split('/');
@@ -45,11 +47,12 @@ class Tree {
     return out;
   }
 
-  call = vi.fn(async (method: string, url: string, body?: any): Promise<any> => {
+  call = vi.fn(async (method: string, url: string, body?: any, meta?: { offlineAt?: string | null }): Promise<any> => {
     this.calls.push(`${method} ${url}${body ? ' ' + JSON.stringify(body) : ''}`);
     if (url.startsWith('/api/files/list')) {
       const path = decodeURIComponent(url.split('path=')[1]);
       if (this.broken.has(`list:${path}`)) throw new ApiError(503, 'offline');
+      if (meta && this.stale.has(path)) meta.offlineAt = '2026-01-01T00:00:00Z';
       const n = this.get(path);
       if (!n?.dir) throw new ApiError(404, 'not found');
       return { entries: [...n.kids].map(([name, k]) => ({ name, is_dir: k.dir, size: k.dir ? 0 : k.data.length, mtime: '2026-01-01T00:00:00Z', mount_id: name.startsWith('mnt') ? 1 : null })) };
@@ -336,6 +339,14 @@ describe('merging a folder into one of its name', () => {
     const { ask, asked } = answers({ action: 'skip', all: false }, { action: 'skip', all: false });
     await run(t, ask, false, 'a', 'b', ['1', '2', '3']);
     expect(asked.map((a) => a.remaining)).toEqual([1, 0]);
+  });
+
+  it('never goes by a listing cached for offline', async () => {
+    const t = tree();
+    t.stale.add('a/d');
+    const r = await run(t, answers({ action: 'replace', all: false }).ask, false, 'a', 'b', ['d']);
+    expect(r.failed).toEqual([{ name: 'd', error: 'The server can’t be reached; try again.' }]);
+    expect(t.dump()).toMatchObject({ 'a/d/same': 'new', 'b/d/same': 'old' });
   });
 
   it('keeping both folders needs no merge', async () => {

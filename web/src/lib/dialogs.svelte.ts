@@ -40,6 +40,8 @@ export type ConflictOpts = Common & {
   rest?: string;
   /** Whether Replace (Merge) is offered; by default when both are of a kind. */
   replace?: boolean;
+  /** The button that answers null (default "Stop": the rest isn't done). */
+  stop?: string;
 };
 /** Replace (Merge, for a folder onto a folder), keep both or skip; `all`:
  *  the same for the rest of the batch. */

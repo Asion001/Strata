@@ -33,8 +33,10 @@ export interface Job {
   conflict?: 'replace' | 'rename';
   /** In `decide`: what is there. */
   existing?: { is_dir: boolean; size?: number | null; mtime?: string | null };
-  /** Its commit was sent, but the answer was lost (and then the session):
-   *  what is there now may be this very upload. */
+  /** A commit was sent and its answer lost: it may have gone through. */
+  unsure?: boolean;
+  /** That, and then its session was lost too: what is there now may be
+   *  this very upload. */
   maybeSaved?: boolean;
 }
 

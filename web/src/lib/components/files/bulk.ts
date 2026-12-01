@@ -189,13 +189,18 @@ export async function transferPicked(c: FilesController, copy: boolean) {
   }
   // (Merged in part: said on its own, below.)
   o.done = items.filter((e) => t.done.includes(e.name) && !t.partial.includes(e.name));
-  o.skipped = t.skipped;
+  // (Merged in part: kept selected, as what was skipped.)
+  o.skipped = [...t.skipped, ...t.partial];
   o.failed = t.failed.map((f) => f.name);
   o.lastError = t.failed.at(-1)?.error ?? '';
-  // (Kept both under another name: said so, when it is just one.)
-  const kept = [...t.renamed.values()];
-  const doneText = kept.length === 1 && o.done.length === 1 ? `${copy ? 'Copied' : 'Moved'} as “${kept[0].slice(kept[0].lastIndexOf('/') + 1)}”.` : undefined;
-  if (!o.done.length && !o.failed.length && !t.partial.length && o.skipped.length) toast(`Nothing ${copy ? 'copied' : 'moved'}: skipped.`, 'info');
+  // (Kept both under another name: said so.)
+  const kept = [...t.renamed.values()].map((p) => `“${p.slice(p.lastIndexOf('/') + 1)}”`);
+  const doneText = !kept.length
+    ? undefined
+    : o.done.length === 1
+      ? `${copy ? 'Copied' : 'Moved'} as ${kept[0]}.`
+      : `${names(o.done)} ${copy ? 'copied' : 'moved'}; kept both as ${kept.join(', ')}.`;
+  if (!o.done.length && !o.failed.length && !t.partial.length && t.skipped.length) toast(`Nothing ${copy ? 'copied' : 'moved'}: skipped.`, 'info');
   if (t.partial.length) toast(partly(t.partial, x.errors), x.errors.length ? 'error' : 'info');
   return finish(c, o, copy ? 'copy' : 'move', dir, true, undefined, doneText);
 }

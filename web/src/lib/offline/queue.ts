@@ -22,6 +22,8 @@ export type Event =
   /** The server forgot the session (expired, or committed by an attempt
    *  whose answer was lost): start a new one. */
   | { t: 'gone' }
+  /** A commit sent whose answer never came. */
+  | { t: 'unsure' }
   /** The name is taken (and nothing was asked yet): wait for the user. */
   | { t: 'conflict'; existing: NonNullable<Job['existing']> }
   /** The user's answer: go on, replacing or keeping both. */
@@ -79,14 +81,19 @@ export function step(j: Job, e: Event): Job {
       if (j.state !== 'uploading' && j.state !== 'committing') return j;
       // Start over with a new session (the chunks stay hashed). Committing
       // the same bytes again is harmless; guessing "it went through" isn't.
-      // (Lost at its commit: if its name is taken now, that may be itself,
-      // so a "keep both" is asked again rather than saving it twice.)
-      if (j.state === 'committing') return { ...j, state: 'uploading', session: null, sent: [], skipped: 0, maybeSaved: true, conflict: j.conflict === 'rename' ? undefined : j.conflict };
+      // (A commit that may have gone through: if its name is taken now, that
+      // may be itself, so a "keep both" is asked again rather than saving
+      // it twice.)
+      if (j.unsure) return { ...j, state: 'uploading', session: null, sent: [], skipped: 0, unsure: undefined, maybeSaved: true, conflict: j.conflict === 'rename' ? undefined : j.conflict };
       return { ...j, state: 'uploading', session: null, sent: [], skipped: 0 };
+    case 'unsure':
+      if (j.state !== 'committing' || j.unsure) return j;
+      return { ...j, unsure: true };
     case 'conflict':
       if (j.state !== 'uploading' && j.state !== 'committing') return j;
-      // (Its session and chunks stay: an answer goes on from there.)
-      return { ...j, state: 'decide', existing: e.existing };
+      // (Its session and chunks stay: an answer goes on from there. A commit
+      // refused went nowhere.)
+      return { ...j, state: 'decide', existing: e.existing, unsure: undefined };
     case 'resolve':
       if (j.state !== 'decide') return j;
       // (Taken at its commit: only the commit is left, with no bytes needed.)
@@ -558,7 +565,14 @@ export async function run(job: Job, d: Deps, signal?: AbortSignal, restarts = 0)
           await go({ t: 'conflict', existing: there });
           return j;
         }
-        if (!(e instanceof HttpError && e.status === 404)) throw e;
+        if (!(e instanceof HttpError && e.status === 404)) {
+          // (No answer: it may have gone through. Kept, even when stopped.)
+          if (!(e instanceof HttpError)) {
+            const n = step(j, { t: 'unsure' });
+            if (n !== j && (await update(n))) j = n;
+          }
+          throw e;
+        }
         if (restarts >= 2) throw e; // (never loop on a server that keeps losing it)
         await go({ t: 'gone' });
         // A new session needs the chunks again: with the bytes, read anew

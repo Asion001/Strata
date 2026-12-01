@@ -421,6 +421,7 @@ async function askAboutUploads() {
           // (Uploads still going may find their names taken too.)
           remaining: uploads.jobs.filter((x) => x.id !== j.id && (x.state === 'decide' || movesOn(x))).length,
           rest: 'Apply to the other uploads whose names are taken',
+          stop: 'Later',
           signal: ctl.signal
         });
         open = null;
@@ -432,9 +433,14 @@ async function askAboutUploads() {
             setTimeout(() => void askAboutUploads(), 0);
             break;
           }
-          // Closed: they wait in the uploads panel (those found taken while
-          // it was open too).
-          for (const w of uploads.jobs) if (w.state === 'decide') dismissed.add(w.id);
+          // Later: they wait in the uploads panel (those found taken while
+          // it was open too), said so.
+          const later = uploads.jobs.filter((w) => w.state === 'decide');
+          for (const w of later) dismissed.add(w.id);
+          if (later.length > 1) {
+            const { toast } = await import('$lib/toast.svelte');
+            toast(`${later.length} uploads wait for an answer in the uploads panel.`, 'info');
+          }
           break;
         }
         action = c.action;

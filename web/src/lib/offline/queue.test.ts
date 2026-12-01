@@ -308,10 +308,47 @@ describe('runner', () => {
 });
 
 describe('a taken name', () => {
+  it('a commit with no answer is kept as one that may have gone through', async () => {
+    const j = await fresh();
+    const f = (async (u: string, i: RequestInit) => {
+      if (u.endsWith('/commit')) throw new TypeError('network');
+      return srv.fetch(u, i);
+    }) as unknown as typeof fetch;
+    await q.run(j, deps({ fetch: f })).catch(() => {});
+    const again = (await q.load(j.id))!;
+    expect(again).toMatchObject({ state: 'committing', unsure: true });
+    // (Once more: still so.)
+    await q.run(again, deps({ fetch: f })).catch(() => {});
+    expect((await q.load(j.id))!.unsure).toBe(true);
+    // (Cancelled meanwhile: nothing written back.)
+    const k = await fresh();
+    const g = (async (u: string, i: RequestInit) => {
+      if (u.endsWith('/commit')) {
+        await q.remove(k.id);
+        throw new TypeError('network');
+      }
+      return srv.fetch(u, i);
+    }) as unknown as typeof fetch;
+    await q.run(k, deps({ fetch: g })).catch(() => {});
+    expect(await q.load(k.id)).toBeUndefined();
+    // (A commit answered with a refusal went nowhere.)
+    srv.fail = (u) => (u.endsWith('/commit') ? 403 : null);
+    const r = await q.run(await fresh(), deps());
+    expect(r).toMatchObject({ state: 'failed' });
+    expect(r.unsure).toBeUndefined();
+  });
+
   it('lost at its commit, then its session too: a name taken now may be itself', () => {
-    const c = job({ state: 'committing', session: 's1' });
+    const sure = job({ state: 'committing', session: 's1' });
+    // (A commit answered 404 went nowhere: nothing to doubt.)
+    expect(q.step(sure, { t: 'gone' }).maybeSaved).toBeUndefined();
+    const c = q.step(sure, { t: 'unsure' });
+    expect(q.step(c, { t: 'unsure' })).toBe(c);
+    expect(q.step(job(), { t: 'unsure' }).unsure).toBeUndefined();
     const g = q.step(c, { t: 'gone' });
-    expect(g).toMatchObject({ state: 'uploading', session: null, maybeSaved: true });
+    expect(g).toMatchObject({ state: 'uploading', session: null, maybeSaved: true, unsure: undefined });
+    // (A commit refused went nowhere either.)
+    expect(q.step(c, { t: 'conflict', existing: { is_dir: false } }).unsure).toBeUndefined();
     // (Not from a session lost while sending.)
     expect(q.step(job({ state: 'uploading', session: 's1' }), { t: 'gone' }).maybeSaved).toBeUndefined();
     // "Keep both" is asked again (saving it twice would be two copies); Replace stays.
