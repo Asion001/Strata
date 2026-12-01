@@ -384,6 +384,10 @@
       },
       "DeleteBody": {
         "properties": {
+          "if_empty": {
+            "description": "Only folders with nothing in them (409 otherwise), checked here, just\nbefore: what a client found empty a moment ago may not be now.",
+            "type": "boolean"
+          },
           "keep_going": {
             "description": "Go on past a path that fails, and report it in `results` (otherwise\nthe first failure is the answer, and later paths aren't tried).",
             "type": "boolean"

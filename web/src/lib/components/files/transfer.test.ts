@@ -60,6 +60,8 @@ class Tree {
     if (url === '/api/files/delete') {
       if (this.broken.has(`delete:${body.paths[0]}`)) throw new ApiError(503, 'busy');
       const [dir, name] = this.#parent(body.paths[0]);
+      const gone = dir.kids.get(name);
+      if (body.if_empty && gone?.dir && gone.kids.size) throw new ApiError(409, "the folder isn't empty");
       dir.kids.delete(name);
       return { results: [] };
     }
@@ -195,7 +197,7 @@ describe('merging a folder into one of its name', () => {
       ['sub', true]
     ]);
     expect(t.dump()).toEqual({ a: '<dir>', 'b/d/same': 'new', 'b/d/only-old': 'o', 'b/d/sub/deeper': 'o2', 'b/d/sub/deep': 'n2', 'b/d/only-new': 'n' });
-    expect(t.calls.filter((c) => c.includes('delete'))).toEqual(['POST /api/files/delete {"paths":["a/d/sub"]}', 'POST /api/files/delete {"paths":["a/d"]}']);
+    expect(t.calls.filter((c) => c.includes('delete'))).toEqual(['POST /api/files/delete {"paths":["a/d/sub"],"if_empty":true}', 'POST /api/files/delete {"paths":["a/d"],"if_empty":true}']);
   });
 
   it('a copy leaves the source as it was', async () => {
@@ -276,10 +278,9 @@ describe('merging a folder into one of its name', () => {
 
   it('something put in the source meanwhile keeps it', async () => {
     const t = tree();
-    let lists = 0;
     const call = (async (m: string, url: string, body?: unknown) => {
-      // (Its second listing, just before it would go.)
-      if (url.endsWith(`path=${encodeURIComponent('a/d')}`) && ++lists === 2) t.add('a/d/late', 'l');
+      // (Just before it would go: the server finds it not empty.)
+      if (url === '/api/files/delete') t.add('a/d/late', 'l');
       return t.call(m, url, body);
     }) as Call;
     const r = await new Transfer(call, new Batch(answers({ action: 'replace', all: true }, { action: 'replace', all: true }, { action: 'replace', all: true }).ask), false).all([entry(t, 'a/d')], 'a', 'b');

@@ -225,11 +225,12 @@ export class Transfer {
         batch.passed(join(to, e.name));
       }
     }
-    // (Only when nothing was left behind, and nothing came in meanwhile. A
-    // folder left over is only untidy: no failure.)
+    // (Only when nothing was left behind, and nothing came in meanwhile: the
+    // server checks it is empty as it deletes. A folder left over is only
+    // untidy: no failure.)
     if (whole && !this.copy) {
       try {
-        if (!(await listing(this.call, from)).length) await this.call('POST', '/api/files/delete', { paths: [from] });
+        await this.call('POST', '/api/files/delete', { paths: [from], if_empty: true });
       } catch {
         // (Left over: all the same, all of it went.)
       }

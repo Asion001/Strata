@@ -954,3 +954,33 @@ async fn a_write_starting_inside_mid_replace_puts_the_new_folder_back() {
         assert_eq!(left, 0, "copy {copy}");
     }
 }
+
+#[tokio::test]
+async fn a_delete_if_empty_keeps_a_folder_that_has_something_in_it() {
+    // (What a merge leaves behind is deleted this way: a write that landed
+    // in it meanwhile is never lost.)
+    let Some(t) = app().await else { return };
+    t.upload("full/a.txt", b"a").await;
+    let (s, v) = t
+        .json(
+            "POST",
+            "/api/files/delete",
+            json!({"paths": ["full"], "if_empty": true}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(t.names("full").await, vec!["a.txt"]);
+    t.ok(
+        "POST",
+        "/api/files/delete",
+        json!({"paths": ["full/a.txt"]}),
+    )
+    .await;
+    t.ok(
+        "POST",
+        "/api/files/delete",
+        json!({"paths": ["full"], "if_empty": true}),
+    )
+    .await;
+    assert!(!t.names("").await.contains(&"full".to_string()));
+}

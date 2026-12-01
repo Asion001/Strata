@@ -827,6 +827,11 @@ export interface components {
         };
         DeleteBody: {
             /**
+             * @description Only folders with nothing in them (409 otherwise), checked here, just
+             *     before: what a client found empty a moment ago may not be now.
+             */
+            if_empty?: boolean;
+            /**
              * @description Go on past a path that fails, and report it in `results` (otherwise
              *     the first failure is the answer, and later paths aren't tried).
              */

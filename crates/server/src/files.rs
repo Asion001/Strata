@@ -12,7 +12,7 @@ use strata_storage::paths;
 
 use crate::auth::AuthUser;
 use crate::conflicts::{self, OnConflict, Source};
-use crate::error::{ApiError, ApiResult, bad};
+use crate::error::{ApiError, ApiResult, bad, conflict};
 use crate::mounts::{self, Mount};
 use crate::range;
 use crate::safe;
@@ -418,6 +418,10 @@ pub struct DeleteBody {
     /// the first failure is the answer, and later paths aren't tried).
     #[serde(default)]
     pub keep_going: bool,
+    /// Only folders with nothing in them (409 otherwise), checked here, just
+    /// before: what a client found empty a moment ago may not be now.
+    #[serde(default)]
+    pub if_empty: bool,
 }
 
 /// What happened to one path of a delete.
@@ -454,6 +458,13 @@ pub async fn delete(
                 vfs::delete(&st, u.id, &p, !b.permanent).await
             }
             Ok(p) => match conflicts::check_not_busy_inside(&st, u.id, &p).await {
+                Ok(()) if b.if_empty => match vfs::list(&st, u.id, &p).await {
+                    Ok((_, inside)) if inside.is_empty() => {
+                        vfs::delete(&st, u.id, &p, !b.permanent).await
+                    }
+                    Ok(_) => Err(conflict("the folder isn't empty")),
+                    Err(e) => Err(e),
+                },
                 Ok(()) => vfs::delete(&st, u.id, &p, !b.permanent).await,
                 Err(e) => Err(e),
             },
