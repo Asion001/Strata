@@ -5,8 +5,7 @@ on:
   push:
     branches: [main]
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
@@ -14,20 +13,24 @@ concurrency:
 
 jobs:
   deny:
+    permissions:
+      contents: read
     name: cargo-deny
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-deny
       # Licenses, banned and unknown sources, and known vulnerabilities (deny.toml).
       - run: cargo deny --locked check
 
   rust:
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 30
     services:
@@ -44,13 +47,14 @@ jobs:
       STRATA_TEST_DATABASE_URL: postgres://strata:strata@localhost:5432/strata
       CARGO_TERM_COLOR: always
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # A btrfs loop device for the capability-detection test (snapshots on
       # btrfs); the MinIO tests use the runner's Docker.
       - name: btrfs test filesystem
@@ -63,20 +67,28 @@ jobs:
           sudo chown "$(id -u):$(id -g)" /mnt/btrfs
           echo "STRATA_TEST_BTRFS_DIR=/mnt/btrfs" >> "$GITHUB_ENV"
       # (The browser chunker is compared with the server's under Node.)
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version-file: .nvmrc
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      # Property tests run 256 cases here (10,000 nightly).
-      - run: cargo test --workspace
+      # Property tests run 256 cases here (10,000 nightly). A failed test is
+      # annotated by name (and panic) on the check.
+      - name: cargo test
+        shell: bash
         env:
           PROPTEST_CASES: "256"
+        run: cargo test --workspace 2>&1 | tee "$RUNNER_TEMP/test.log"
+      - name: Name the failed tests
+        if: failure()
+        run: python3 scripts/annotate-test-failures.py "$RUNNER_TEMP/test.log"
 
 
   # Each fuzz target for 2 minutes, in parallel (fuzz/README.md; nightly
   # runs them for an hour). Postgres is for upload_protocol.
   fuzz:
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -97,17 +109,19 @@ jobs:
       STRATA_TEST_DATABASE_URL: postgres://strata:strata@localhost:5432/strata
       CARGO_TERM_COLOR: always
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@nightly
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fuzz
           key: ${{ matrix.target }}
       # (Its prebuilt binary is a musl build and would default to that
       # target, which can't take the sanitizer: the target is given below.)
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-fuzz
       - name: Build
@@ -118,28 +132,127 @@ jobs:
         run: cargo +nightly fuzz run -O --target x86_64-unknown-linux-gnu ${{ matrix.target }} corpus/${{ matrix.target }} -- -max_total_time=120 -print_final_stats=1
       # A crash is saved in fuzz/artifacts/: reproduce it with
       # `cargo +nightly fuzz run -O <target> <file>`.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure()
         with:
           name: fuzz-${{ matrix.target }}
           path: fuzz/artifacts
           retention-days: 30
 
+  # Coverage for Codecov (gates in codecov.yml): Rust with cargo llvm-cov and
+  # the web unit tests, on every pull request and on main (the base the
+  # gates compare with). Proptest runs a fixed seed, so a rerun of the same
+  # code covers the same lines. The upload uses GitHub's OIDC token, so no
+  # Codecov secret exists; a fork's pull request uploads without one.
+  coverage:
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: strata
+          POSTGRES_PASSWORD: strata
+          POSTGRES_DB: strata
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U strata" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      STRATA_TEST_DATABASE_URL: postgres://strata:strata@localhost:5432/strata
+      CARGO_TERM_COLOR: always
+      PROPTEST_CASES: "64"
+      PROPTEST_RNG_SEED: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: coverage
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-llvm-cov
+      # (The browser chunker property runs the web chunker under Node.)
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Web dependencies
+        working-directory: web
+        run: npm ci
+      - name: Rust coverage
+        run: |
+          cargo llvm-cov --workspace --lcov --output-path lcov.info
+          {
+            echo '### Rust coverage'
+            echo '```'
+            cargo llvm-cov report --summary-only
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      # Enforced here whatever Codecov says: the storage-core files and the
+      # Rust total never below their floors (coverage-floors.json; raised
+      # as coverage rises, up to 100% and 90%).
+      - name: Coverage gate (Rust)
+        shell: bash
+        run: python3 scripts/coverage-gate.py lcov.info | tee -a "$GITHUB_STEP_SUMMARY"
+      # The web unit tests' gates: 100% on the offline queue and cache
+      # (thresholds in vite.config.ts).
+      - name: Web coverage
+        working-directory: web
+        run: npx vitest run --coverage
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: lcov
+          path: |
+            lcov.info
+            web/coverage/lcov.info
+          retention-days: 14
+      - name: Upload (Rust)
+        uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5.5.5
+        with:
+          files: lcov.info
+          disable_search: true
+          flags: rust
+          use_oidc: ${{ !github.event.pull_request.head.repo.fork }}
+          # TODO: true once the repository is active on Codecov.
+          fail_ci_if_error: false
+      - name: Upload (web)
+        uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5.5.5
+        with:
+          files: web/coverage/lcov.info
+          disable_search: true
+          flags: web
+          use_oidc: ${{ !github.event.pull_request.head.repo.fork }}
+          # TODO: true once the repository is active on Codecov.
+          fail_ci_if_error: false
+
   web:
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
       run:
         working-directory: web
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: web/package-lock.json
       - run: npm ci
       - run: npm run check
+      - run: npm run lint
       # The API types are generated from api/openapi.json: never edited.
       - name: API types match the OpenAPI snapshot
         run: npm run api:types && git diff --exit-code src/lib/openapi.d.ts
@@ -152,19 +265,23 @@ jobs:
   # over every operation of api/openapi.json (no 5xx, documented answers).
   # (The snapshot itself is checked against the code by `cargo test`.)
   api-contract:
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
       - name: Schemathesis against the server
         run: scripts/api-contract.sh
 
   # Browser tests against a real server built from this commit (Chromium,
   # plus WebKit for media playback), so UI changes can't silently break them.
   e2e:
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 30
     services:
@@ -180,12 +297,14 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
@@ -195,6 +314,15 @@ jobs:
         run: npm ci && npm run build
       - name: Build the server
         run: cargo build --locked -p strata-server
+      # Browsers cached per Playwright version (system packages still come
+      # from apt each run).
+      - name: Playwright version
+        working-directory: web
+        run: echo "PW_VERSION=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_ENV"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ env.PW_VERSION }}
       - name: Install Chromium and WebKit for Playwright
         working-directory: web
         run: npx playwright install --with-deps chromium webkit
@@ -230,13 +358,13 @@ jobs:
           STRATA_E2E_USER: admin
         run: |
           STRATA_E2E_PASSWORD=$(cat "$RUNNER_TEMP/e2e-password") \
-            npx playwright test --project=chromium --project=webkit-media --project=webkit-offline --trace retain-on-failure --reporter=list,html
+            npx playwright test --project=chromium --project=webkit-media --project=webkit-offline --trace retain-on-failure --reporter=list,html,github
       - name: Server log
         if: failure()
         run: cat "$RUNNER_TEMP/strata.log"
       - name: Playwright report
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: playwright-report
           path: |

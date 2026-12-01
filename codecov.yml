@@ -1,0 +1,75 @@
+# Coverage gates (Codecov), from the `coverage` job in .github/workflows/ci.yml:
+# Rust (cargo llvm-cov, flag `rust`) and the web unit tests (Vitest, flag `web`).
+#
+# Blocking:
+# * project: no drop at all against the base (target auto, threshold 0%);
+# * patch: changed lines meet the bar of their component, 100% in the
+#   storage core and 90% everywhere else.
+# Reported, not blocking yet (informational): each component's absolute bar
+# for its whole code. The storage core is at 64% to 92% per file today; turn
+# `informational` off once it reaches 100% (and the rest 90%).
+codecov:
+  require_ci_to_pass: true
+
+coverage:
+  precision: 2
+  round: down
+  status:
+    project:
+      default:
+        target: auto
+        threshold: 0%
+    # (Per component below.)
+    patch: false
+
+comment:
+  layout: "condensed_header, diff, components, files"
+  require_changes: false
+
+flag_management:
+  default_rules:
+    carryforward: false
+
+component_management:
+  default_rules:
+    statuses:
+      - type: project
+        target: 90%
+        informational: true
+      - type: patch
+        target: 90%
+  individual_components:
+    # Code that can lose data: the hashed store, GC, mount resolution, and
+    # moves with the save and write paths (vfs).
+    - component_id: storage_core
+      name: storage core
+      paths:
+        - crates/storage/src/hashed.rs
+        - crates/server/src/background.rs
+        - crates/server/src/mounts.rs
+        - crates/server/src/vfs.rs
+      statuses:
+        - type: project
+          target: 100%
+          informational: true
+        - type: patch
+          target: 100%
+    - component_id: server
+      name: server
+      paths:
+        - crates/server/src/**
+    - component_id: storage
+      name: storage
+      paths:
+        - crates/storage/src/**
+    - component_id: web
+      name: web
+      paths:
+        - web/src/**
+
+ignore:
+  - crates/*/tests/**
+  - crates/*/benches/**
+  - fuzz/**
+  - web/src/**/*.test.ts
+  - web/src/lib/openapi.d.ts

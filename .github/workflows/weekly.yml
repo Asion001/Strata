@@ -1,0 +1,77 @@
+name: Weekly
+
+# Mutation testing of the storage crate (cargo-mutants): each mutant is a
+# small change to the code (a return value, an operator, a condition); the
+# tests should fail for every one. Mutants that survive are listed in the
+# job summary: places where the tests don't pin the behaviour down.
+
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: weekly
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  mutants:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: mutants
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-mutants@27.1.0
+      # (The browser chunker property runs the web chunker under Node.)
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+      - name: Mutants of strata-storage
+        run: |
+          # Exit 2 means mutants survived: reported below, not a failure of
+          # the run. Anything else non-zero (the tests failing unmutated, a
+          # build error) fails the job.
+          status=0
+          cargo mutants -p strata-storage --no-shuffle --jobs 2 || status=$?
+          echo "status=$status" >> "$GITHUB_ENV"
+          [ "$status" = 0 ] || [ "$status" = 2 ]
+      - name: Report
+        if: always()
+        run: |
+          out=mutants.out
+          count() { [ -f "$out/$1.txt" ] && grep -c . "$out/$1.txt" || echo 0; }
+          {
+            echo "### Mutants of strata-storage"
+            echo
+            echo "| Caught | Survived | Timed out | Unviable |"
+            echo "|---|---|---|---|"
+            echo "| $(count caught) | $(count missed) | $(count timeout) | $(count unviable) |"
+            echo
+            if [ -s "$out/missed.txt" ]; then
+              echo "#### Survived (the tests didn't notice)"
+              echo '```'
+              cat "$out/missed.txt"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: mutants
+          path: mutants.out
+          retention-days: 30
