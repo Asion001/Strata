@@ -1642,7 +1642,10 @@ async fn remove_empty_dir(st: &AppState, m: &Mount, rel: &str) -> ApiResult<bool
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        keep_parent(m, &op, rel).await?;
+        // (Gone already: a parent marker not put back is only logged.)
+        if let Err(e) = keep_parent(m, &op, rel).await {
+            e.log_internal();
+        }
     }
     let (parent, name) = paths::split(rel).ok_or_else(|| bad("cannot delete the root"))?;
     sqlx::query("DELETE FROM nodes WHERE volume_id = $1 AND parent = $2 AND name = $3 AND is_dir")

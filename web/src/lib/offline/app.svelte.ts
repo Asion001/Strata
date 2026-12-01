@@ -245,7 +245,8 @@ export async function startQueue(user: number, done: (j: Job) => void) {
   const known = new Set(uploads.jobs.map((j) => j.id));
   uploads.jobs = [...uploads.jobs, ...loaded.filter((j) => !known.has(j.id))];
   pump();
-  if (uploads.jobs.some((j) => j.state === 'decide')) void askAboutUploads();
+  // (In a tab being looked at: a hidden one asks once shown.)
+  if (uploads.jobs.some((j) => j.state === 'decide') && document.visibilityState === 'visible') void askAboutUploads();
 }
 if (typeof window !== 'undefined') window.addEventListener('online', () => pump());
 
