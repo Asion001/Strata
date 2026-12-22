@@ -147,19 +147,26 @@ pub async fn login(State(st): State<AppState>, Json(req): Json<LoginReq>) -> Api
         ),
         None => (None, DUMMY_HASH.clone()),
     };
-    let ok = verify_password_async(req.password, hash).await;
-    let Some(user) = user.filter(|_| ok) else {
-        return Err(ApiError::BadRequest("wrong username or password".into()));
-    };
+    let wrong = || ApiError::BadRequest("wrong username or password".into());
+    let ok = verify_password_async(req.password, hash.clone()).await;
+    let user = user.filter(|_| ok).ok_or_else(wrong)?;
     let token = random_token(32);
-    sqlx::query(
-        "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, now() + make_interval(days => $3))",
+    // (Only while that password still holds: a reset meanwhile signs the user
+    // out everywhere, so wait for one under way and look again.)
+    let r = sqlx::query(
+        "INSERT INTO sessions (token_hash, user_id, expires_at)
+         SELECT $1, id, now() + make_interval(days => $3) FROM users
+         WHERE id = $2 AND password_hash = $4 FOR SHARE",
     )
     .bind(token_hash(&token))
     .bind(user.id)
     .bind(st.cfg.session_days as i32)
+    .bind(&hash)
     .execute(&st.db)
     .await?;
+    if r.rows_affected() == 0 {
+        return Err(wrong());
+    }
     let cookie = format!(
         "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{}",
         st.cfg.session_days * 86400,

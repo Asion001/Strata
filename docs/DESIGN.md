@@ -299,7 +299,7 @@ The official Nextcloud apps for iOS and Android connect through a files-only
 compatible API, written from the published client API documentation
 (`crates/server/src/nc`; pure wire formats in `crates/nc-compat`). Full
 compatibility is not a goal: the capabilities list only what works. Signing in
-works today; browsing (WebDAV) comes next.
+is there; the apps only finish it once browsing (WebDAV), which comes next, is.
 
 * **App passwords.** Each app gets its own random password, stored hashed and
   revocable under Settings. The compatible routes accept nothing else: not the

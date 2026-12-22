@@ -31,6 +31,8 @@ const VERSION: (u32, u32, u32) = (34, 0, 0);
 pub fn router() -> Router<AppState> {
     let mut r = Router::new()
         .route("/status.php", get(login::status))
+        // (How the Android app tells the internet from a captive portal.)
+        .route("/index.php/204", get(|| async { StatusCode::NO_CONTENT }))
         .route("/login/v2/flow/{token}", get(login::flow));
     // (Both with and without the front controller's name in the path.)
     for base in ["", "/index.php"] {
@@ -106,16 +108,18 @@ fn challenge(resp: &mut Response) {
     );
 }
 
+/// A header's value, the first of a list (a chain of proxies adds one each:
+/// the first is what the client used).
+fn first<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let v = headers.get(name)?.to_str().ok()?;
+    v.split(',').next().map(str::trim)
+}
+
 /// The server's own address as the client reached it (`https://host`): the
 /// proxy's word for it if it says, else the Host it passed on.
 fn base_url(st: &AppState, headers: &HeaderMap) -> Result<String, ApiError> {
-    let host = headers
-        .get("x-forwarded-host")
-        .or_else(|| headers.get(HOST))
-        .and_then(|h| h.to_str().ok())
-        // (A chain of proxies: the first one's is the client's.)
-        .and_then(|h| h.split(',').next())
-        .map(str::trim)
+    let host = first(headers, "x-forwarded-host")
+        .or_else(|| first(headers, HOST.as_str()))
         .filter(|h| {
             !h.is_empty()
                 && h.bytes()
@@ -125,9 +129,7 @@ fn base_url(st: &AppState, headers: &HeaderMap) -> Result<String, ApiError> {
     // Secure cookies mean the site is served over https, whatever the last
     // proxy hop used; without them, that hop's word counts.
     let https = st.cfg.cookie_secure
-        || headers
-            .get("x-forwarded-proto")
-            .is_some_and(|p| p.as_bytes().eq_ignore_ascii_case(b"https"));
+        || first(headers, "x-forwarded-proto").is_some_and(|p| p.eq_ignore_ascii_case("https"));
     Ok(format!("{}://{host}", if https { "https" } else { "http" }))
 }
 

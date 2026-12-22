@@ -347,8 +347,15 @@ async fn allowing_during_a_password_reset_fails() {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         tx.commit().await.unwrap();
     };
-    let ((), s) = tokio::join!(commit, try_allow(&t, &f));
+    // Nor does signing in with the old password.
+    let login = json!({ "username": "admin", "password": "password123" });
+    let ((), s, (l, _)) = tokio::join!(
+        commit,
+        try_allow(&t, &f),
+        t.json("POST", "/api/auth/login", login)
+    );
     assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert_eq!(l, StatusCode::BAD_REQUEST);
     assert_eq!(flows(&t).await, 0);
 }
 
@@ -363,6 +370,9 @@ async fn status_and_ocs_answers() {
         (&json!(true), &json!(false))
     );
     assert_eq!(v["productname"], "Strata");
+
+    let (s, b, _) = nc(&t, "GET", "/index.php/204", None, "").await;
+    assert_eq!((s, b.as_str()), (StatusCode::NO_CONTENT, ""));
 
     let pw = connect(&t).await;
     let auth = Some(("admin", pw.as_str()));
@@ -431,6 +441,17 @@ async fn addresses_follow_how_the_site_is_served() {
         ("x-forwarded-host", "cloud.example.com, inner"),
     ];
     let (_, b, _) = t.raw("POST", "/login/v2", Body::empty(), &hosts).await;
+    let v: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(
+        v["poll"]["endpoint"],
+        "https://cloud.example.com/login/v2/poll"
+    );
+    let Some(plain) = app().await else { return };
+    let proto = [
+        ("host", "cloud.example.com"),
+        ("x-forwarded-proto", "https, http"),
+    ];
+    let (_, b, _) = plain.raw("POST", "/login/v2", Body::empty(), &proto).await;
     let v: Value = serde_json::from_slice(&b).unwrap();
     assert_eq!(
         v["poll"]["endpoint"],
