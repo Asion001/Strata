@@ -2,15 +2,41 @@
   // Renders only the rows in view, so folders with 100k entries stay fast.
   import type { Snippet } from 'svelte';
 
-  let { items, rowHeight = 52, row }: { items: T[]; rowHeight?: number; row: Snippet<[T, number]> } = $props();
+  let {
+    items,
+    rowHeight = 52,
+    row,
+    first = $bindable(0),
+    last = $bindable(0)
+  }: {
+    items: T[];
+    rowHeight?: number;
+    row: Snippet<[T, number]>;
+    /** The rendered rows, from `first` up to (not including) `last`. */
+    first?: number;
+    last?: number;
+  } = $props();
+  let viewport: HTMLDivElement;
   let scrollTop = $state(0);
   let height = $state(600);
   const overscan = 8;
   let start = $derived(Math.max(0, Math.floor(scrollTop / rowHeight) - overscan));
   let end = $derived(Math.min(items.length, Math.ceil((scrollTop + height) / rowHeight) + overscan));
+  $effect(() => {
+    first = start;
+    last = end;
+  });
+
+  /** Scroll just enough to show the row at `i` (rendered on the next tick). */
+  export function scrollToIndex(i: number) {
+    const top = i * rowHeight;
+    if (top < viewport.scrollTop) viewport.scrollTop = top;
+    else if (top + rowHeight > viewport.scrollTop + height) viewport.scrollTop = top + rowHeight - height;
+    scrollTop = viewport.scrollTop;
+  }
 </script>
 
-<div class="viewport" bind:clientHeight={height} onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)}>
+<div class="viewport" bind:this={viewport} bind:clientHeight={height} onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)}>
   <div style="height: {items.length * rowHeight}px; position: relative;">
     {#each items.slice(start, end) as item, i (start + i)}
       <div class="slot" style="top: {(start + i) * rowHeight}px; height: {rowHeight}px">

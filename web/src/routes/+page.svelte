@@ -9,7 +9,6 @@
   import Toolbar from '$lib/components/files/Toolbar.svelte';
   import FileTable from '$lib/components/files/FileTable.svelte';
   import FileGrid from '$lib/components/files/FileGrid.svelte';
-  import RowMenu from '$lib/components/files/RowMenu.svelte';
   import UploadPanel from '$lib/components/files/UploadPanel.svelte';
   import DropOverlay from '$lib/components/files/DropOverlay.svelte';
   import SearchResults from '$lib/components/files/SearchResults.svelte';
@@ -17,16 +16,20 @@
   const c = new FilesController(() => page.url);
   c.start();
 
-  // The viewer (and, through it, the PDF viewer), the details panel and the
-  // selection bar load on first use.
+  // The viewer (and, through it, the PDF viewer), the details panel, the
+  // actions menu and the selection bar load on first use.
   let Viewer = $state<typeof import('$lib/Viewer.svelte').default>();
   let Details = $state<typeof import('$lib/components/files/DetailsPanel.svelte').default>();
   let SelectionBar = $state<typeof import('$lib/components/files/SelectionBar.svelte').default>();
+  let ContextMenu = $state<typeof import('$lib/components/files/ContextMenu.svelte').default>();
   $effect(() => {
     if (c.viewerIndex >= 0 && !Viewer) import('$lib/Viewer.svelte').then((m) => (Viewer = m.default), staleApp);
   });
   $effect(() => {
     if (c.details !== null && !Details) import('$lib/components/files/DetailsPanel.svelte').then((m) => (Details = m.default), staleApp);
+  });
+  $effect(() => {
+    if (c.menu && !ContextMenu) import('$lib/components/files/ContextMenu.svelte').then((m) => (ContextMenu = m.default), staleApp);
   });
   $effect(() => {
     if (c.selection.size && !SelectionBar) import('$lib/components/files/SelectionBar.svelte').then((m) => (SelectionBar = m.default), staleApp);
@@ -77,7 +80,7 @@
 {/if}
 </div>
 
-<RowMenu {c} />
+{#if ContextMenu}<ContextMenu {c} />{/if}
 
 <!-- The viewer and editor aren't rebuilt yet: they keep the old styles. -->
 {#if c.viewerIndex >= 0 && Viewer}

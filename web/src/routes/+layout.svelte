@@ -12,6 +12,7 @@
   import { cancelAllDialogs, dialogHost } from '$lib/dialogs.svelte';
   import { toaster } from '$lib/toast.svelte';
   import { palette, paletteKey } from '$lib/palette.svelte';
+  import { shortcuts } from '$lib/shortcuts.svelte';
   import { ApiError } from '$lib/api';
   import { applyUpdate, finishPendingLogout, lastUser, net, SIGNED_OUT, signedIn, startQueue, update, watchUpdates } from '$lib/offline/app.svelte';
   import { onMount } from 'svelte';
@@ -119,5 +120,6 @@
 {/if}
 
 {#if palette.component && session.user && !isPublic}<palette.component />{/if}
+{#if shortcuts.component && session.user && !isPublic}<shortcuts.component />{/if}
 {#if dialogHost.component}<dialogHost.component />{/if}
 {#if toaster.component}<toaster.component />{/if}

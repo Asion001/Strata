@@ -164,3 +164,116 @@ describe('files controller', () => {
     stop();
   });
 });
+
+describe('keyboard', () => {
+  const key = (k: string, m: Partial<KeyboardEventInit> = {}) => new KeyboardEvent('keydown', { key: k, cancelable: true, ...m });
+  const ready = async () => {
+    const h = setup();
+    await vi.waitFor(() => expect(h.c.listedPath).toBe('A'));
+    flushSync();
+    return h;
+  };
+
+  it('moves focus, extends the selection with Shift and selects with Space', async () => {
+    const { c, stop } = await ready();
+    c.onListKeys(key('ArrowDown'));
+    expect(c.focus).toBe('a');
+    c.onListKeys(key('ArrowDown'));
+    expect(c.focus).toBe('b');
+    c.onListKeys(key(' '));
+    expect([...c.selection.names]).toEqual(['b']);
+    c.onListKeys(key('ArrowDown', { shiftKey: true }));
+    expect([...c.selection.names].sort()).toEqual(['b', 'c']);
+    c.onListKeys(key('Home'));
+    expect(c.focus).toBe('a');
+    c.onListKeys(key(' ', { shiftKey: true }));
+    expect([...c.selection.names].sort()).toEqual(['a', 'b', 'c']);
+    // (A fresh Shift range starts where focus is.)
+    c.selection.clear();
+    c.onListKeys(key('ArrowDown', { shiftKey: true }));
+    expect([...c.selection.names].sort()).toEqual(['a', 'b']);
+    // (Modifiers other than Shift don't move.)
+    c.onListKeys(key('ArrowDown', { ctrlKey: true }));
+    expect(c.focus).toBe('b');
+    stop();
+  });
+
+  it('opens, renames, toggles details and jumps by letter', async () => {
+    const { c, stop } = await ready();
+    // (Nothing focused: only a letter does something.)
+    c.onListKeys(key('Enter'));
+    expect(c.viewerIndex).toBe(-1);
+    c.onListKeys(key('c'));
+    expect(c.focus).toBe('c');
+    c.onListKeys(key('i'));
+    expect(c.details).toBe('c');
+    c.onListKeys(key('I', { ctrlKey: true }));
+    expect(c.details).toBeNull();
+    c.onListKeys(key('Enter'));
+    expect(c.viewerIndex).toBe(2);
+    c.viewerIndex = -1;
+    const rename = vi.spyOn(c, 'rename').mockResolvedValue(undefined);
+    c.onListKeys(key('F2'));
+    expect(rename).toHaveBeenCalled();
+    c.onListKeys(key('z'));
+    expect(c.focus).toBe('c');
+    // (Not in a text field.)
+    const input = document.createElement('input');
+    document.body.append(input);
+    input.addEventListener('keydown', (e) => c.onListKeys(e));
+    input.dispatchEvent(key('a', { bubbles: true }));
+    expect(c.focus).toBe('c');
+    input.remove();
+    // (A press something else took is left alone.)
+    const taken = key('a');
+    taken.preventDefault();
+    c.onListKeys(taken);
+    expect(c.focus).toBe('c');
+    stop();
+  });
+
+  it('opens the menu from the keyboard, for the selection when the item is in it', async () => {
+    const { c, stop } = await ready();
+    c.onListKeys(key('ContextMenu'));
+    expect(c.menu).toMatchObject({ kind: 'empty' });
+    c.menu = null;
+    c.onListKeys(key('ArrowDown'));
+    c.onListKeys(key('F10', { shiftKey: true }));
+    expect(c.menu).toMatchObject({ kind: 'entry', e: { name: 'a' } });
+    // (Keys wait while it is open.)
+    c.onListKeys(key('ArrowDown'));
+    expect(c.focus).toBe('a');
+    c.closeMenu();
+    c.selection.toggle('a');
+    c.selection.toggle('b');
+    c.openMenuAt(c.byName.get('a')!, { x: 5, y: 6 });
+    expect(c.menu).toEqual({ kind: 'selection', x: 5, y: 6 });
+    c.openMenuAt(c.byName.get('c')!, { x: 5, y: 6 });
+    expect(c.menu).toMatchObject({ kind: 'entry', e: { name: 'c' } });
+    c.closeMenu();
+    expect(c.menu).toBeNull();
+    stop();
+  });
+
+  it('page keys: up a folder, shortcuts, and arrows from nowhere', async () => {
+    const { goto } = await import('$app/navigation');
+    const { shortcuts } = await import('$lib/shortcuts.svelte');
+    const { c, stop } = await ready();
+    c.onKeys(key('Backspace'));
+    expect(goto).toHaveBeenCalledWith('/?p=');
+    c.onKeys(key('ArrowUp', { altKey: true }));
+    expect(goto).toHaveBeenCalledTimes(2);
+    c.onKeys(key('?'));
+    expect(shortcuts.open).toBe(true);
+    shortcuts.open = false;
+    // (Focus on the page itself: arrows start in the list.)
+    document.body.dispatchEvent(key('ArrowDown', { bubbles: true }));
+    window.addEventListener('keydown', c.onKeys);
+    document.body.dispatchEvent(key('ArrowDown', { bubbles: true }));
+    window.removeEventListener('keydown', c.onKeys);
+    expect(c.focus).toBe('a');
+    expect(c.isTabStop('a', ['a', 'b'])).toBe(true);
+    expect(c.isTabStop('b', ['b', 'c'])).toBe(true);
+    stop();
+  });
+});

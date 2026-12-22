@@ -11,7 +11,13 @@
 <button
   type="button"
   class={cn(buttonClass('ghost', 'icon'), 'size-8 text-muted-foreground', extra)}
+  tabindex="-1"
   aria-label="Actions for {e.name}"
-  onclick={(ev) => { ev.stopPropagation(); c.menu = e; }}>
+  aria-haspopup="menu"
+  onclick={(ev) => {
+    ev.stopPropagation();
+    const r = ev.currentTarget.getBoundingClientRect();
+    c.openMenuAt(e, { x: r.right, y: r.bottom + 4 });
+  }}>
   <EllipsisIcon />
 </button>
