@@ -6,6 +6,7 @@
   import { pushState } from '$app/navigation';
   import { navigating, page } from '$app/state';
   import { isAudio, isBrowserImage, isImage, isPdf, isTextName, isVideo, bytes } from './format';
+  import { viewerSource } from './image/source';
   import { trapFocus } from './focus';
   import { Preloader } from './image/preload';
   import { fit, MAX, zoomAt, type View } from './image/zoom';
@@ -63,10 +64,16 @@
   let info = $state(false);
   let root: HTMLDivElement;
 
-  /** How an image shows: itself, its large thumbnail, or not at all. */
-  const imageSrc = (it: Item) =>
-    isBrowserImage(it.name) ? it.src : isImage(it.name) && it.poster ? it.poster : null;
-  let shownImage = $derived(item ? imageSrc(item) : null);
+  /** How an image shows: its large preview, itself, or not at all. */
+  const imageSrc = (it: Item) => viewerSource(it).src;
+  let source = $derived(item ? viewerSource(item) : { src: null, original: null });
+  let shownImage = $derived(source.src);
+  /** The current image has loaded: only then are its neighbours fetched. */
+  let ready = $state(false);
+  $effect(() => {
+    void index;
+    ready = false;
+  });
   let anImage = $derived(item ? isBrowserImage(item.name) || isImage(item.name) : false);
 
   // Back closes the viewer: it is a (shallow) history entry of its own,
@@ -100,10 +107,12 @@
     preload.clear();
   });
 
-  // The full images either side are fetched ahead; any other is let go.
+  // Once the current image is in, the next two and the previous one are
+  // fetched ahead; any other is let go.
   const preload = new Preloader();
   $effect(() => {
-    preload.keep([index - 1, index + 1].map((j) => (items[j] ? imageSrc(items[j]) : null)));
+    const around = ready ? [index, index + 1, index + 2, index - 1] : [index];
+    preload.keep(around.map((j) => (items[j] ? imageSrc(items[j]) : null)));
   });
 
   const isText = (n: string, size: number) => size < 2_000_000 && isTextName(n);
@@ -232,8 +241,8 @@
         {#if shownImage}
           {#key item.src}
             <!-- SVG is shown only through <img> (the image route), which never runs scripts. -->
-            <ImageView src={shownImage} thumb={item.thumb ?? null} name={item.name} bind:view
-              onswipe={step} onsize={(w, h) => { if (isBrowserImage(item.name)) dims = { w, h }; }} />
+            <ImageView src={shownImage} original={source.original} thumb={item.thumb ?? null} name={item.name} bind:view
+              onswipe={step} onsize={(w, h) => { ready = true; if (shownImage === item.src) dims = { w, h }; }} />
           {/key}
           {#if !isBrowserImage(item.name)}
             <p class="note">A preview: this format can't be shown in full here. <a href={item.download}>Download it</a>.</p>
