@@ -1039,3 +1039,162 @@ fn emptying_a_raw_s3_mount_keeps_its_base_folder() {
         assert!(s.listing().await.contains_key("outer/in"));
     });
 }
+
+/// A raw S3 mount at "b" of a fresh folder, and that folder's path.
+async fn raw_s3_at_b(s: &mut Server) -> String {
+    assert!(s.apply(&Op::Mount("b".into(), Store::S3Raw)).await);
+    format!("c{}/m{}", s.case, s.next)
+}
+
+async fn keys(op: &opendal::Operator, root: &str) -> Vec<String> {
+    let all = op.list_with(&format!("{root}/")).recursive(true).await;
+    let mut keys: Vec<String> = all
+        .unwrap()
+        .iter()
+        .filter_map(|e| e.path().strip_prefix(&format!("{root}/")))
+        .filter(|k| !k.is_empty())
+        .map(str::to_string)
+        .collect();
+    keys.sort();
+    keys
+}
+
+/// Folders that are there already (made by other programs, not listed yet)
+/// get no marker from an upload or mkdir inside; they still outlive their
+/// last item when Strata removes it.
+#[test]
+fn existing_folders_on_raw_s3_are_left_alone() {
+    let Some(mut s) = Sut::init_test(&Model::new()) else {
+        return;
+    };
+    rt().block_on(async {
+        let root = raw_s3_at_b(&mut s).await;
+        let op = s.t.st.operator(s.s3).await.unwrap();
+        op.write(&format!("{root}/p/q/old"), "x").await.unwrap();
+        assert!(s.upload("b/p/q/new", b"x").await);
+        assert!(s.apply(&Op::Mkdir("b/p/q/sub".into())).await);
+        assert_eq!(keys(&op, &root).await, ["p/q/new", "p/q/old", "p/q/sub/"]);
+        for gone in ["b/p/q/new", "b/p/q/old", "b/p/q/sub"] {
+            assert!(s.apply(&Op::Delete(gone.into())).await);
+        }
+        assert_eq!(keys(&op, &root).await, ["p/q/"]);
+    });
+}
+
+/// The cache may still show a file where another program made a folder:
+/// what the storage says counts for an upload.
+#[test]
+fn a_stale_file_row_does_not_refuse_an_upload_to_raw_s3() {
+    let Some(mut s) = Sut::init_test(&Model::new()) else {
+        return;
+    };
+    rt().block_on(async {
+        let root = raw_s3_at_b(&mut s).await;
+        let op = s.t.st.operator(s.s3).await.unwrap();
+        assert!(s.upload("b/x", b"file").await);
+        op.delete(&format!("{root}/x")).await.unwrap();
+        op.write(&format!("{root}/x/y/k"), "x").await.unwrap();
+        assert!(s.upload("b/x/y/f", b"x").await);
+        assert_eq!(keys(&op, &root).await, ["x/y/f", "x/y/k"]);
+    });
+}
+
+/// Storage that refuses markers (a full bucket, a key that may not write
+/// them) still takes uploads where it can, and deletes.
+#[test]
+fn refused_markers_stop_neither_uploads_nor_deletes() {
+    let Some(mut s) = Sut::init_test(&Model::new()) else {
+        return;
+    };
+    rt().block_on(async {
+        let policy = r#"{"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":["s3:*"],"Resource":["arn:aws:s3:::*"]},
+            {"Effect":"Deny","Action":["s3:PutObject"],"Resource":["arn:aws:s3:::prop/*/"]}]}"#;
+        let setup = format!(
+            "echo '{policy}' > /tmp/p.json && mc admin policy create l nomarkers /tmp/p.json \
+             && mc admin user add l nomarkers nomarkers1 \
+             && mc admin policy attach l nomarkers --user nomarkers"
+        );
+        let (_, c) = MINIO.get().unwrap().as_ref().unwrap();
+        let mut r = c.exec(ExecCommand::new(["sh", "-c", &setup])).await.unwrap();
+        let _ = r.stdout_to_vec().await;
+        let v = s
+            .t
+            .ok(
+                "POST",
+                "/api/connections",
+                json!({"name": "nomarkers", "config": {"kind": "s3", "bucket": "prop", "region": "us-east-1",
+                    "endpoint": format!("http://127.0.0.1:{}", minio().unwrap()),
+                    "access_key_id": "nomarkers", "secret_access_key": "nomarkers1"}}),
+            )
+            .await;
+        s.s3 = v["id"].as_i64().unwrap();
+        let root = raw_s3_at_b(&mut s).await;
+        let op = s.t.st.operator(s.s3).await.unwrap();
+        assert!(op.create_dir(&format!("{root}/no/")).await.is_err(), "markers are refused");
+        assert!(s.upload("b/x/f", b"x").await);
+        assert!(s.upload("b/x/g", b"x").await);
+        assert!(s.apply(&Op::Move("b/x/g".into(), "g".into())).await);
+        assert!(s.apply(&Op::Delete("b/x/f".into())).await);
+        assert!(keys(&op, &root).await.is_empty());
+    });
+}
+
+/// A move off raw S3 deletes only the version it copied, also when the file
+/// is changed while the marker of its folder is being written.
+#[test]
+fn a_change_while_the_marker_is_written_survives_a_move() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Some(mut s) = Sut::init_test(&Model::new()) else {
+        return;
+    };
+    rt().block_on(async {
+        let direct = s.t.st.operator(s.s3).await.unwrap();
+        // A relay in front of MinIO: before it lets the marker of dir/
+        // through, "another program" writes dir/f.
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = relay.local_addr().unwrap().port();
+        let key = format!("c{}/m1/dir/f", s.case);
+        let changed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (op, k, hit) = (direct.clone(), key.clone(), changed.clone());
+        tokio::spawn(async move {
+            let marker = format!("PUT /prop/{} ", k.strip_suffix('f').unwrap());
+            while let Ok((client, _)) = relay.accept().await {
+                let server = tokio::net::TcpStream::connect(("127.0.0.1", minio().unwrap())).await.unwrap();
+                let (mut cr, mut cw) = client.into_split();
+                let (mut sr, mut sw) = server.into_split();
+                tokio::spawn(async move { tokio::io::copy(&mut sr, &mut cw).await });
+                let (op, k, hit, marker) = (op.clone(), k.clone(), hit.clone(), marker.clone());
+                tokio::spawn(async move {
+                    let mut buf = vec![0; 64 << 10];
+                    while let Ok(n @ 1..) = cr.read(&mut buf).await {
+                        if String::from_utf8_lossy(&buf[..n]).contains(&marker) {
+                            op.write(&k, "changed meanwhile").await.unwrap();
+                            hit.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        if sw.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let v = s
+            .t
+            .ok(
+                "POST",
+                "/api/connections",
+                json!({"name": "relay", "config": {"kind": "s3", "bucket": "prop", "region": "us-east-1",
+                    "endpoint": format!("http://127.0.0.1:{port}"),
+                    "access_key_id": "minioadmin", "secret_access_key": "minioadmin"}}),
+            )
+            .await;
+        s.s3 = v["id"].as_i64().unwrap();
+        raw_s3_at_b(&mut s).await;
+        direct.write(&key, "first").await.unwrap();
+        let _ = s.status("POST", "/api/files/move", json!({"from": "b/dir/f", "to": "f"})).await;
+        assert!(changed.load(std::sync::atomic::Ordering::SeqCst), "the marker was written");
+        let kept = direct.read(&key).await.expect("the changed file is still there");
+        assert_eq!(kept.to_bytes().as_ref(), b"changed meanwhile");
+    });
+}
