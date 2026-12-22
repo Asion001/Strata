@@ -418,6 +418,11 @@ pub struct DeleteBody {
     /// the first failure is the answer, and later paths aren't tried).
     #[serde(default)]
     pub keep_going: bool,
+    /// Only a folder with nothing in it (409 otherwise), checked as it goes:
+    /// what a client found empty a moment ago may not be now. Deleted for
+    /// good (nothing is lost), never taking what came in meanwhile.
+    #[serde(default)]
+    pub if_empty: bool,
 }
 
 /// What happened to one path of a delete.
@@ -453,6 +458,14 @@ pub async fn delete(
             {
                 vfs::delete(&st, u.id, &p, !b.permanent).await
             }
+            // (Not while a write inside is under way: it would put the
+            // folder back.)
+            Ok(p) if b.if_empty => match conflicts::check_not_busy_inside(&st, u.id, &p).await {
+                Ok(()) => vfs::delete_empty_dir(&st, u.id, &p)
+                    .await
+                    .map(|()| vfs::Deleted::Permanently),
+                Err(e) => Err(e),
+            },
             Ok(p) => match conflicts::check_not_busy_inside(&st, u.id, &p).await {
                 Ok(()) => vfs::delete(&st, u.id, &p, !b.permanent).await,
                 Err(e) => Err(e),

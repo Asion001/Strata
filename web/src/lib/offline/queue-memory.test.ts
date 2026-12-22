@@ -32,6 +32,15 @@ describe('queue without IndexedDB', () => {
     expect(puts).toEqual(['/api/uploads/s1/chunks/aa']);
     expect(await q.load(a.id)).toBeUndefined(); // done: removed
 
+    // A taken name answered once, by its own user only.
+    const t = { ...q.newJob(1, 't.txt', new Blob(['t'])), state: 'decide' as const };
+    await q.keepBytes(t.id, t.blob);
+    await q.save(t);
+    expect((await q.answer(t.id, 2, 'rename')).ok).toBe(false);
+    expect(await q.answer(t.id, 1, 'rename')).toMatchObject({ ok: true, job: { state: 'queued', conflict: 'rename' } });
+    expect(await q.answer(t.id, 1, 'replace')).toMatchObject({ ok: false, job: { conflict: 'rename' } });
+    await q.remove(t.id);
+
     // A job whose bytes are gone (no page memory) fails, and says why.
     const b = q.newJob(1, 'b.txt', new Blob(['b']));
     await q.save(b);

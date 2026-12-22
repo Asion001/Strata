@@ -2,6 +2,7 @@ import 'fake-indexeddb/auto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as q from './queue';
 import { tx, wipe } from './idb';
+import { movesOn } from './jobs';
 
 const chunks: q.Chunk[] = [
   { offset: 0, size: 4, hash: 'aa' },
@@ -23,6 +24,10 @@ class Server {
   dropOnce: ((url: string, method: string) => boolean) | null = null;
   /** Answer with this status for requests matching. */
   fail: ((url: string, method: string) => number | null) | null = null;
+  /** The name is taken: a create (or commit) asking to fail gets 409 "exists". */
+  taken: 'create' | 'commit' | null = null;
+  /** Each create's and commit's on_conflict. */
+  modes: string[] = [];
   fetch = vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) => {
     const url = String(input);
     const method = init.method ?? 'GET';
@@ -37,7 +42,11 @@ class Server {
     const missing = (id: string) =>
       chunks.map((c, i) => [c, i] as const).filter(([c]) => !this.sessions.get(id)!.has(c.hash) && !this.have.has(c.hash)).map(([, i]) => i);
     let m: RegExpMatchArray | null;
+    const mode = method === 'POST' && init.body ? (JSON.parse(String(init.body)).on_conflict as string) : undefined;
+    if (mode) this.modes.push(mode);
+    const exists = () => Response.json({ error: 'taken', code: 'exists', details: { name: 'f.bin', path: 'dir/f.bin', is_dir: false, size: 3, mtime: '2026-01-01T00:00:00Z' } }, { status: 409 });
     if (url === '/api/uploads' && method === 'POST') {
+      if (this.taken === 'create' && mode === 'fail') return exists();
       const id = `s${++this.n}`;
       this.sessions.set(id, new Set());
       return Response.json({ id, missing: missing(id) });
@@ -59,6 +68,7 @@ class Server {
     if ((m = url.match(/^\/api\/uploads\/(\w+)\/commit$/)) && method === 'POST') {
       if (!this.sessions.has(m[1])) return Response.json({ error: 'gone' }, { status: 404 });
       if (missing(m[1]).length) return Response.json({ error: 'missing' }, { status: 409 });
+      if (this.taken === 'commit' && mode === 'fail') return exists();
       this.sessions.delete(m[1]);
       this.committed.push(m[1]);
       return Response.json({});
@@ -146,6 +156,8 @@ describe('state machine', () => {
     const r = q.step(f, { t: 'retry' });
     expect(r).toMatchObject({ state: 'queued', error: undefined, session: null, sent: [], skipped: 0 });
     expect(q.step(r, { t: 'retry' })).toBe(r);
+    // (An answer about a taken name is asked again: what is there may be new.)
+    expect(q.step({ ...f, conflict: 'replace' }, { t: 'retry' }).conflict).toBeUndefined();
     expect(q.step(f, { t: 'cancel' }).state).toBe('cancelled');
     const done = job({ state: 'done' });
     expect(q.step(done, { t: 'cancel' })).toBe(done);
@@ -255,6 +267,9 @@ describe('runner', () => {
     srv = new Server();
     const f = (async () => new Response('<html>', { status: 400, statusText: 'Bad' })) as unknown as typeof fetch;
     expect((await q.run(await fresh(), deps({ fetch: f }))).error).toBe('HTTP 400');
+    // (A JSON null too.)
+    const g = (async () => new Response('null', { status: 400 })) as unknown as typeof fetch;
+    expect((await q.run(await fresh(), deps({ fetch: g }))).error).toBe('HTTP 400');
   });
 
   it('a finished or failed job runs no further', async () => {
@@ -289,6 +304,220 @@ describe('runner', () => {
       throw Object.assign(new Error('aborted'), { name: 'AbortError' });
     }) as unknown as typeof fetch;
     await expect(q.run(await fresh({ chunks }), deps({ fetch: f }), c2.signal)).rejects.toMatchObject({ name: 'AbortError' });
+  });
+});
+
+describe('a taken name', () => {
+  it('a commit with no answer is kept as one that may have gone through', async () => {
+    const j = await fresh();
+    const f = (async (u: string, i: RequestInit) => {
+      if (u.endsWith('/commit')) throw new TypeError('network');
+      return srv.fetch(u, i);
+    }) as unknown as typeof fetch;
+    // (Offline: it never left the device.)
+    await q.run(j, deps({ fetch: f, online: () => false })).catch(() => {});
+    expect((await q.load(j.id))!.unsure).toBeUndefined();
+    await q.run((await q.load(j.id))!, deps({ fetch: f })).catch(() => {});
+    const again = (await q.load(j.id))!;
+    expect(again).toMatchObject({ state: 'committing', unsure: true });
+    // (Once more: still so.)
+    await q.run(again, deps({ fetch: f })).catch(() => {});
+    expect((await q.load(j.id))!.unsure).toBe(true);
+    // (Cancelled meanwhile: nothing written back.)
+    const k = await fresh();
+    const g = (async (u: string, i: RequestInit) => {
+      if (u.endsWith('/commit')) {
+        await q.remove(k.id);
+        throw new TypeError('network');
+      }
+      return srv.fetch(u, i);
+    }) as unknown as typeof fetch;
+    await q.run(k, deps({ fetch: g })).catch(() => {});
+    expect(await q.load(k.id)).toBeUndefined();
+    // (A commit answered with a refusal went nowhere.)
+    srv.fail = (u) => (u.endsWith('/commit') ? 403 : null);
+    const r = await q.run(await fresh(), deps());
+    expect(r).toMatchObject({ state: 'failed' });
+    expect(r.unsure).toBeUndefined();
+  });
+
+  it('an earlier commit attempt with no answer counts, whatever the last one met', async () => {
+    // (Unanswered while online, then the device went offline.)
+    let up = true;
+    const f = (async (u: string, i: RequestInit) => {
+      if (u.endsWith('/commit')) {
+        up = false;
+        throw new TypeError('network');
+      }
+      return srv.fetch(u, i);
+    }) as unknown as typeof fetch;
+    const j = await fresh();
+    await expect(q.run(j, deps({ fetch: f, online: () => up }))).rejects.toBeInstanceOf(q.Offline);
+    expect((await q.load(j.id))!.unsure).toBe(true);
+    // (Unanswered, then a 404: the session it may have used up. Restarted,
+    // as one that may be saved already.)
+    let once = true;
+    const g = (async (u: string, i: RequestInit) => {
+      if (u.endsWith('/commit') && once) {
+        once = false;
+        throw new TypeError('network');
+      }
+      return srv.fetch(u, i);
+    }) as unknown as typeof fetch;
+    let lost = true;
+    srv.fail = (u, m) => (u.endsWith('/commit') && m === 'POST' && lost ? ((lost = false), 404) : null);
+    const seen: q.Job[] = [];
+    const k = await q.run(await fresh(), deps({ fetch: g, online: () => true, changed: (x) => void seen.push(x) }));
+    expect(k.state).toBe('done');
+    expect(seen.some((x) => x.maybeSaved)).toBe(true);
+    // (Only a gateway's answer, a timeout: no answer from the server.)
+    srv.fail = (u, m) => (u.endsWith('/commit') && m === 'POST' ? 524 : null);
+    const h = (async (u: string, i: RequestInit) => {
+      const r = await srv.fetch(u, i);
+      return r.status === 524 ? new Response('timeout', { status: 524 }) : r;
+    }) as unknown as typeof fetch;
+    const l = await fresh();
+    await expect(q.run(l, deps({ fetch: h }))).rejects.toBeInstanceOf(q.Offline);
+    expect((await q.load(l.id))!.unsure).toBe(true);
+    srv.fail = null;
+    // (Unanswered, then "taken": what is there may be itself.)
+    let first = true;
+    const m = (async (u: string, i: RequestInit) => {
+      if (u.endsWith('/commit') && first) {
+        first = false;
+        srv.taken = 'commit';
+        throw new TypeError('network');
+      }
+      return srv.fetch(u, i);
+    }) as unknown as typeof fetch;
+    const o = await q.run(await fresh(), deps({ fetch: m, online: () => true }));
+    expect(o).toMatchObject({ state: 'decide', maybeSaved: true });
+    srv.taken = null;
+  });
+
+  it('lost at its commit, then its session too: a name taken now may be itself', () => {
+    const sure = job({ state: 'committing', session: 's1' });
+    // (A commit answered 404 went nowhere: nothing to doubt.)
+    expect(q.step(sure, { t: 'gone' }).maybeSaved).toBeUndefined();
+    const c = q.step(sure, { t: 'unsure' });
+    expect(q.step(c, { t: 'unsure' })).toBe(c);
+    expect(q.step(job(), { t: 'unsure' }).unsure).toBeUndefined();
+    const g = q.step(c, { t: 'gone' });
+    expect(g).toMatchObject({ state: 'uploading', session: null, maybeSaved: true, unsure: undefined });
+    // (A commit refused went nowhere either.)
+    expect(q.step(c, { t: 'conflict', existing: { is_dir: false } })).toMatchObject({ unsure: undefined, maybeSaved: true });
+    expect(q.step(sure, { t: 'conflict', existing: { is_dir: false } }).maybeSaved).toBeUndefined();
+    // (Not from a session lost while sending.)
+    expect(q.step(job({ state: 'uploading', session: 's1' }), { t: 'gone' }).maybeSaved).toBeUndefined();
+    // "Keep both" is asked again (saving it twice would be two copies); Replace stays.
+    expect(q.step({ ...c, conflict: 'rename' }, { t: 'gone' })).toMatchObject({ conflict: undefined, maybeSaved: undefined });
+    // (Saved under a new name, if at all: what is at this one is not itself.)
+    expect(q.step({ ...c, conflict: 'rename', state: 'failed' }, { t: 'retry' }).maybeSaved).toBeUndefined();
+    expect(q.step({ ...c, conflict: 'replace' }, { t: 'gone' }).conflict).toBe('replace');
+    // An answer is past it; a retry is not (nor one failed while unsure).
+    const d = q.step({ ...g, state: 'decide' }, { t: 'resolve', choice: 'replace' });
+    expect(d.maybeSaved).toBeUndefined();
+    expect(q.step({ ...g, state: 'failed' }, { t: 'retry' }).maybeSaved).toBe(true);
+    expect(q.step({ ...c, state: 'failed' }, { t: 'retry' })).toMatchObject({ maybeSaved: true, unsure: undefined });
+    expect(q.step({ ...sure, state: 'failed' }, { t: 'retry' }).maybeSaved).toBeUndefined();
+  });
+
+  it('waits for a decision at create, before any byte is sent', async () => {
+    srv.taken = 'create';
+    const j = await q.run(await fresh(), deps());
+    expect(j).toMatchObject({ state: 'decide', session: null, existing: { is_dir: false, size: 3 } });
+    expect(srv.puts).toEqual([]);
+    expect(srv.modes).toEqual(['fail']);
+    // It keeps its bytes (it is not finished), but the queue passes it by.
+    expect(q.isActive(j)).toBe(true);
+    // (Nor does the worker get asked to finish it: it can't answer.)
+    expect(movesOn(j)).toBe(false);
+    expect(movesOn({ ...j, state: 'queued' })).toBe(true);
+    expect(await q.drain(1, deps())).toBe('done');
+    expect(srv.modes).toEqual(['fail']);
+    // Replace: on it goes, saying so at create and at commit.
+    const r = q.step((await q.load(j.id))!, { t: 'resolve', choice: 'replace' });
+    expect(r).toMatchObject({ state: 'queued', conflict: 'replace', existing: undefined });
+    await q.update(r);
+    expect(await q.drain(1, deps())).toBe('done');
+    expect(srv.modes).toEqual(['fail', 'replace', 'replace']);
+    expect(srv.committed).toEqual(['s1']);
+  });
+
+  it('waits for a decision at commit, and goes on with the same session', async () => {
+    srv.taken = 'commit';
+    const j = await q.run(await fresh(), deps());
+    expect(j).toMatchObject({ state: 'decide', session: 's1' });
+    const r = q.step(j, { t: 'resolve', choice: 'rename' });
+    await q.update(r);
+    const done = await q.run(await q.load(r.id).then((x) => x!), deps());
+    expect(done.state).toBe('done');
+    expect(srv.modes).toEqual(['fail', 'fail', 'rename']);
+    // (No chunk sent twice.)
+    expect(srv.puts.length).toBe(new Set(chunks.map((c) => c.hash)).size);
+  });
+
+  it('answered at its commit, it can be cancelled until its commit is sent', async () => {
+    srv.taken = 'commit';
+    const j = await q.run(await fresh(), deps());
+    const { job } = await q.answer(j.id, 1, 'replace');
+    expect(job).toMatchObject({ state: 'committing', sending: false });
+    expect(q.sendingCommit(job)).toBe(false);
+    const f = srv.fetch as unknown as typeof fetch;
+    expect(await q.cancel(j.id, { fetch: f })).toBe(true);
+    // (Once it is on its way: too late, as for any commit.)
+    const sent = q.step(job!, { t: 'sending' });
+    expect(sent.sending).toBeUndefined();
+    expect(q.step(sent, { t: 'sending' })).toBe(sent);
+    expect(q.sendingCommit(sent)).toBe(true);
+  });
+
+  it('taken at its commit, it needs no bytes to go on (only the commit is left)', async () => {
+    srv.taken = 'commit';
+    const j = await q.run(await fresh(), deps());
+    // (The same job, its bytes gone: a reload of a page that held them.)
+    await q.save({ ...j, id: 'nobytes', created: Date.now() - q.PENDING_GRACE - 1 });
+    const loaded = (await q.load('nobytes'))!;
+    expect(loaded).toMatchObject({ state: 'decide', session: 's1' });
+    const r = q.step(loaded, { t: 'resolve', choice: 'replace' });
+    expect(r.state).toBe('committing');
+    await q.update(r);
+    expect((await q.run((await q.load('nobytes'))!, deps())).state).toBe('done');
+    expect(srv.modes.at(-1)).toBe('replace');
+  });
+
+  it('an answer is taken once, by the job\'s own user, while it still waits', async () => {
+    srv.taken = 'create';
+    const j = await q.run(await fresh(), deps());
+    expect((await q.answer(j.id, 2, 'replace')).ok).toBe(false);
+    const a = await q.answer(j.id, 1, 'rename');
+    expect(a).toMatchObject({ ok: true, job: { state: 'queued', conflict: 'rename' } });
+    expect(a.job!.blob.size).toBe(14); // (with its bytes)
+    // (A second answer, from another tab, finds it answered.)
+    expect(await q.answer(j.id, 1, 'replace')).toMatchObject({ ok: false, job: { conflict: 'rename' } });
+    expect(await q.answer('nope', 1, 'replace')).toEqual({ job: undefined, ok: false });
+  });
+
+  it('only an upload in flight can wait, only a waiting one be answered; it can be cancelled', () => {
+    const there = { is_dir: false };
+    const queued = job();
+    expect(q.step(queued, { t: 'conflict', existing: there })).toBe(queued);
+    expect(q.step(queued, { t: 'resolve', choice: 'replace' })).toBe(queued);
+    const waiting = q.step({ ...queued, state: 'committing' }, { t: 'conflict', existing: there });
+    expect(waiting.state).toBe('decide');
+    // (Nothing runs it meanwhile, so nothing can fail it.)
+    expect(q.step(waiting, { t: 'fail', error: 'x' })).toBe(waiting);
+    expect(q.step(waiting, { t: 'cancel' }).state).toBe('cancelled');
+  });
+
+  it('a taken name with nothing said about what is there still waits', async () => {
+    const f = (async () => Response.json({ error: 'taken', code: 'exists', details: null }, { status: 409 })) as unknown as typeof fetch;
+    expect(await q.run(await fresh(), deps({ fetch: f }))).toMatchObject({ state: 'decide', existing: { is_dir: false } });
+  });
+
+  it('a 409 that is not about the name fails as before', async () => {
+    srv.fail = (u, m) => (u === '/api/uploads' && m === 'POST' ? 409 : null);
+    expect(await q.run(await fresh(), deps())).toMatchObject({ state: 'failed', error: 'status 409' });
   });
 });
 

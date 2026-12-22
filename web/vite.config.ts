@@ -22,7 +22,8 @@ export default defineConfig({
       exclude: ['src/**/*.test.ts', 'src/lib/openapi.d.ts', 'src/lib/testing/**'],
       reporter: ['text-summary', 'lcov'],
       thresholds: {
-        'src/lib/offline/{queue,jobs,recent,lru,idb,range}.ts': { statements: 100, branches: 100, functions: 100, lines: 100 }
+        'src/lib/offline/{queue,jobs,recent,lru,idb,range}.ts': { statements: 100, branches: 100, functions: 100, lines: 100 },
+        'src/lib/components/files/transfer.ts': { statements: 100, branches: 100, functions: 100, lines: 100 }
       }
     }
   }

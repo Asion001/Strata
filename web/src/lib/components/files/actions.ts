@@ -5,7 +5,7 @@ import { api, contentUrl, type Entry } from '$lib/api';
 import { join } from '$lib/format';
 import { userRecorded } from '$lib/offline/app.svelte';
 import { session } from '$lib/session.svelte';
-import { alertDialog, formDialog, pickFolder, promptDialog } from '$lib/dialogs.svelte';
+import { alertDialog, conflictDialog, formDialog, pickFolder, promptDialog } from '$lib/dialogs.svelte';
 import { toast, toastError } from '$lib/toast.svelte';
 import type { FilesController } from './files.svelte';
 
@@ -19,7 +19,46 @@ export async function rename(c: FilesController, e: Entry) {
   c.menu = null;
   const dir = c.listedPath;
   const name = await promptDialog({ title: `Rename “${e.name}”`, label: 'New name', value: e.name, confirm: 'Rename' });
-  if (name && name !== e.name) void c.act(() => api('POST', '/api/files/move', { from: join(dir, e.name), to: join(dir, name) }));
+  if (name && name !== e.name) void c.act(() => transfer(c, e, join(dir, e.name), join(dir, name), false, 'Renamed', true));
+}
+
+/** Move or copy one item, asking when its name is taken there. */
+async function transfer(c: FilesController, e: Entry, from: string, to: string, copy: boolean, verb = copy ? 'Copied' : 'Moved', noMerge = false) {
+  const { Batch, Stopped, Transfer, partly, keptInside } = await import('./transfer');
+  // (A merge is many requests: nothing else starts meanwhile.)
+  if (c.busy) return c.waitForBusy();
+  c.busy = true;
+  const batch = new Batch(conflictDialog, undefined, noMerge);
+  const x = new Transfer(api, batch, copy);
+  const r = await x
+    .one(e, from, to)
+    .catch((err) => {
+      if (err instanceof Stopped) return 'skipped' as const;
+      throw err;
+    })
+    .finally(() => (c.busy = false));
+  if (r === 'skipped') toast(`${batch.stopped ? 'Stopped' : 'Skipped'}: “${e.name}” stays where it was.`, 'info');
+  if (r !== 'skipped' && r.renamed) toast(`${verb} as “${r.path.slice(r.path.lastIndexOf('/') + 1)}”.`, 'success');
+  if (r !== 'skipped' && r.partial) toast(partly([e.name], x.errors), x.errors.length ? 'error' : 'info');
+  if (x.keptInside.length) toast(keptInside(x.keptInside), 'info');
+}
+
+/** A copy beside it, as "name (2)". */
+export async function duplicate(c: FilesController, e: Entry) {
+  c.menu = null;
+  if (c.busy) return c.waitForBusy();
+  const p = join(c.listedPath, e.name);
+  // (Busy meanwhile, as a move or copy: a merge starting now would find it
+  // half copied.)
+  c.busy = true;
+  void c.act(async () => {
+    try {
+      const r = await api<{ path: string }>('POST', '/api/files/copy', { from: p, to: p, on_conflict: 'rename' });
+      toast(`Duplicated as “${r.path.slice(r.path.lastIndexOf('/') + 1)}”.`, 'success');
+    } finally {
+      c.busy = false;
+    }
+  });
 }
 
 export async function moveTo(c: FilesController, e: Entry, copy = false) {
@@ -34,7 +73,7 @@ export async function moveTo(c: FilesController, e: Entry, copy = false) {
     // A folder can't go inside itself (a copy neither).
     exclude: e.is_dir ? [from] : []
   });
-  if (dest !== null) void c.act(() => api('POST', copy ? '/api/files/copy' : '/api/files/move', { from, to: join(dest, e.name) }));
+  if (dest !== null) void c.act(() => transfer(c, e, from, join(dest, e.name), copy));
 }
 
 export async function share(c: FilesController, e: Entry) {

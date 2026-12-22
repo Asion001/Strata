@@ -792,6 +792,14 @@ async fn a_folder_with_a_write_inside_stays_put_until_it_ends() {
         .json("POST", "/api/files/delete", json!({"paths": ["busy"]}))
         .await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    let (s, v) = t
+        .json(
+            "POST",
+            "/api/files/delete",
+            json!({"paths": ["busy/sub"], "if_empty": true}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
     // Nor can it be replaced.
     t.upload("other/sub/z.txt", b"z").await;
     let (s, v) = op(&t, "copy", "other/sub", "busy/sub", "replace").await;
@@ -893,4 +901,141 @@ async fn a_folder_is_settled_before_it_moves() {
         std::fs::read(disk.join("r2/s/f (2).txt")).unwrap(),
         b"moved"
     );
+}
+
+#[tokio::test]
+async fn a_write_starting_inside_mid_replace_puts_the_new_folder_back() {
+    use std::sync::{Arc, Mutex};
+    use strata_server::conflicts::{OnConflict, Source, place, write_at};
+    let Some(t) = app_with(|c| c.busy_wait_ms = 100).await else {
+        return;
+    };
+    let uid: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'admin'")
+        .fetch_one(&t.st.db)
+        .await
+        .unwrap();
+    t.upload("m/src/new.txt", b"new").await;
+    t.upload("m/to/old.txt", b"old").await;
+    for copy in [false, true] {
+        let held = Arc::new(Mutex::new(None));
+        let st = t.st.clone();
+        let r = write_at(
+            &t.st,
+            uid,
+            "m/to",
+            true,
+            OnConflict::Replace,
+            if copy {
+                Source::Copy("m/src")
+            } else {
+                Source::Move("m/src")
+            },
+            |at, _| {
+                let (st, held) = (st.clone(), held.clone());
+                async move {
+                    if copy {
+                        strata_server::vfs::copy_path(&st, uid, "m/src", &at).await?;
+                    } else {
+                        strata_server::vfs::move_path(&st, uid, "m/src", &at).await?;
+                    }
+                    // (An upload into the old folder starts meanwhile.)
+                    let claim = place(&st, uid, "m/to/up.txt", false, OnConflict::Fail).await?;
+                    *held.lock().unwrap() = Some(claim);
+                    Ok(())
+                }
+            },
+        )
+        .await;
+        assert!(
+            matches!(r, Err(strata_server::error::ApiError::Unavailable(_))),
+            "copy {copy}: {r:?}"
+        );
+        drop(held);
+        // The old one stays, and the source is back where it was, shown.
+        assert_eq!(t.names("m/to").await, vec!["old.txt"], "copy {copy}");
+        assert_eq!(t.names("m").await, vec!["src", "to"], "copy {copy}");
+        assert_eq!(t.download("m/src/new.txt").await, b"new");
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM staged_items")
+            .fetch_one(&t.st.db)
+            .await
+            .unwrap();
+        assert_eq!(left, 0, "copy {copy}");
+    }
+}
+
+#[tokio::test]
+async fn a_delete_if_empty_keeps_a_folder_that_has_something_in_it() {
+    // (What a merge leaves behind is deleted this way: a write that landed
+    // in it meanwhile is never lost.)
+    let Some(t) = app().await else { return };
+    t.upload("full/a.txt", b"a").await;
+    let (s, v) = t
+        .json(
+            "POST",
+            "/api/files/delete",
+            json!({"paths": ["full"], "if_empty": true}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(t.names("full").await, vec!["a.txt"]);
+    t.ok(
+        "POST",
+        "/api/files/delete",
+        json!({"paths": ["full/a.txt"]}),
+    )
+    .await;
+    t.ok(
+        "POST",
+        "/api/files/delete",
+        json!({"paths": ["full"], "if_empty": true}),
+    )
+    .await;
+    assert!(!t.names("").await.contains(&"full".to_string()));
+
+    // For good: nothing was in it.
+    assert!(!trash_names(&t).await.contains(&"full".to_string()));
+    // The root and mount points: never this way.
+    let disk = local_mount(&t, "raw").await;
+    for p in ["", "Disk"] {
+        let (s, v) = t
+            .json(
+                "POST",
+                "/api/files/delete",
+                json!({"paths": [p], "if_empty": true}),
+            )
+            .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    }
+    // Checked against the storage, not a listing kept from before: what was
+    // written there directly meanwhile stays.
+    t.ok("POST", "/api/files/mkdir", json!({"path": "Disk/d"}))
+        .await;
+    assert!(t.names("Disk/d").await.is_empty());
+    std::fs::write(disk.join("d/late.txt"), b"l").unwrap();
+    let (s, v) = t
+        .json(
+            "POST",
+            "/api/files/delete",
+            json!({"paths": ["Disk/d"], "if_empty": true}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(std::fs::read(disk.join("d/late.txt")).unwrap(), b"l");
+    // A file is not a folder.
+    let (s, v) = t
+        .json(
+            "POST",
+            "/api/files/delete",
+            json!({"paths": ["Disk/d/late.txt"], "if_empty": true}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    std::fs::remove_file(disk.join("d/late.txt")).unwrap();
+    t.ok(
+        "POST",
+        "/api/files/delete",
+        json!({"paths": ["Disk/d"], "if_empty": true}),
+    )
+    .await;
+    assert!(!disk.join("d").exists());
 }

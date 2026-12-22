@@ -4,7 +4,7 @@
 
 // (The queue, the cache and the chunker load on first use, not with the app.)
 import { LAST_USER, META, SYNC_TAG, USER_KEY } from './keys';
-import { isActive, type Job } from './jobs';
+import { isActive, movesOn, type Job } from './jobs';
 import type { Deps } from './queue';
 import { ApiError, type User } from '../api';
 
@@ -146,8 +146,16 @@ function changed(j: Job) {
   // (Another user's job, e.g. still being queued as they left: not listed.)
   if (queueUser !== null && j.user !== queueUser) return;
   const i = uploads.jobs.findIndex((x) => x.id === j.id);
+  // (Out of `decide`: if it comes back there, it is asked about afresh.)
+  if (i >= 0 && uploads.jobs[i].state === 'decide' && j.state !== 'decide') {
+    dismissed.delete(j.id);
+    sticky?.jobs.delete(j.id);
+  }
   if (i >= 0) uploads.jobs[i] = j;
   else uploads.jobs.push(j);
+  if (open?.id === j.id && j.state !== 'decide') open.ctl.abort();
+  // (Asked when it comes to that, in a tab the user is looking at.)
+  if (j.state === 'decide' && typeof document !== 'undefined' && document.visibilityState === 'visible') void askAboutUploads();
 }
 
 let queueUser: number | null = null;
@@ -218,6 +226,10 @@ export async function startQueue(user: number, done: (j: Job) => void) {
   if (queueUser !== null && queueUser !== user) {
     // (The new user first, so nothing that ends meanwhile pumps the old.)
     queueUser = user;
+    // (Their answers aren't the new user's, nor their dialog.)
+    sticky = null;
+    dismissed.clear();
+    open?.ctl.abort();
     again = false;
     drainStop?.abort();
     clearTimeout(retryTimer);
@@ -233,6 +245,8 @@ export async function startQueue(user: number, done: (j: Job) => void) {
   const known = new Set(uploads.jobs.map((j) => j.id));
   uploads.jobs = [...uploads.jobs, ...loaded.filter((j) => !known.has(j.id))];
   pump();
+  // (In a tab being looked at: a hidden one asks once shown.)
+  if (uploads.jobs.some((j) => j.state === 'decide') && document.visibilityState === 'visible') void askAboutUploads();
 }
 if (typeof window !== 'undefined') window.addEventListener('online', () => pump());
 
@@ -249,6 +263,7 @@ async function refresh() {
   }
   const byId = new Map(stored.map((j) => [j.id, j]));
   const wasActive = new Set(uploads.jobs.filter(isActive).map((j) => j.id));
+  const wasDeciding = new Set(uploads.jobs.filter((j) => j.state === 'decide').map((j) => j.id));
   const gone = uploads.jobs.filter((j) => isActive(j) && !byId.has(j.id));
   // The stored state wins (another context may have moved it on or failed it).
   uploads.jobs = uploads.jobs.filter((j) => !gone.includes(j)).map((j) => {
@@ -257,10 +272,21 @@ async function refresh() {
   });
   // (Only what changed refreshes the folder.)
   const ended = uploads.jobs.filter((j) => !isActive(j) && byId.has(j.id) && wasActive.has(j.id));
+  // (Out of `decide` elsewhere: if it comes back there, it is asked afresh.)
+  for (const j of uploads.jobs) {
+    if (j.state !== 'decide' && wasDeciding.has(j.id)) {
+      dismissed.delete(j.id);
+      sticky?.jobs.delete(j.id);
+    }
+  }
   for (const j of [...gone, ...ended]) onDone?.(j);
   // (Finished elsewhere: let go of their bytes and owner locks here.)
   const queue = await Queue();
   for (const j of gone) await queue.remove(j.id).catch(() => {});
+  // (Answered elsewhere meanwhile: its dialog goes. A name found taken
+  // while this tab was hidden is asked about now.)
+  if (open && uploads.jobs.find((j) => j.id === open!.id)?.state !== 'decide') open.ctl.abort();
+  if (uploads.jobs.some((j) => j.state === 'decide')) void askAboutUploads();
 }
 if (typeof document !== 'undefined')
   document.addEventListener('visibilitychange', () => {
@@ -296,7 +322,8 @@ export async function enqueue(user: number, items: { file: File; path: string }[
  *  goes away or offline with uploads left, so the worker finishes them
  *  without a tab. (While a tab is open, it runs the queue itself.) */
 async function askForSync() {
-  if (!uploads.jobs.some(isActive)) return;
+  // (Not for uploads waiting for an answer: the worker can't give it.)
+  if (!uploads.jobs.some(movesOn)) return;
   try {
     const reg = await navigator.serviceWorker?.ready;
     await (reg as ServiceWorkerRegistration & { sync?: { register(t: string): Promise<void> } })?.sync?.register(SYNC_TAG);
@@ -334,6 +361,113 @@ export async function retryUpload(id: string): Promise<boolean> {
   changed(n);
   pump();
   return true;
+}
+
+/** The answer to an upload whose name is taken: go on replacing or keeping
+ *  both, or (skip) drop it. False if it can't go on (gone meanwhile). */
+export async function resolveUpload(id: string, choice: 'replace' | 'rename' | 'skip'): Promise<boolean> {
+  if (choice === 'skip') return cancelUpload(id);
+  const queue = await Queue();
+  if (queueUser === null) return false;
+  const { job, ok } = await queue.answer(id, queueUser, choice);
+  if (!ok) {
+    // (Moved on or gone meanwhile, e.g. answered in another tab, or failed
+    // for its lost bytes: shown so.)
+    if (job) changed(job);
+    else uploads.jobs = uploads.jobs.filter((x) => x.id !== id);
+    return false;
+  }
+  changed(job!);
+  pump();
+  return true;
+}
+
+/** Uploads waiting for a decision are asked about, one dialog at a time.
+ *  "Apply to all" answers the rest while these uploads go on, the ones
+ *  found taken later too. Closing the dialog leaves those waiting in the
+ *  uploads panel, not asked about again. */
+let asking = false;
+const dismissed = new Set<string>();
+/** "Apply to all": the answer, and the uploads it covers (those there when
+ *  it was given: a file added later is asked about). */
+let sticky: { action: 'replace' | 'rename' | 'skip'; jobs: Set<string> } | null = null;
+/** The dialog open now: withdrawn when its upload is answered elsewhere. */
+let open: { id: string; ctl: AbortController } | null = null;
+async function askAboutUploads() {
+  if (asking) return;
+  asking = true;
+  try {
+    const { conflictDialog, withdrawn } = await import('$lib/dialogs.svelte');
+    for (;;) {
+      // (Only this user's: another's left during a switch is not theirs to answer.)
+      const waiting = uploads.jobs.filter((j) => j.state === 'decide' && j.user === queueUser && !dismissed.has(j.id));
+      const j = waiting[0];
+      if (!j) break;
+      let action = sticky?.jobs.has(j.id) ? sticky.action : null;
+      if (!action) {
+        const name = j.path.slice(j.path.lastIndexOf('/') + 1);
+        const ctl = new AbortController();
+        open = { id: j.id, ctl };
+        const before = withdrawn.all;
+        const c = await conflictDialog({
+          title: `A ${j.existing?.is_dir ? 'folder' : 'file'} named “${name}” is already there`,
+          // (Its commit may have gone through before the connection dropped.)
+          body: j.maybeSaved && !j.existing?.is_dir && j.existing?.size === j.size ? 'It may be this same upload, saved before the connection dropped. Replace saves it again; Skip leaves it as it is.' : undefined,
+          name,
+          existing: j.existing ?? { is_dir: false },
+          incoming: { is_dir: false, size: j.size, mtime: new Date(j.lastModified).toISOString() },
+          // (Uploads still going may find their names taken too.)
+          remaining: uploads.jobs.filter((x) => x.id !== j.id && x.user === queueUser && ((x.state === 'decide' && !dismissed.has(x.id)) || movesOn(x))).length,
+          rest: 'Apply to the other uploads whose names are taken',
+          stop: 'Later',
+          signal: ctl.signal
+        });
+        open = null;
+        if (!c) {
+          // Answered elsewhere (the panel, another tab): the next one.
+          if (ctl.signal.aborted) continue;
+          // Withdrawn by leaving the page: asked again on the next one.
+          if (withdrawn.all !== before) break;
+          // Later: they wait in the uploads panel (those found taken while
+          // it was open too), said so.
+          const later = uploads.jobs.filter((w) => w.state === 'decide' && w.user === queueUser);
+          for (const w of later) dismissed.add(w.id);
+          if (later.length > 1) {
+            const { toast } = await import('$lib/toast.svelte');
+            toast(`${later.length} uploads wait for an answer in the uploads panel.`, 'info');
+          }
+          break;
+        }
+        action = c.action;
+        if (c.all) sticky = { action, jobs: new Set(uploads.jobs.filter(isActive).map((x) => x.id)) };
+      }
+      // (A folder can't be replaced by a file: that one keeps both.)
+      const choice = action === 'replace' && j.existing?.is_dir ? 'rename' : action;
+      // (One that can't be answered now stays in the panel; the rest go on.)
+      try {
+        if (!(await resolveUpload(j.id, choice))) {
+          dismissed.add(j.id);
+          const { toast } = await import('$lib/toast.svelte');
+          toast(`“${j.path}” was answered or ended meanwhile.`, 'info');
+        }
+      } catch (e) {
+        dismissed.add(j.id);
+        const { toast } = await import('$lib/toast.svelte');
+        toast(`Couldn't go on with “${j.path}”: ${e instanceof Error ? e.message : e}`, 'error');
+      }
+    }
+  } catch (e) {
+    // The dialog itself couldn't be shown (its code didn't load, offline
+    // after an update): they wait in the uploads panel, not asked about in
+    // a loop.
+    console.error('could not ask about uploads', e);
+    for (const w of uploads.jobs) if (w.state === 'decide' && w.user === queueUser) dismissed.add(w.id);
+  } finally {
+    asking = false;
+    // (One found taken meanwhile, e.g. while "Later" was being said, or a
+    // dialog withdrawn by leaving the page: asked now.)
+    if (uploads.jobs.some((j) => j.state === 'decide' && j.user === queueUser && !dismissed.has(j.id))) setTimeout(() => void askAboutUploads(), 0);
+  }
 }
 
 /** Done, failed and cancelled jobs leave the list (failed ones the queue too). */
