@@ -168,21 +168,19 @@ impl Limits {
 }
 
 /// The identity of a file's content, when it has a reliable one: the file
-/// hash in a hashed volume, or a strong ETag from the backend. Our own
-/// synthesized raw ETag (size and mtime) is not one: two files could share
-/// it, so those keys also carry the path.
+/// hash in a hashed volume, or a backend ETag that is an MD5 of the content
+/// (32 hex digits, as S3 gives for single-part uploads). Any other ETag may
+/// be made from size and mtime (ours, or a server's like Apache's), which
+/// two different files can share, so those keys also carry the path.
 fn content_identity(node: &Node) -> Option<&str> {
     let tag = node.etag.as_deref()?;
     if node.chunks.is_some() {
         return Some(tag);
     }
-    if tag.starts_with("W/") {
-        return None;
-    }
-    let synthesized = tag.split_once('-').is_some_and(|(s, ns)| {
-        s == format!("{:x}", node.size) && u128::from_str_radix(ns, 16).is_ok()
-    });
-    (!synthesized).then_some(tag)
+    let bare = tag.trim_matches('"');
+    let md5 =
+        !tag.starts_with("W/") && bare.len() == 32 && bare.bytes().all(|b| b.is_ascii_hexdigit());
+    md5.then_some(tag)
 }
 
 /// The cache key of a preview.
@@ -271,12 +269,50 @@ pub async fn render(
     if let Some(b) = read_cached(&path).await {
         return Ok(done(b));
     }
+    // A file already found to have no preview isn't read again for a day
+    // (a changed file has another key).
+    let none = path.with_extension("none");
+    if fresh(&none, Duration::from_secs(86400)).await {
+        return Err(bad("no preview for this file"));
+    }
     let _permit = st
         .previews
         .workers
         .acquire()
         .await
         .map_err(|e| ApiError::Internal(e.into()))?;
+    match make(st, m, rel, node, raw, tier, format).await {
+        Ok(out) => {
+            write_cached(&path, &out).await;
+            Ok(done(out))
+        }
+        Err(e @ ApiError::BadRequest(_)) => {
+            write_cached(&none, b"").await;
+            Err(e)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn fresh(p: &Path, within: Duration) -> bool {
+    tokio::fs::metadata(p)
+        .await
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < within)
+}
+
+/// Read the source and encode the preview (no caching).
+async fn make(
+    st: &AppState,
+    m: &Mount,
+    rel: &str,
+    node: &Node,
+    raw: bool,
+    tier: Tier,
+    format: Format,
+) -> ApiResult<Vec<u8>> {
     let (source, orientation) = if raw {
         let mut src = VfsSource { st, m, rel, node };
         let found = raw::extract(&mut src, tier.want_long())
@@ -292,12 +328,10 @@ pub async fn render(
         }
         (src, None)
     };
-    let out = tokio::task::spawn_blocking(move || encode(&source, orientation, tier, format))
+    tokio::task::spawn_blocking(move || encode(&source, orientation, tier, format))
         .await
         .map_err(|e| ApiError::Internal(e.into()))?
-        .map_err(|e| bad(format!("cannot decode image: {e}")))?;
-    write_cached(&path, &out).await;
-    Ok(done(out))
+        .map_err(|e| bad(format!("cannot decode image: {e}")))
 }
 
 async fn read_cached(path: &Path) -> Option<Vec<u8>> {
@@ -323,7 +357,9 @@ async fn write_cached(path: &Path, bytes: &[u8]) {
     let Some(dir) = path.parent() else { return };
     tokio::fs::create_dir_all(dir).await.ok();
     let tmp = path.with_extension(format!("tmp{}", rand::random::<u32>()));
-    if tokio::fs::write(&tmp, bytes).await.is_ok() && tokio::fs::rename(&tmp, path).await.is_err() {
+    let ok =
+        tokio::fs::write(&tmp, bytes).await.is_ok() && tokio::fs::rename(&tmp, path).await.is_ok();
+    if !ok {
         let _ = tokio::fs::remove_file(&tmp).await;
     }
 }
@@ -593,28 +629,22 @@ mod tests {
 
     #[test]
     fn content_identity_rules() {
+        let id = |tag: Option<&str>, hashed: bool| {
+            content_identity(&node("a", tag, 16, hashed)).map(str::to_string)
+        };
+        assert_eq!(id(Some("h1"), true).as_deref(), Some("h1"));
+        let md5 = "\"0123456789abcdef0123456789ABCDEF\"";
+        assert_eq!(id(Some(md5), false).as_deref(), Some(md5));
+        assert_eq!(id(Some(&format!("W/{md5}")), false), None);
+        // size-mtime tags: ours, and quoted ones like Apache's
+        assert_eq!(id(Some("10-1a2b"), false), None);
+        assert_eq!(id(Some("\"10-5f3e2a1b\""), false), None);
+        // S3 multipart: not an MD5 of the content
         assert_eq!(
-            content_identity(&node("a", Some("h1"), 5, true)),
-            Some("h1")
-        );
-        assert_eq!(
-            content_identity(&node("a", Some("\"md5\""), 5, false)),
-            Some("\"md5\"")
-        );
-        assert_eq!(
-            content_identity(&node("a", Some("W/\"x\""), 5, false)),
+            id(Some("\"0123456789abcdef0123456789abcdef-3\""), false),
             None
         );
-        // our synthesized size-mtime tag
-        assert_eq!(
-            content_identity(&node("a", Some("10-1a2b"), 16, false)),
-            None
-        );
-        assert_eq!(
-            content_identity(&node("a", Some("10-zz"), 16, false)),
-            Some("10-zz")
-        );
-        assert_eq!(content_identity(&node("a", None, 16, false)), None);
+        assert_eq!(id(None, false), None);
     }
 
     #[test]

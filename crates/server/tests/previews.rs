@@ -105,6 +105,23 @@ async fn raw_files_get_oriented_previews_in_both_tiers() {
             .await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{p}");
     }
+    // remembered: the broken file isn't read again
+    let nones = std::fs::read_dir(t.st.cfg.data_dir.join("previews"))
+        .unwrap()
+        .flatten()
+        .flat_map(|d| std::fs::read_dir(d.path()).unwrap().flatten())
+        .filter(|f| f.path().extension().is_some_and(|e| e == "none"))
+        .count();
+    assert_eq!(nones, 1);
+    let (s, _, _) = t
+        .raw(
+            "GET",
+            "/api/files/thumb?path=shoot/broken.nef",
+            Body::empty(),
+            &[],
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

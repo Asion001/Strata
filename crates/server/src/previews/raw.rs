@@ -90,6 +90,8 @@ const MAX_IFDS: usize = 64;
 const MAX_ENTRIES: u16 = 512;
 const MAX_CANDIDATES: usize = 32;
 const MAX_BOXES: usize = 256;
+/// JPEG ends the fallback scan looks for (each walk is up to `MAX_JPEG`).
+const MAX_SCAN_ENDS: usize = 16;
 
 /// Small reads through a cache of 64 KB blocks; big ones go straight through.
 struct Cached<'a, S> {
@@ -309,7 +311,10 @@ pub async fn find<S: RangeSource + Send>(src: &mut S) -> io::Result<Found> {
     }
     if found.previews.is_empty() {
         let buf = c.inner.read_at(0, size.min(SCAN_LIMIT) as usize).await?;
-        found.previews = scan(&buf);
+        // (CPU-bound on up to 64 MB: off the async workers.)
+        found.previews = tokio::task::spawn_blocking(move || scan(&buf))
+            .await
+            .map_err(io::Error::other)?;
     }
     Ok(found)
 }
@@ -335,28 +340,33 @@ pub async fn extract<S: RangeSource + Send>(
 }
 
 /// JPEG streams anywhere in `b` (the fallback for formats not parsed).
+/// Bounded work on any input: an end is looked for only after a valid
+/// start, within `MAX_JPEG`, and at most `MAX_SCAN_ENDS` times.
 pub fn scan(b: &[u8]) -> Vec<Embedded> {
     let mut out = Vec::new();
+    let mut ends = 0;
     let mut i = 0;
-    while out.len() < MAX_CANDIDATES && i + 3 <= b.len() {
+    while out.len() < MAX_CANDIDATES && ends < MAX_SCAN_ENDS && i + 3 <= b.len() {
         let Some(p) = b[i..].windows(3).position(|w| w == [0xFF, 0xD8, 0xFF]) else {
             break;
         };
         let start = i + p;
+        // (A thumbnail inside this JPEG's EXIF is found too: the scan goes
+        // on right after each SOI.)
+        i = start + 2;
         let probe = &b[start..b.len().min(start + PROBE)];
-        match (jpeg_size(probe), jpeg_end(b, start)) {
-            (Some((width, height)), Some(end)) => {
-                out.push(Embedded {
-                    offset: start as u64,
-                    len: (end - start) as u64,
-                    width,
-                    height,
-                });
-                // A thumbnail inside this JPEG's EXIF is found too, since the
-                // scan goes on right after the SOI.
-                i = start + 2;
-            }
-            _ => i = start + 2,
+        let Some((width, height)) = jpeg_size(probe) else {
+            continue;
+        };
+        ends += 1;
+        let window = &b[..b.len().min(start.saturating_add(MAX_JPEG as usize))];
+        if let Some(end) = jpeg_end(window, start) {
+            out.push(Embedded {
+                offset: start as u64,
+                len: (end - start) as u64,
+                width,
+                height,
+            });
         }
     }
     out
@@ -516,7 +526,7 @@ async fn bmff<S: RangeSource + Send>(
             b"moov" => {
                 let mut first_trak = true;
                 for (k, b, e) in boxes(c, body, end).await? {
-                    if &k == b"uuid" && c.get(b, 16).await? == UUID_CANON {
+                    if &k == b"uuid" && e - b >= 16 && c.get(b, 16).await? == UUID_CANON {
                         for (k2, b2, _) in boxes(c, b + 16, e).await? {
                             if &k2 == b"CMT1" {
                                 tiff(c, b2, spans, orientation, false).await?;
@@ -530,7 +540,7 @@ async fn bmff<S: RangeSource + Send>(
                     }
                 }
             }
-            b"uuid" if c.get(body, 16).await? == UUID_PREVIEW => {
+            b"uuid" if end - body >= 16 && c.get(body, 16).await? == UUID_PREVIEW => {
                 // PRVW: a small header, then the JPEG.
                 let payload = c
                     .get(body + 16, (end - body - 16).min(PROBE as u64) as usize)
@@ -979,6 +989,40 @@ pub(crate) mod tests {
         ]
         .concat();
         assert!(find_in(&m).await.previews.is_empty());
+    }
+
+    #[test]
+    fn the_scan_stays_linear_on_hostile_input() {
+        let t = std::time::Instant::now();
+        // Many starts with no SOF and no 0xFF after them.
+        let mut b = Vec::new();
+        for _ in 0..200_000 {
+            b.extend([0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02]);
+            b.extend([0x11; 10]);
+        }
+        assert!(scan(&b).is_empty());
+        // Many valid starts whose data never ends.
+        let mut b = Vec::new();
+        let sof = [
+            0xFF, 0xD8, 0xFF, 0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0, 0xFF, 0xDA, 0, 2,
+        ];
+        for _ in 0..20_000 {
+            b.extend(sof);
+            b.extend([0x22; 40]);
+        }
+        assert!(scan(&b).is_empty());
+        let took = t.elapsed();
+        assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn a_uuid_box_too_short_for_its_uuid() {
+        let mut f = bx(b"ftyp", b"crx ");
+        f.extend(bx(b"uuid", &[]));
+        f.extend(UUID_PREVIEW);
+        f.extend(bx(b"moov", &bx(b"uuid", &[])));
+        f.extend(UUID_CANON);
+        assert!(find_in(&f).await.previews.is_empty());
     }
 
     #[tokio::test]
