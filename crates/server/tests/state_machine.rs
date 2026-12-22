@@ -972,3 +972,70 @@ fn nothing_below_a_file_on_raw_s3() {
         assert_eq!(listing.keys().cloned().collect::<Vec<_>>(), ["s3", "s3/a"]);
     });
 }
+
+/// S3 has no folders: one made on the way to another (`mkdir -p`) must stay
+/// when its last child moves out or is deleted (found by the state machine:
+/// `Mount("b", S3Raw), Mkdir("b/d/a"), Move("b/d/a", "b/a2")`).
+#[test]
+fn a_parent_folder_on_raw_s3_outlives_its_last_child() {
+    let Some(mut s) = Sut::init_test(&Model::new()) else {
+        return;
+    };
+    rt().block_on(async {
+        assert!(s.apply(&Op::Mount("b".into(), Store::S3Raw)).await);
+        assert!(s.apply(&Op::Mkdir("b/d/a".into())).await);
+        assert!(s.apply(&Op::Move("b/d/a".into(), "b/a2".into())).await);
+        let paths = |l: BTreeMap<String, (bool, i64)>| l.into_keys().collect::<Vec<_>>();
+        assert_eq!(paths(s.listing().await), ["b", "b/a2", "b/d"]);
+        assert!(s.upload("b/e/f/g", b"x").await);
+        assert!(s.apply(&Op::Delete("b/e/f/g".into())).await);
+        assert!(s.apply(&Op::Delete("b/e/f".into())).await);
+        assert_eq!(paths(s.listing().await), ["b", "b/a2", "b/d", "b/e"]);
+    });
+}
+
+/// Every folder made on the way has its own marker, so it also stays when
+/// another program removes what is inside.
+#[test]
+fn every_new_folder_on_raw_s3_has_a_marker() {
+    let Some(mut s) = Sut::init_test(&Model::new()) else {
+        return;
+    };
+    rt().block_on(async {
+        assert!(s.apply(&Op::Mount("b".into(), Store::S3Raw)).await);
+        assert!(s.apply(&Op::Mkdir("b/x/y/z".into())).await);
+        assert!(s.upload("b/u/v/f", b"x").await);
+        let op = s.t.st.operator(s.s3).await.unwrap();
+        let root = format!("c{}/m{}", s.case, s.next);
+        for dir in ["x/", "x/y/", "x/y/z/", "u/", "u/v/"] {
+            let key = format!("{root}/{dir}");
+            let made = op.list(&key).await.unwrap();
+            assert!(made.iter().any(|e| e.path() == key), "no marker for {dir}");
+        }
+    });
+}
+
+/// The folder a raw mount shows is a folder of the storage too: emptying
+/// the mount doesn't remove it for a mount that shows its parent.
+#[test]
+fn emptying_a_raw_s3_mount_keeps_its_base_folder() {
+    let Some(mut s) = Sut::init_test(&Model::new()) else {
+        return;
+    };
+    rt().block_on(async {
+        let base = format!("c{}", s.case);
+        for (path, base) in [("outer", base.clone()), ("inner", format!("{base}/in"))] {
+            let (ok, v) = s
+                .status(
+                    "POST",
+                    "/api/mounts",
+                    json!({"path": path, "connection_id": s.s3, "base_path": base, "mode": "raw"}),
+                )
+                .await;
+            assert!(ok, "{v}");
+        }
+        assert!(s.upload("inner/f", b"x").await);
+        assert!(s.apply(&Op::Delete("inner/f".into())).await);
+        assert!(s.listing().await.contains_key("outer/in"));
+    });
+}
