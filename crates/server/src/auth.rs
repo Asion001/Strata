@@ -502,20 +502,23 @@ pub async fn admin_set_password(
 ) -> ApiResult<Json<serde_json::Value>> {
     check_password(&req.password)?;
     let h = hash_password(&req.password)?;
+    let mut tx = st.db.begin().await?;
     let r = sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1")
         .bind(id)
         .bind(h)
-        .execute(&st.db)
+        .execute(&mut *tx)
         .await?;
     if r.rows_affected() == 0 {
         return Err(ApiError::NotFound);
     }
-    // Signed out everywhere, connected apps too.
-    for signed_in in ["sessions", "app_passwords", "login_flows"] {
+    // Signed out everywhere, connected apps too. (Allowed sign-ins before app
+    // passwords: one being collected now has its password seen, and gone.)
+    for signed_in in ["sessions", "login_flows", "app_passwords"] {
         sqlx::query(&format!("DELETE FROM {signed_in} WHERE user_id = $1"))
             .bind(id)
-            .execute(&st.db)
+            .execute(&mut *tx)
             .await?;
     }
+    tx.commit().await?;
     Ok(Json(json!({})))
 }

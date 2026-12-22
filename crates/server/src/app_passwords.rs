@@ -18,7 +18,7 @@ use crate::state::AppState;
 /// How long a started sign-in may take.
 const FLOW_MINUTES: i32 = 20;
 /// Sign-ins waiting at once. Anyone can start one, so past this the oldest
-/// go (starting one is never refused).
+/// go, allowed ones last (starting one is never refused).
 const FLOWS_MAX: i64 = 10_000;
 
 /// An app connected with its own password (never the password itself).
@@ -61,7 +61,8 @@ pub async fn start_flow(st: &AppState, client: &str) -> ApiResult<(String, Strin
     let (poll, flow) = (random_token(48), random_token(48));
     sqlx::query(
         "DELETE FROM login_flows WHERE created_at < now() - make_interval(mins => $1)
-            OR poll_hash IN (SELECT poll_hash FROM login_flows ORDER BY created_at DESC OFFSET $2)",
+            OR poll_hash IN (SELECT poll_hash FROM login_flows 
+                ORDER BY (user_id IS NOT NULL) DESC, created_at DESC OFFSET $2)",
     )
     .bind(FLOW_MINUTES)
     .bind(FLOWS_MAX - 1)

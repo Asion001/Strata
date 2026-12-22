@@ -94,6 +94,7 @@
   <form class={cn(cardClass, 'grid gap-4 p-4')} onsubmit={change}>
     <label class={labelClass}>Current password <Input type="password" bind:value={old_password} autocomplete="current-password" required /></label>
     <label class={labelClass}>New password <Input type="password" bind:value={new_password} minlength={8} autocomplete="new-password" required /></label>
+    <p class={mutedClass}>Connected apps have passwords of their own and stay signed in. Disconnect any you don’t recognize above.</p>
     <div><Button type="submit" disabled={busy}>Change password</Button></div>
   </form>
 

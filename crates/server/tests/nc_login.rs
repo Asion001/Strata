@@ -188,6 +188,8 @@ async fn an_old_sign_in_expires() {
 async fn sign_ins_waiting_are_bounded() {
     let Some(t) = app().await else { return };
     let (old, _) = start(&t).await;
+    let (allowed, f) = start(&t).await;
+    t.ok("POST", &format!("/api/connect/{f}"), json!({})).await;
     sqlx::query(
         "INSERT INTO login_flows (poll_hash, flow_hash, client)
          SELECT decode(md5('p' || i), 'hex'), decode(md5('f' || i), 'hex'), 'x'
@@ -203,6 +205,8 @@ async fn sign_ins_waiting_are_bounded() {
         .unwrap();
     assert_eq!(n, 10_000);
     assert_eq!(poll(&t, &old).await.0, StatusCode::NOT_FOUND);
+    // One the user allowed is not pushed out by strangers.
+    assert_eq!(poll(&t, &allowed).await.0, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -298,6 +302,36 @@ async fn an_admin_reset_disconnects_apps() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     // Nor does a sign-in they had allowed go through any more.
     assert_eq!(poll(&t, &p).await.0, StatusCode::NOT_FOUND);
+
+    // Even one being collected at that very moment (its transaction open).
+    let (p, _) = start(&t).await;
+    let mut tx = t.st.db.begin().await.unwrap();
+    sqlx::query("UPDATE login_flows SET user_id = $1")
+        .bind(u["id"].as_i64())
+        .execute(&t.st.db)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM login_flows")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO app_passwords (user_id, name, token_hash) VALUES ($1, 'x', $2)")
+        .bind(u["id"].as_i64())
+        .bind(blake3::hash(p.as_bytes()).as_bytes().to_vec())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let commit = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        tx.commit().await.unwrap();
+    };
+    let reset = t.ok("POST", &uri, json!({ "password": "password000" }));
+    tokio::join!(commit, reset);
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM app_passwords")
+        .fetch_one(&t.st.db)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
 }
 
 #[tokio::test]
