@@ -1,7 +1,7 @@
 {
-  "crates/storage/src/hashed.rs": 85.3,
-  "crates/server/src/background.rs": 63.4,
+  "crates/storage/src/hashed.rs": 100.0,
+  "crates/server/src/background.rs": 100.0,
   "crates/server/src/mounts.rs": 84.9,
-  "crates/server/src/vfs.rs": 92.1,
-  "rust total": 85.3
+  "crates/server/src/vfs.rs": 92.3,
+  "rust total": 86.4
 }
