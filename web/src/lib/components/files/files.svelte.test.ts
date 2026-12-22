@@ -195,6 +195,11 @@ describe('keyboard', () => {
     // (Modifiers other than Shift don't move.)
     c.onListKeys(key('ArrowDown', { ctrlKey: true }));
     expect(c.focus).toBe('b');
+    // (After Ctrl+A, with no anchor, Shift adds and never unselects.)
+    c.selection.toggleAll(c.order);
+    c.selection.anchor = null;
+    c.onListKeys(key('ArrowUp', { shiftKey: true }));
+    expect([...c.selection.names].sort()).toEqual(['a', 'b', 'c']);
     stop();
   });
 
@@ -205,9 +210,12 @@ describe('keyboard', () => {
     expect(c.viewerIndex).toBe(-1);
     c.onListKeys(key('c'));
     expect(c.focus).toBe('c');
-    c.onListKeys(key('i'));
+    c.onListKeys(key('Enter', { altKey: true }));
     expect(c.details).toBe('c');
     c.onListKeys(key('I', { ctrlKey: true }));
+    expect(c.details).toBeNull();
+    // (A bare i is a letter: it jumps.)
+    c.onListKeys(key('i'));
     expect(c.details).toBeNull();
     c.onListKeys(key('Enter'));
     expect(c.viewerIndex).toBe(2);
@@ -224,6 +232,13 @@ describe('keyboard', () => {
     input.dispatchEvent(key('a', { bubbles: true }));
     expect(c.focus).toBe('c');
     input.remove();
+    // (Nor from a button that has focus: Enter is the button's.)
+    const button = document.createElement('button');
+    document.body.append(button);
+    button.addEventListener('keydown', (e) => c.onListKeys(e));
+    button.dispatchEvent(key('Enter', { bubbles: true }));
+    expect(c.viewerIndex).toBe(-1);
+    button.remove();
     // (A press something else took is left alone.)
     const taken = key('a');
     taken.preventDefault();
@@ -263,6 +278,10 @@ describe('keyboard', () => {
     expect(goto).toHaveBeenCalledWith('/?p=');
     c.onKeys(key('ArrowUp', { altKey: true }));
     expect(goto).toHaveBeenCalledTimes(2);
+    // (Escape closes a menu that hasn't shown yet.)
+    c.openMenuAt(null, { x: 1, y: 1 });
+    c.onKeys(key('Escape'));
+    expect(c.menu).toBeNull();
     c.onKeys(key('?'));
     expect(shortcuts.open).toBe(true);
     shortcuts.open = false;

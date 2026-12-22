@@ -25,7 +25,7 @@
       [['Enter'], 'Open'],
       [['Shift', 'F10'], 'Actions menu (also the Menu key, or a right-click)'],
       [['F2'], 'Rename'],
-      [['i'], 'Show or hide details'],
+      [mac ? ['⌘', 'I'] : ['Alt', 'Enter'], 'Show or hide details'],
       [['Delete'], 'Move the selection to the trash'],
       [['Shift', 'Delete'], 'Delete the selection for good'],
       [['?'], 'This list']

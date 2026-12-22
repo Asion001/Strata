@@ -18,6 +18,9 @@
   // Touch screens (no hover): a sheet from the bottom, easier to reach.
   let sheet = $state(typeof matchMedia !== 'undefined' && matchMedia('(hover: none)').matches);
 
+  // When it opened: a long press can bring the browser's own menu event
+  // right after, which must not close it again.
+  let openedAt = 0;
   const items = () => [...(el?.querySelectorAll<HTMLElement>('[role^="menuitem"]') ?? [])];
 
   // Placed once its size is known, then the first item takes focus.
@@ -25,6 +28,7 @@
     const m = c.menu;
     if (!m || !el) return void (pos = null);
     sheet = matchMedia('(hover: none)').matches;
+    openedAt = performance.now();
     const r = el.getBoundingClientRect();
     pos = place(m.x, m.y, r.width, r.height, window.innerWidth, window.innerHeight);
     // (Once shown: a hidden element can't take focus.)
@@ -78,7 +82,7 @@
   {@const m = c.menu}
   <!-- Anywhere outside closes it; a right-click there too. -->
   <div class={cn('fixed inset-0 z-30', sheet && 'bg-black/35')} role="presentation"
-    onclick={() => c.closeMenu()} oncontextmenu={(ev) => { ev.preventDefault(); c.closeMenu(); }}></div>
+    onclick={() => c.closeMenu()} oncontextmenu={(ev) => { ev.preventDefault(); if (performance.now() - openedAt > 700) c.closeMenu(); }}></div>
   <div bind:this={el} role="menu" tabindex="-1"
     aria-label={m.kind === 'entry' ? `Actions for ${m.e.name}` : m.kind === 'selection' ? `Actions for ${c.selection.size} items` : 'Folder actions'}
     class={cn(
@@ -98,7 +102,7 @@
       {#if !e.is_dir}
         <a role="menuitem" tabindex="-1" class="item" href={contentUrl(join(c.listedPath, e.name), true)} onclick={() => c.closeMenu()}><span>Download</span></a>
       {/if}
-      {@render item('Details', () => c.showDetails(e), 'I')}
+      {@render item('Details', () => c.showDetails(e), mac ? '⌘I' : 'Alt+Enter')}
       {@render sep()}
       {#if !e.mount_id}
         {#if !e.is_dir && isTextName(e.name)}{@render item('Edit', () => c.edit(e))}{/if}

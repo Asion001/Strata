@@ -66,7 +66,7 @@
         <!-- Keys are on the list (onListKeys); this is the mouse's way in. -->
         <!-- svelte-ignore a11y_click_events_have_key_events -->
         <div role="row" data-entry={e.name} tabindex={c.isTabStop(e.name, rendered) ? 0 : -1} aria-rowindex={i + 2} aria-selected={on}
-          class={cn('group flex h-[52px] cursor-default items-center gap-3 border-b border-border px-4 outline-none select-none hover:bg-accent/70 focus-visible:bg-accent/70 focus-visible:shadow-[inset_0_0_0_2px_var(--ring)]', on && 'bg-primary/10 hover:bg-primary/15 focus-visible:bg-primary/15', e.offline && 'opacity-50', c.menu?.kind === 'entry' && c.menu.e.name === e.name && 'bg-accent')}
+          class={cn('group flex h-[52px] cursor-default items-center gap-3 border-b border-border px-4 outline-none select-none [-webkit-touch-callout:none] hover:bg-accent/70 focus-visible:bg-accent/70 focus-visible:shadow-[inset_0_0_0_2px_var(--ring)]', on && 'bg-primary/10 hover:bg-primary/15 focus-visible:bg-primary/15', e.offline && 'opacity-50', c.menu?.kind === 'entry' && c.menu.e.name === e.name && 'bg-accent')}
           onfocusin={() => (c.focus = e.name)}
           onclick={(ev) => c.activate(e, ev)}
           oncontextmenu={(ev) => menuAt(e, ev)}

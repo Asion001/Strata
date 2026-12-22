@@ -29,7 +29,15 @@
     if (c.details !== null && !Details) import('$lib/components/files/DetailsPanel.svelte').then((m) => (Details = m.default), staleApp);
   });
   $effect(() => {
-    if (c.menu && !ContextMenu) import('$lib/components/files/ContextMenu.svelte').then((m) => (ContextMenu = m.default), staleApp);
+    if (c.menu && !ContextMenu)
+      import('$lib/components/files/ContextMenu.svelte').then(
+        (m) => (ContextMenu = m.default),
+        (err) => {
+          // (No menu to show: none open, so the list's keys work again.)
+          c.menu = null;
+          void staleApp(err);
+        }
+      );
   });
   $effect(() => {
     if (c.selection.size && !SelectionBar) import('$lib/components/files/SelectionBar.svelte').then((m) => (SelectionBar = m.default), staleApp);

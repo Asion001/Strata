@@ -57,7 +57,7 @@
           <!-- Keys are on the grid (onListKeys); this is the mouse's way in. -->
           <!-- svelte-ignore a11y_click_events_have_key_events -->
           <div role="gridcell" data-entry={e.name} tabindex={c.isTabStop(e.name, rendered) ? 0 : -1} aria-selected={on} aria-label={e.name}
-            class={cn('group relative flex h-[184px] flex-col overflow-hidden rounded-lg border border-border bg-card outline-none select-none hover:border-ring/60 focus-visible:ring-2 focus-visible:ring-ring', on && 'border-primary ring-2 ring-primary/40', c.menu?.kind === 'entry' && c.menu.e.name === e.name && 'border-ring')}
+            class={cn('group relative flex h-[184px] flex-col overflow-hidden rounded-lg border border-border bg-card outline-none select-none [-webkit-touch-callout:none] hover:border-ring/60 focus-visible:ring-2 focus-visible:ring-ring', on && 'border-primary ring-2 ring-primary/40', c.menu?.kind === 'entry' && c.menu.e.name === e.name && 'border-ring')}
             onfocusin={() => (c.focus = e.name)}
             onclick={(ev) => c.activate(e, ev)}
             oncontextmenu={(ev) => menuAt(e, ev)}

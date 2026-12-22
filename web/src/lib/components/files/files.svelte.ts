@@ -263,6 +263,9 @@ export class FilesController {
 
   /** Keys anywhere on the page (the list's own are in `onListKeys`). */
   onKeys = (ev: KeyboardEvent) => {
+    // (The menu handles its own keys; this is for one that hasn't shown
+    // yet, or couldn't load.)
+    if (this.menu && ev.key === 'Escape') return void (this.menu = null);
     if (this.viewerIndex >= 0 || this.editing || this.menu || this.hits) return;
     if (ev.key === 'Escape' && !this.selection.size && this.details !== null) return void (this.details = null);
     const t = ev.target as HTMLElement | null;
@@ -293,7 +296,9 @@ export class FilesController {
   onListKeys = (ev: KeyboardEvent) => {
     if (this.menu || ev.defaultPrevented) return;
     const t = ev.target as HTMLElement | null;
-    if (t?.closest('input:not([type=checkbox]), textarea, select, [contenteditable]')) return;
+    // (Not from a field, nor a button or link that has focus after a click:
+    // Enter and Space are theirs.)
+    if (t?.closest('input, textarea, select, button, a, [contenteditable]')) return;
     const at = this.focusIndex;
     const e = at >= 0 ? this.sorted[at] : undefined;
     const to = ev.altKey || ev.ctrlKey || ev.metaKey ? null : step(ev.key, at, this.sorted.length, this.cols);
@@ -302,7 +307,10 @@ export class FilesController {
       // Shift extends the selection from where it started.
       if (ev.shiftKey && to !== at) {
         // (A range starts at the focused item, selected.)
-        if (this.selection.anchor === null && e) this.selection.toggle(e.name);
+        if (this.selection.anchor === null && e) {
+          if (this.selection.has(e.name)) this.selection.anchor = e.name;
+          else this.selection.toggle(e.name);
+        }
         this.selection.range(this.order[to], this.order);
       }
       return this.focusAt(to);
@@ -325,7 +333,10 @@ export class FilesController {
     } else if (ev.key === 'F2' && !e.mount_id) {
       ev.preventDefault();
       void this.rename(e);
-    } else if ((ev.key === 'i' && !ev.ctrlKey && !ev.metaKey && !ev.altKey) || ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'i')) {
+    }
+    // Details: Alt+Enter (as Properties on Windows) or Ctrl/Cmd+I (as Get
+    // Info on a Mac). (Not a bare letter: letters jump to names.)
+    else if ((ev.key === 'Enter' && ev.altKey) || ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key.toLowerCase() === 'i')) {
       ev.preventDefault();
       this.details = this.details === e.name ? null : e.name;
     } else if (isTypeAhead(ev) && ev.key !== '?') this.#jump(ev, at);

@@ -39,9 +39,9 @@ test('the list by keyboard alone: move, select, menu, open, up a folder', async 
   await expect(page.getByText('2 selected')).toBeHidden();
 
   // Details with i, then the shortcuts sheet with ?.
-  await page.keyboard.press('i');
+  await page.keyboard.press('Alt+Enter');
   await expect(page.getByRole('heading', { name: 'banana.txt' })).toBeVisible();
-  await page.keyboard.press('i');
+  await page.keyboard.press('Alt+Enter');
   await page.keyboard.press('?');
   await expect(page.getByRole('dialog', { name: 'Keyboard shortcuts' })).toBeVisible();
   await page.keyboard.press('Escape');
