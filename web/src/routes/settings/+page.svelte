@@ -4,6 +4,7 @@
   import { cn } from '$lib/utils';
   import { toast, toastError } from '$lib/toast.svelte';
   import { alertDialog } from '$lib/dialogs.svelte';
+  import ConnectedApps from '$lib/components/settings/ConnectedApps.svelte';
   import Button from '$lib/components/ui/button/button.svelte';
   import Input from '$lib/components/ui/input/input.svelte';
   import { manageNav, trashNav, visibleNav } from '$lib/components/shell/nav';
@@ -86,6 +87,8 @@
     <p class={mutedClass}>The 50 most recently opened files under 20 MB, and the ones you keep offline, up to this much. Signing out removes them.</p>
     <div><Button type="submit" variant="outline">Save</Button></div>
   </form>
+
+  <ConnectedApps />
 
   <h2 class={h2Class}>Change password</h2>
   <form class={cn(cardClass, 'grid gap-4 p-4')} onsubmit={change}>

@@ -6,7 +6,9 @@ export default defineConfig({
   plugins: [tailwindcss(), sveltekit()],
   server: {
     proxy: {
-      '/api': { target: 'http://localhost:8080', ws: true }
+      '/api': { target: 'http://localhost:8080', ws: true },
+      // What the phone apps use.
+      '^/(status\\.php|index\\.php|remote\\.php|ocs|login/v2)': 'http://localhost:8080'
     }
   },
   // Component tests mount the client build of Svelte (in jsdom).

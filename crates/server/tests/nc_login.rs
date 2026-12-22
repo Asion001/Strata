@@ -1,0 +1,385 @@
+//! Signing in from the official Nextcloud phone apps: Login Flow v2, app
+//! passwords, server status and the OCS basics.
+
+mod common;
+
+use axum::body::Body;
+use axum::http::{HeaderMap, StatusCode};
+use base64::Engine;
+use common::{TestApp, app};
+use serde_json::{Value, json};
+
+const IOS: &str = "Mozilla/5.0 (iOS) Nextcloud-iOS/33.0.0";
+
+/// A request as an app sends it: no cookie, no X-Strata.
+async fn nc(
+    t: &TestApp,
+    method: &str,
+    uri: &str,
+    auth: Option<(&str, &str)>,
+    body: &str,
+) -> (StatusCode, String, HeaderMap) {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let mut b = axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", "cloud.example.com")
+        .header("user-agent", IOS)
+        .header("content-type", "application/x-www-form-urlencoded");
+    if let Some((u, p)) = auth {
+        let v = base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}"));
+        b = b.header("authorization", format!("Basic {v}"));
+    }
+    let resp = t
+        .router
+        .clone()
+        .oneshot(b.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let (s, h) = (resp.status(), resp.headers().clone());
+    let b = resp.into_body().collect().await.unwrap().to_bytes();
+    (s, String::from_utf8_lossy(&b).into_owned(), h)
+}
+
+fn parse(s: &str) -> Value {
+    serde_json::from_str(s).unwrap_or_else(|e| panic!("{e}: {s}"))
+}
+
+/// Start a sign-in: (poll token, page token).
+async fn start(t: &TestApp) -> (String, String) {
+    let (s, b, _) = nc(t, "POST", "/index.php/login/v2", None, "").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let v = parse(&b);
+    assert_eq!(
+        v["poll"]["endpoint"],
+        "http://cloud.example.com/login/v2/poll"
+    );
+    let flow = v["login"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("http://cloud.example.com/login/v2/flow/")
+        .unwrap();
+    (
+        v["poll"]["token"].as_str().unwrap().into(),
+        flow.to_string(),
+    )
+}
+
+async fn poll(t: &TestApp, token: &str) -> (StatusCode, Value) {
+    let (s, b, _) = nc(t, "POST", "/login/v2/poll", None, &format!("token={token}")).await;
+    (s, parse(&b))
+}
+
+/// The whole sign-in as the test's user: the app password.
+async fn connect(t: &TestApp) -> String {
+    let (p, f) = start(t).await;
+    t.ok("POST", &format!("/api/connect/{f}"), json!({})).await;
+    let (s, v) = poll(t, &p).await;
+    assert_eq!(s, StatusCode::OK);
+    v["appPassword"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn an_app_signs_in_once_the_user_allows_it() {
+    let Some(t) = app().await else { return };
+    let (p, f) = start(&t).await;
+    assert_eq!(poll(&t, &p).await.0, StatusCode::NOT_FOUND);
+    // The page the app opens leads to the web app.
+    let (s, _, h) = nc(&t, "GET", &format!("/login/v2/flow/{f}"), None, "").await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    assert_eq!(h["location"], format!("/connect?flow={f}"));
+    let (s, _, _) = nc(&t, "GET", "/login/v2/flow/no%0d%0ahex", None, "").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    let info = t.ok("GET", &format!("/api/connect/{f}"), Value::Null).await;
+    assert_eq!(info["client"], "Nextcloud for iOS");
+    // The poll token allows nothing, the page token collects nothing.
+    let (s, _) = t
+        .json("POST", &format!("/api/connect/{p}"), json!({}))
+        .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    t.ok("POST", &format!("/api/connect/{f}"), json!({})).await;
+    assert_eq!(poll(&t, &f).await.0, StatusCode::NOT_FOUND);
+    // Allowed once only.
+    let (s, _) = t
+        .json("POST", &format!("/api/connect/{f}"), json!({}))
+        .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = t
+        .json("GET", &format!("/api/connect/{f}"), Value::Null)
+        .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // (The iOS app sends the token in the query.)
+    let uri = format!("/login/v2/poll?token={p}");
+    let (s, b, _) = nc(&t, "POST", &uri, None, "").await;
+    assert_eq!(s, StatusCode::OK);
+    let v = parse(&b);
+    assert_eq!(v["loginName"], "admin");
+    assert_eq!(v["server"], "http://cloud.example.com");
+    let pw = v["appPassword"].as_str().unwrap();
+    assert!(pw.len() >= 64);
+    assert_eq!(poll(&t, &p).await.0, StatusCode::NOT_FOUND, "only once");
+
+    let me = "/ocs/v2.php/cloud/user?format=json";
+    let (s, b, _) = nc(&t, "GET", me, Some(("admin", pw)), "").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(parse(&b)["ocs"]["data"]["id"], "admin");
+}
+
+#[tokio::test]
+async fn allowing_needs_a_signed_in_user_and_the_csrf_header() {
+    let Some(mut t) = app().await else { return };
+    let (_, f) = start(&t).await;
+    let uri = format!("/api/connect/{f}");
+    let (s, _, _) = nc(&t, "POST", &uri, None, "").await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    // An app password is no session either.
+    let pw = connect(&t).await;
+    let (s, _, _) = nc(&t, "POST", &uri, Some(("admin", &pw)), "").await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    // A cross-site form has the cookie but not the header.
+    use tower::ServiceExt;
+    let req = axum::http::Request::post(&uri)
+        .header("cookie", t.cookie.clone().unwrap())
+        .body(Body::empty())
+        .unwrap();
+    let r = t.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    t.cookie = None;
+    assert_eq!(
+        t.json("GET", &uri, Value::Null).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn an_old_sign_in_expires() {
+    let Some(t) = app().await else { return };
+    let (p, f) = start(&t).await;
+    let (p2, f2) = start(&t).await;
+    t.ok("POST", &format!("/api/connect/{f2}"), json!({})).await;
+    sqlx::query("UPDATE login_flows SET created_at = now() - interval '21 minutes'")
+        .execute(&t.st.db)
+        .await
+        .unwrap();
+    let uri = format!("/api/connect/{f}");
+    assert_eq!(
+        t.json("GET", &uri, Value::Null).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        t.json("POST", &uri, json!({})).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(poll(&t, &p).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(poll(&t, &p2).await.0, StatusCode::NOT_FOUND);
+    // The next one started clears them away.
+    start(&t).await;
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM login_flows")
+        .fetch_one(&t.st.db)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+}
+
+#[tokio::test]
+async fn sign_ins_waiting_are_bounded() {
+    let Some(t) = app().await else { return };
+    let (old, _) = start(&t).await;
+    sqlx::query(
+        "INSERT INTO login_flows (poll_hash, flow_hash, client)
+         SELECT decode(md5('p' || i), 'hex'), decode(md5('f' || i), 'hex'), 'x'
+         FROM generate_series(1, 10000) i",
+    )
+    .execute(&t.st.db)
+    .await
+    .unwrap();
+    start(&t).await;
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM login_flows")
+        .fetch_one(&t.st.db)
+        .await
+        .unwrap();
+    assert_eq!(n, 10_000);
+    assert_eq!(poll(&t, &old).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn only_app_passwords_open_the_compatible_api() {
+    let Some(t) = app().await else { return };
+    let pw = connect(&t).await;
+    let me = "/ocs/v1.php/cloud/user?format=json";
+    for wrong in [
+        None,
+        Some(("admin", "password123")), // the account's own password
+        Some(("admin", "")),
+        Some(("someone", pw.as_str())), // another name
+    ] {
+        let (s, b, h) = nc(&t, "GET", me, wrong, "").await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{wrong:?}");
+        assert_eq!(parse(&b)["ocs"]["meta"]["statuscode"], 997);
+        assert!(h["www-authenticate"].to_str().unwrap().starts_with("Basic"));
+    }
+    // Nor the web app's session cookie.
+    let (s, _, _) = t.raw("GET", me, Body::empty(), &[]).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn connected_apps_are_listed_and_revoked() {
+    let Some(mut t) = app().await else { return };
+    let (a, b) = (connect(&t).await, connect(&t).await);
+    let me = "/ocs/v2.php/cloud/user";
+    assert!(
+        nc(&t, "GET", me, Some(("admin", &a)), "")
+            .await
+            .0
+            .is_success()
+    );
+    let l = t.ok("GET", "/api/app-passwords", Value::Null).await;
+    let l = l.as_array().unwrap();
+    assert_eq!(l.len(), 2);
+    assert!(l[0]["last_used_at"].is_null() && l[1]["last_used_at"].is_string());
+    assert_eq!(l[0]["name"], "Nextcloud for iOS");
+    assert!(!format!("{l:?}").contains(&a[..16]), "never the password");
+    let id = l[1]["id"].as_i64().unwrap();
+
+    // Someone else neither sees nor revokes them.
+    t.ok(
+        "POST",
+        "/api/admin/users",
+        json!({ "username": "bob", "password": "password456" }),
+    )
+    .await;
+    let admin = t.cookie.clone();
+    t.login("bob", "password456").await;
+    let l = t.ok("GET", "/api/app-passwords", Value::Null).await;
+    assert_eq!(l, json!([]));
+    let uri = format!("/api/app-passwords/{id}");
+    let (s, _) = t.json("DELETE", &uri, Value::Null).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    t.cookie = admin;
+    t.ok("DELETE", &uri, Value::Null).await;
+    let (s, _, _) = nc(&t, "GET", me, Some(("admin", &a)), "").await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    // An app signs itself out (only itself).
+    let c = connect(&t).await;
+    let out = "/ocs/v2.php/core/apppassword";
+    let (s, _, _) = nc(&t, "DELETE", out, Some(("admin", &c)), "").await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _, _) = nc(&t, "DELETE", out, Some(("admin", &c)), "").await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _, _) = nc(&t, "GET", me, Some(("admin", &b)), "").await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_admin_reset_disconnects_apps() {
+    let Some(mut t) = app().await else { return };
+    let u = t
+        .ok(
+            "POST",
+            "/api/admin/users",
+            json!({ "username": "bob", "password": "password456" }),
+        )
+        .await;
+    let admin = t.cookie.clone();
+    t.login("bob", "password456").await;
+    let pw = connect(&t).await;
+    let (p, f) = start(&t).await;
+    t.ok("POST", &format!("/api/connect/{f}"), json!({})).await;
+    t.cookie = admin;
+    let uri = format!("/api/admin/users/{}/password", u["id"]);
+    t.ok("POST", &uri, json!({ "password": "password789" }))
+        .await;
+    let (s, _, _) = nc(&t, "GET", "/ocs/v2.php/cloud/user", Some(("bob", &pw)), "").await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    // Nor does a sign-in they had allowed go through any more.
+    assert_eq!(poll(&t, &p).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn status_and_ocs_answers() {
+    let Some(t) = app().await else { return };
+    let (s, b, _) = nc(&t, "GET", "/status.php", None, "").await;
+    assert_eq!(s, StatusCode::OK);
+    let v = parse(&b);
+    assert_eq!(
+        (&v["installed"], &v["maintenance"]),
+        (&json!(true), &json!(false))
+    );
+    assert_eq!(v["productname"], "Strata");
+
+    let pw = connect(&t).await;
+    let auth = Some(("admin", pw.as_str()));
+    let caps = "/ocs/v1.php/cloud/capabilities";
+    let (s, b, h) = nc(&t, "GET", caps, None, "").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(h["content-type"].to_str().unwrap().contains("xml"));
+    assert!(
+        b.contains("<statuscode>100</statuscode>") && b.contains("<major>34</major>"),
+        "{b}"
+    );
+    let (s, _, _) = nc(&t, "GET", caps, Some(("admin", "wrong")), "").await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, b, _) = nc(&t, "GET", &format!("{caps}?format=json"), auth, "").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        parse(&b)["ocs"]["data"]["capabilities"]["files"]["undelete"],
+        false
+    );
+
+    // Used space counts the private folder.
+    t.upload("a.txt", b"hello").await;
+    let uri = "/ocs/v2.php/cloud/users/admin?format=json";
+    let (_, b, _) = nc(&t, "GET", uri, auth, "").await;
+    assert_eq!(parse(&b)["ocs"]["data"]["quota"]["used"], 5);
+
+    // (v1 says so in the envelope only.)
+    for (uri, http, code) in [
+        ("/ocs/v2.php/cloud/users/bob?format=json", 404, 404),
+        ("/ocs/v2.php/apps/nope?format=json", 404, 404),
+        ("/ocs/v1.php/apps/nope?format=json", 200, 998),
+    ] {
+        let (s, b, _) = nc(&t, "GET", uri, auth, "").await;
+        assert_eq!(s.as_u16(), http, "{uri}");
+        assert_eq!(parse(&b)["ocs"]["meta"]["statuscode"], code, "{uri}");
+    }
+    // Paths of theirs Strata lacks are never the web app's page.
+    for uri in [
+        "/index.php/apps/x",
+        "/remote.php/nope",
+        "/ocs/x",
+        "/public.php/x",
+    ] {
+        assert_eq!(
+            nc(&t, "GET", uri, auth, "").await.0,
+            StatusCode::NOT_FOUND,
+            "{uri}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn addresses_follow_how_the_site_is_served() {
+    let Some(t) = common::app_with(|c| c.cookie_secure = true).await else {
+        return;
+    };
+    let (_, b, _) = nc(&t, "POST", "/login/v2", None, "").await;
+    let v = parse(&b);
+    assert_eq!(
+        v["poll"]["endpoint"],
+        "https://cloud.example.com/login/v2/poll"
+    );
+    let (s, _, _) = t
+        .raw(
+            "POST",
+            "/login/v2",
+            Body::empty(),
+            &[("host", "evil.example/\"x")],
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}

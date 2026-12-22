@@ -46,7 +46,7 @@ pub async fn verify_password_async(pw: String, hash: String) -> bool {
         .unwrap_or(false)
 }
 
-fn token_hash(token: &str) -> Vec<u8> {
+pub fn token_hash(token: &str) -> Vec<u8> {
     blake3::hash(token.as_bytes()).as_bytes().to_vec()
 }
 
@@ -510,9 +510,12 @@ pub async fn admin_set_password(
     if r.rows_affected() == 0 {
         return Err(ApiError::NotFound);
     }
-    sqlx::query("DELETE FROM sessions WHERE user_id = $1")
-        .bind(id)
-        .execute(&st.db)
-        .await?;
+    // Signed out everywhere, connected apps too.
+    for signed_in in ["sessions", "app_passwords", "login_flows"] {
+        sqlx::query(&format!("DELETE FROM {signed_in} WHERE user_id = $1"))
+            .bind(id)
+            .execute(&st.db)
+            .await?;
+    }
     Ok(Json(json!({})))
 }
