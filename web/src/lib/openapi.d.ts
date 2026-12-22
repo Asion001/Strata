@@ -3523,8 +3523,11 @@ export interface operations {
         parameters: {
             query: {
                 path: string;
+                /** @description Preview tier: `s` (grid tiles: short edge 320 px) or `m` (viewer: fits 2048 px). Images and camera RAW files. */
+                tier?: string;
+                /** @description Older form of `tier`: up to 512 is `s`, larger is `m` */
                 size?: number;
-                /** @description Cache key */
+                /** @description The file's ETag from its listing; when current, the response is cacheable for good */
                 v?: string;
             };
             header?: never;
@@ -3538,7 +3541,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "image/jpeg": components["schemas"]["Binary"];
+                    "image/webp": components["schemas"]["Binary"];
                 };
             };
             /** @description Not modified */
@@ -4312,7 +4315,10 @@ export interface operations {
             query?: {
                 path?: string;
                 k?: string;
+                /** @description `s` or `m`, as for /api/files/thumb */
+                tier?: string;
                 size?: number;
+                v?: string;
             };
             header?: never;
             path: {
@@ -4327,7 +4333,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "image/jpeg": components["schemas"]["Binary"];
+                    "image/webp": components["schemas"]["Binary"];
                 };
             };
             /** @description Not modified */

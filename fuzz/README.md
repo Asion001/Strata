@@ -8,6 +8,7 @@
 | `range_header` | `Range` and `If-Range` against any file size: a part is never empty and stays inside `0..size`; If-Range lets a range through only for the exact ETag. |
 | `upload_protocol` | Random sequences of upload create, status, chunk put and commit, through the real router against Postgres, on a hashed and a raw volume. No 5xx, a chunk is never taken under another hash, and a committed file is exactly its declared chunks. |
 | `token_decode` | Share tokens and change-feed cursors: no panic, malformed input refused, decoded cursors round-trip. |
+| `raw_preview` | The RAW preview extractor (TIFF, RAF, CR3 and the fallback scan) on any bytes: no panic, every returned preview is a JPEG it validated, scan results stay inside the file. |
 | `content_disposition` | The `Content-Disposition` header for any file name: no CR, LF or NUL, and nothing in the quoted name can end it early. |
 
 Run one (nightly Rust; `upload_protocol` also needs `STRATA_TEST_DATABASE_URL`, a Postgres it may create a database in):

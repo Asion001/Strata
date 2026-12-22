@@ -359,8 +359,11 @@ fn get_content() {}
         (status = 503, body = ErrorBody)))]
 fn put_content() {}
 #[utoipa::path(get, path = "/api/files/thumb", tag = "files",
-    params(("path" = String, Query), ("size" = Option<u32>, Query), ("v" = Option<String>, Query, description = "Cache key")),
-    responses((status = 200, content_type = "image/jpeg", body = Binary), (status = 304, description = "Not modified"),
+    params(("path" = String, Query),
+        ("tier" = Option<String>, Query, description = "Preview tier: `s` (grid tiles: short edge 320 px) or `m` (viewer: fits 2048 px). Images and camera RAW files."),
+        ("size" = Option<u32>, Query, description = "Older form of `tier`: up to 512 is `s`, larger is `m`"),
+        ("v" = Option<String>, Query, description = "The file's ETag from its listing; when current, the response is cacheable for good")),
+    responses((status = 200, content_type = "image/webp", body = Binary), (status = 304, description = "Not modified"),
         (status = 503, body = ErrorBody)))]
 fn thumbnail() {}
 #[utoipa::path(get, path = "/api/files/image", tag = "files", params(("path" = Option<String>, Query)), responses((status = 409, description = "The file changed while being read", body = ErrorBody), 
@@ -451,8 +454,9 @@ fn unlock_share() {}
         (status = 503, body = ErrorBody)))]
 fn share_content() {}
 #[utoipa::path(get, path = "/api/public/{token}/thumb", tag = "public",
-    params(("token" = String, Path), ("path" = Option<String>, Query), ("k" = Option<String>, Query), ("size" = Option<u32>, Query)),
-    responses((status = 401, description = "A password-protected share without its key", body = ErrorBody), (status = 200, content_type = "image/jpeg", body = Binary), (status = 304, description = "Not modified"),
+    params(("token" = String, Path), ("path" = Option<String>, Query), ("k" = Option<String>, Query),
+        ("tier" = Option<String>, Query, description = "`s` or `m`, as for /api/files/thumb"), ("size" = Option<u32>, Query), ("v" = Option<String>, Query)),
+    responses((status = 401, description = "A password-protected share without its key", body = ErrorBody), (status = 200, content_type = "image/webp", body = Binary), (status = 304, description = "Not modified"),
         (status = 503, body = ErrorBody)))]
 fn share_thumb() {}
 #[utoipa::path(get, path = "/api/public/{token}/image", tag = "public",

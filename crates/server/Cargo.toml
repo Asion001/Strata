@@ -32,6 +32,7 @@ chrono = { version = "0.4", features = ["serde"] }
 argon2 = "0.5"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff"] }
+webp = { version = "0.3", default-features = false }
 dashmap = "6"
 quick_cache = "0.6"
 tokio-util = { version = "0.7", features = ["io"] }
