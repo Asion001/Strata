@@ -1823,12 +1823,17 @@ async fn remove_empty_dir(st: &AppState, m: &Mount, rel: &str) -> ApiResult<bool
     .bind(rel)
     .fetch_one(&st.db)
     .await?;
-    if has_rows || (!m.is_hashed() && !is_empty_dir(st, m, rel).await?) {
+    if has_rows {
         return Ok(false);
     }
     if !m.is_hashed() {
         let op = op(st, m).await?;
+        // (Checked after the parent's marker is written, right before the
+        // delete. A parent that now has a marker is fine either way.)
         let kept = keep_parent(m, &op, rel).await;
+        if !is_empty_dir(st, m, rel).await? {
+            return Ok(false);
+        }
         match op.delete(&backend_path(m, rel, true)).await {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => {}
