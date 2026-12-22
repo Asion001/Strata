@@ -20,7 +20,7 @@ use utoipa::openapi::security::{
 use utoipa::openapi::{ContentBuilder, OpenApi as Doc, RefOr, ResponseBuilder};
 use utoipa::{Modify, OpenApi, ToSchema};
 
-use crate::app_passwords::AppPassword;
+use crate::app_passwords::{AllowReq, AppPassword};
 use crate::auth::{ChangePasswordReq, CreateUserReq, LoginReq, SetPasswordReq, User};
 use crate::connections::{ConnectionView, TestReq, UpsertReq};
 use crate::error::Existing;
@@ -296,8 +296,9 @@ fn delete_app_password() {}
 #[utoipa::path(get, path = "/api/connect/{flow}", tag = "auth", params(("flow" = String, Path)), responses(
     (status = 200, description = "The app waiting to be allowed", body = ConnectBody)))]
 fn connect_info() {}
-#[utoipa::path(post, path = "/api/connect/{flow}", tag = "auth", params(("flow" = String, Path)), responses(
-    (status = 200, description = "Allowed: the app gets its own password", body = EmptyBody)))]
+#[utoipa::path(post, path = "/api/connect/{flow}", tag = "auth", params(("flow" = String, Path)), request_body = AllowReq, responses(
+    (status = 200, description = "Allowed: the app gets its own password", body = EmptyBody),
+    (status = 409, description = "Signed in as someone else", body = ErrorBody)))]
 fn connect_allow() {}
 
 #[utoipa::path(get, path = "/api/admin/users", tag = "admin", responses((status = 200, body = Vec<User>)))]

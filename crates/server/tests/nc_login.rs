@@ -71,10 +71,21 @@ async fn poll(t: &TestApp, token: &str) -> (StatusCode, Value) {
     (s, parse(&b))
 }
 
+/// Allow a sign-in as the test's user.
+async fn try_allow(t: &TestApp, flow: &str) -> StatusCode {
+    let me = t.ok("GET", "/api/auth/me", Value::Null).await;
+    let uri = format!("/api/connect/{flow}");
+    t.json("POST", &uri, json!({ "user_id": me["id"] })).await.0
+}
+
+async fn allow(t: &TestApp, flow: &str) {
+    assert_eq!(try_allow(t, flow).await, StatusCode::OK);
+}
+
 /// The whole sign-in as the test's user: the app password.
 async fn connect(t: &TestApp) -> String {
     let (p, f) = start(t).await;
-    t.ok("POST", &format!("/api/connect/{f}"), json!({})).await;
+    allow(t, &f).await;
     let (s, v) = poll(t, &p).await;
     assert_eq!(s, StatusCode::OK);
     v["appPassword"].as_str().unwrap().to_string()
@@ -95,17 +106,11 @@ async fn an_app_signs_in_once_the_user_allows_it() {
     let info = t.ok("GET", &format!("/api/connect/{f}"), Value::Null).await;
     assert_eq!(info["client"], "Nextcloud for iOS");
     // The poll token allows nothing, the page token collects nothing.
-    let (s, _) = t
-        .json("POST", &format!("/api/connect/{p}"), json!({}))
-        .await;
-    assert_eq!(s, StatusCode::NOT_FOUND);
-    t.ok("POST", &format!("/api/connect/{f}"), json!({})).await;
+    assert_eq!(try_allow(&t, &p).await, StatusCode::NOT_FOUND);
+    allow(&t, &f).await;
     assert_eq!(poll(&t, &f).await.0, StatusCode::NOT_FOUND);
     // Allowed once only.
-    let (s, _) = t
-        .json("POST", &format!("/api/connect/{f}"), json!({}))
-        .await;
-    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(try_allow(&t, &f).await, StatusCode::NOT_FOUND);
     let (s, _) = t
         .json("GET", &format!("/api/connect/{f}"), Value::Null)
         .await;
@@ -121,6 +126,7 @@ async fn an_app_signs_in_once_the_user_allows_it() {
     let pw = v["appPassword"].as_str().unwrap();
     assert!(pw.len() >= 64);
     assert_eq!(poll(&t, &p).await.0, StatusCode::NOT_FOUND, "only once");
+    assert_eq!(try_allow(&t, &f).await, StatusCode::NOT_FOUND);
 
     let me = "/ocs/v2.php/cloud/user?format=json";
     let (s, b, _) = nc(&t, "GET", me, Some(("admin", pw)), "").await;
@@ -155,58 +161,49 @@ async fn allowing_needs_a_signed_in_user_and_the_csrf_header() {
 }
 
 #[tokio::test]
-async fn an_old_sign_in_expires() {
+async fn an_allowed_sign_in_expires() {
     let Some(t) = app().await else { return };
     let (p, f) = start(&t).await;
-    let (p2, f2) = start(&t).await;
-    t.ok("POST", &format!("/api/connect/{f2}"), json!({})).await;
-    sqlx::query("UPDATE login_flows SET created_at = now() - interval '21 minutes'")
+    allow(&t, &f).await;
+    sqlx::query("UPDATE login_flows SET expires_at = now() - interval '1 second'")
         .execute(&t.st.db)
         .await
         .unwrap();
-    let uri = format!("/api/connect/{f}");
-    assert_eq!(
-        t.json("GET", &uri, Value::Null).await.0,
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        t.json("POST", &uri, json!({})).await.0,
-        StatusCode::NOT_FOUND
-    );
     assert_eq!(poll(&t, &p).await.0, StatusCode::NOT_FOUND);
-    assert_eq!(poll(&t, &p2).await.0, StatusCode::NOT_FOUND);
-    // The next one started clears them away.
-    start(&t).await;
-    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM login_flows")
+    // The next one allowed clears it away.
+    let (_, f) = start(&t).await;
+    allow(&t, &f).await;
+    assert_eq!(flows(&t).await, 1);
+}
+
+async fn flows(t: &TestApp) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM login_flows")
         .fetch_one(&t.st.db)
         .await
-        .unwrap();
-    assert_eq!(n, 1);
+        .unwrap()
 }
 
 #[tokio::test]
-async fn sign_ins_waiting_are_bounded() {
+async fn strangers_starting_sign_ins_store_nothing() {
     let Some(t) = app().await else { return };
-    let (old, _) = start(&t).await;
-    let (allowed, f) = start(&t).await;
-    t.ok("POST", &format!("/api/connect/{f}"), json!({})).await;
-    sqlx::query(
-        "INSERT INTO login_flows (poll_hash, flow_hash, client)
-         SELECT decode(md5('p' || i), 'hex'), decode(md5('f' || i), 'hex'), 'x'
-         FROM generate_series(1, 10000) i",
-    )
-    .execute(&t.st.db)
-    .await
-    .unwrap();
     start(&t).await;
-    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM login_flows")
-        .fetch_one(&t.st.db)
-        .await
-        .unwrap();
-    assert_eq!(n, 10_000);
-    assert_eq!(poll(&t, &old).await.0, StatusCode::NOT_FOUND);
-    // One the user allowed is not pushed out by strangers.
-    assert_eq!(poll(&t, &allowed).await.0, StatusCode::OK);
+    assert_eq!(flows(&t).await, 0);
+}
+
+#[tokio::test]
+async fn only_the_user_shown_is_connected() {
+    let Some(t) = app().await else { return };
+    let (p, f) = start(&t).await;
+    let (s, _) = t
+        .json(
+            "POST",
+            &format!("/api/connect/{f}"),
+            json!({ "user_id": 999 }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(poll(&t, &p).await.0, StatusCode::NOT_FOUND);
+    allow(&t, &f).await;
 }
 
 #[tokio::test]
@@ -293,7 +290,7 @@ async fn an_admin_reset_disconnects_apps() {
     t.login("bob", "password456").await;
     let pw = connect(&t).await;
     let (p, f) = start(&t).await;
-    t.ok("POST", &format!("/api/connect/{f}"), json!({})).await;
+    allow(&t, &f).await;
     t.cookie = admin;
     let uri = format!("/api/admin/users/{}/password", u["id"]);
     t.ok("POST", &uri, json!({ "password": "password789" }))
@@ -304,20 +301,19 @@ async fn an_admin_reset_disconnects_apps() {
     assert_eq!(poll(&t, &p).await.0, StatusCode::NOT_FOUND);
 
     // Even one being collected at that very moment (its transaction open).
-    let (p, _) = start(&t).await;
+    let bob = u["id"].as_i64();
     let mut tx = t.st.db.begin().await.unwrap();
-    sqlx::query("UPDATE login_flows SET user_id = $1")
-        .bind(u["id"].as_i64())
+    sqlx::query("INSERT INTO login_flows VALUES ('p', $1, 'x', now() + interval '1 hour')")
+        .bind(bob)
         .execute(&t.st.db)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM login_flows")
+    sqlx::query("UPDATE login_flows SET collected = TRUE")
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO app_passwords (user_id, name, token_hash) VALUES ($1, 'x', $2)")
-        .bind(u["id"].as_i64())
-        .bind(blake3::hash(p.as_bytes()).as_bytes().to_vec())
+    sqlx::query("INSERT INTO app_passwords (user_id, name, token_hash) VALUES ($1, 'x', 'h')")
+        .bind(bob)
         .execute(&mut *tx)
         .await
         .unwrap();
@@ -332,6 +328,28 @@ async fn an_admin_reset_disconnects_apps() {
         .await
         .unwrap();
     assert_eq!(n, 0);
+}
+
+#[tokio::test]
+async fn allowing_during_a_password_reset_fails() {
+    let Some(t) = app().await else { return };
+    let (_, f) = start(&t).await;
+    // The reset, as far as its deletes: not committed yet.
+    let mut tx = t.st.db.begin().await.unwrap();
+    for q in [
+        "UPDATE users SET password_hash = 'x'",
+        "DELETE FROM sessions",
+        "DELETE FROM login_flows",
+    ] {
+        sqlx::query(q).execute(&mut *tx).await.unwrap();
+    }
+    let commit = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        tx.commit().await.unwrap();
+    };
+    let ((), s) = tokio::join!(commit, try_allow(&t, &f));
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert_eq!(flows(&t).await, 0);
 }
 
 #[tokio::test]
@@ -403,6 +421,17 @@ async fn addresses_follow_how_the_site_is_served() {
     };
     let (_, b, _) = nc(&t, "POST", "/login/v2", None, "").await;
     let v = parse(&b);
+    assert_eq!(
+        v["poll"]["endpoint"],
+        "https://cloud.example.com/login/v2/poll"
+    );
+    // A proxy that calls the server by another name says which one it was.
+    let hosts = [
+        ("host", "strata:8080"),
+        ("x-forwarded-host", "cloud.example.com, inner"),
+    ];
+    let (_, b, _) = t.raw("POST", "/login/v2", Body::empty(), &hosts).await;
+    let v: Value = serde_json::from_slice(&b).unwrap();
     assert_eq!(
         v["poll"]["endpoint"],
         "https://cloud.example.com/login/v2/poll"

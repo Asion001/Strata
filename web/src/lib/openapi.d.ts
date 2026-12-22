@@ -760,6 +760,14 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        AllowReq: {
+            /**
+             * Format: int64
+             * @description The user the page showed. (Another tab may have signed in as someone
+             *     else since: their files are not what was agreed to.)
+             */
+            user_id: number;
+        };
         /** @description An app connected with its own password (never the password itself). */
         AppPassword: {
             /** Format: date-time */
@@ -2250,7 +2258,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AllowReq"];
+            };
+        };
         responses: {
             /** @description Allowed: the app gets its own password */
             200: {
@@ -2297,8 +2309,35 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorBody"];
                 };
             };
-            /** @description In conflict with what is there */
+            /** @description Signed in as someone else */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description The body is too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description The body has the wrong content type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description The body doesn't match the schema */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

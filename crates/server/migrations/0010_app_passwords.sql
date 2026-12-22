@@ -10,14 +10,14 @@ CREATE TABLE app_passwords (
 );
 CREATE INDEX app_passwords_user ON app_passwords (user_id);
 
--- Sign-ins an app has started: it polls with one token while the user
--- opens a page with the other and allows it (`user_id` is set then). The
--- app password itself is only made when the app collects it.
+-- Sign-ins a user has allowed an app (it polls with the token hashed
+-- here). The app password itself is only made when the app collects it;
+-- the row then stays until it expires, so none is allowed twice.
 CREATE TABLE login_flows (
     poll_hash  BYTEA PRIMARY KEY,
-    flow_hash  BYTEA NOT NULL UNIQUE,
+    user_id    BIGINT NOT NULL REFERENCES users ON DELETE CASCADE,
     client     TEXT NOT NULL,
-    user_id    BIGINT REFERENCES users ON DELETE CASCADE,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    expires_at TIMESTAMPTZ NOT NULL,
+    collected  BOOLEAN NOT NULL DEFAULT FALSE
 );
-CREATE INDEX login_flows_created ON login_flows (created_at);
+CREATE INDEX login_flows_expires ON login_flows (expires_at);

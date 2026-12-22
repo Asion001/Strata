@@ -106,17 +106,22 @@ fn challenge(resp: &mut Response) {
     );
 }
 
-/// The server's own address as the client reached it (`https://host`).
+/// The server's own address as the client reached it (`https://host`): the
+/// proxy's word for it if it says, else the Host it passed on.
 fn base_url(st: &AppState, headers: &HeaderMap) -> Result<String, ApiError> {
     let host = headers
-        .get(HOST)
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(HOST))
         .and_then(|h| h.to_str().ok())
+        // (A chain of proxies: the first one's is the client's.)
+        .and_then(|h| h.split(',').next())
+        .map(str::trim)
         .filter(|h| {
             !h.is_empty()
                 && h.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b".-:[]_".contains(&b))
         })
-        .ok_or_else(|| crate::error::bad("the Host header is missing or invalid"))?;
+        .ok_or_else(|| crate::error::bad("the host's name is missing or invalid"))?;
     // Secure cookies mean the site is served over https, whatever the last
     // proxy hop used; without them, that hop's word counts.
     let https = st.cfg.cookie_secure

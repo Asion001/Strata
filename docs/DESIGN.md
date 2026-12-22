@@ -292,7 +292,9 @@ CI against `web/bundle-baseline.json`).
 * **Viewer features.** Thumbnails render as they scroll into view. Find uses
   pdf.js's find controller. Print renders the pages to images and prints
   those.
+
 ## Phone apps
+
 The official Nextcloud apps for iOS and Android connect through a files-only
 compatible API, written from the published client API documentation
 (`crates/server/src/nc`; pure wire formats in `crates/nc-compat`). Full
@@ -306,7 +308,11 @@ works today; browsing (WebDAV) comes next.
 * **Login Flow v2.** The app gets a poll token and a page to open. The page
   (`/login/v2/flow/<token>`, which leads to `/connect`) is the web app's: the
   user signs in and allows the app by name. The poll then answers once with a
-  password made at that moment. A started sign-in lasts 20 minutes.
+  password made at that moment. A started sign-in lasts 20 minutes. Anyone can
+  start one, so nothing is stored until a user allows it: the page token
+  carries the app's name and expiry, signed with a key made at each start.
+* **Addresses.** The app is told to use the address it reached, so a reverse
+  proxy must pass on the `Host` header (or send `X-Forwarded-Host`).
 * **Behind an identity proxy** (one that signs people in before the site is
   reachable) the apps' own requests need a way past it: `/status.php`,
   `/index.php/*`, `/login/v2/poll`, `/remote.php/*` and `/ocs/*`. The page the

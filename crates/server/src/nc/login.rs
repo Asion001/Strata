@@ -33,7 +33,7 @@ pub async fn start(State(st): State<AppState>, headers: HeaderMap) -> ApiResult<
     let base = base_url(&st, &headers)?;
     let ua = headers.get(USER_AGENT).and_then(|v| v.to_str().ok());
     let client = app_passwords::client_name(ua.unwrap_or(""));
-    let (poll, flow) = app_passwords::start_flow(&st, &client).await?;
+    let (poll, flow) = app_passwords::start_flow(client);
     Ok(Json(json!({
         "poll": { "token": poll, "endpoint": format!("{base}/login/v2/poll") },
         "login": format!("{base}/login/v2/flow/{flow}"),

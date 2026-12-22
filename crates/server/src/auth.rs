@@ -68,6 +68,16 @@ fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     None
 }
 
+fn bearer(headers: &HeaderMap) -> Option<String> {
+    let v = headers.get(AUTHORIZATION)?.to_str().ok()?;
+    v.strip_prefix("Bearer ").map(str::to_string)
+}
+
+/// The session token a request signs in with.
+pub(crate) fn session_token(headers: &HeaderMap) -> Option<String> {
+    bearer(headers).or_else(|| cookie_value(headers, SESSION_COOKIE))
+}
+
 /// The signed-in user. Mutating requests authenticated by cookie must carry
 /// an `X-Strata` header (a CSRF guard browsers cannot add cross-site).
 pub struct AuthUser(pub User);
@@ -76,13 +86,7 @@ impl FromRequestParts<AppState> for AuthUser {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        let bearer = parts
-            .headers
-            .get(AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .map(str::to_string);
-        let token = match bearer {
+        let token = match bearer(&parts.headers) {
             Some(t) => t,
             None => {
                 let t =

@@ -37,3 +37,17 @@ test('an expired or made-up sign-in says so', async ({ page }) => {
   await page.goto('/connect?flow=00ff');
   await expect(page.getByRole('heading', { name: 'This sign-in has expired' })).toBeVisible();
 });
+
+test('another account signs in first, then allows it', async ({ page, request }) => {
+  const start = await (await request.post('/index.php/login/v2', { headers: { 'user-agent': ua } })).json();
+  await login(page);
+  await page.goto(start.login);
+  await page.getByRole('button', { name: 'Use another account' }).click();
+  await page.getByRole('button', { name: 'Sign out' }).click();
+  await expect(page.getByRole('button', { name: 'Sign in' })).toBeVisible();
+  expect((await page.request.get('/api/auth/me')).status()).toBe(401);
+  await page.getByLabel('Username').fill(process.env.STRATA_E2E_USER ?? 'admin');
+  await page.getByLabel('Password').fill(process.env.STRATA_E2E_PASSWORD!);
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await expect(page.getByRole('heading', { name: 'Connect Nextcloud for Android?' })).toBeVisible();
+});
