@@ -21,11 +21,14 @@ use percent_encoding::percent_decode_str;
 use strata_nc_compat::dav::{
     self, DAV, NC, OC, Prop, PropFind, Value, encode_path_into, error, http_date,
 };
+use strata_nc_compat::search::Search;
 use strata_storage::paths;
 
-use super::{NcUser, challenge, parts, preview, write};
+use super::{NcUser, challenge, parts, preview, search, write};
 use crate::auth::User;
+use crate::conflicts;
 use crate::error::{ApiError, ApiResult, bad};
+use crate::favorites;
 use crate::files;
 use crate::journal::{self, Cursor};
 use crate::mounts::{self, Mount};
@@ -33,12 +36,13 @@ use crate::safe;
 use crate::state::AppState;
 use crate::vfs;
 
-const ALLOWED: &str = "OPTIONS, GET, HEAD, PROPFIND, PUT, MKCOL, DELETE, MOVE, COPY";
-/// A PROPFIND body is a list of properties.
+const ALLOWED: &str =
+    "OPTIONS, GET, HEAD, PROPFIND, PROPPATCH, REPORT, SEARCH, PUT, MKCOL, DELETE, MOVE, COPY";
+/// A body is a list of properties, or a small query.
 const MAX_XML: usize = 64 * 1024;
 /// Items to a part of an answer.
 const PART: usize = 200;
-const MOUNT_IDS: i64 = 1_000_000_000_000;
+pub(super) const MOUNT_IDS: i64 = 1_000_000_000_000;
 const ROOT_IDS: i64 = 2_000_000_000_000;
 
 /// Everything below `/remote.php/`.
@@ -86,7 +90,10 @@ pub(super) fn xml(status: StatusCode, body: impl Into<Body>) -> Response {
 /// Where a request's address points: the part before the path (as sent, for
 /// the hrefs of the answer) and the path in the user's tree.
 pub(super) fn target(uri: &Uri, u: &User) -> ApiResult<(String, String)> {
-    let path = uri.path();
+    target_path(uri.path(), u)
+}
+
+pub(super) fn target_path(path: &str, u: &User) -> ApiResult<(String, String)> {
     let (base, rest) = if let Some(rest) = path.strip_prefix("/remote.php/dav/files/") {
         let name = rest.split('/').next().unwrap_or("");
         // (Their own files only: whether anyone else exists isn't told.)
@@ -131,11 +138,27 @@ async fn answer(
     if let Some(rest) = uri.path().strip_prefix("/remote.php/dav/uploads/") {
         return parts::answer(st, u, method, rest, headers, body).await;
     }
+    if matches!(uri.path(), "/remote.php/dav" | "/remote.php/dav/") {
+        return match method.as_str() {
+            "OPTIONS" => Ok(options()),
+            "SEARCH" => find(st, u, body).await,
+            _ => Err(ApiError::NotFound),
+        };
+    }
     let (base, path) = target(uri, u)?;
     match method.as_str() {
         "OPTIONS" => Ok(options()),
         "GET" | "HEAD" => get(st, u, &path, method, headers).await,
         "PROPFIND" => propfind(st, u, &base, &path, headers, body).await,
+        "PROPPATCH" => proppatch(st, u, &base, &path, body).await,
+        "REPORT" => {
+            let ask = strata_nc_compat::search::parse_favorites(&text(body).await?)
+                .map_err(|_| bad("only the favorites are reported"))?;
+            // (What is asked about must be there.)
+            let (m, rel) = mounts::resolve(st, u.id, &path).await?;
+            vfs::stat(st, &m, &rel).await?;
+            found(st, u, base, &path, search::favorites(ask)).await
+        }
         "PUT" => write::put(st, u, &path, headers, body).await,
         "MKCOL" => write::mkcol(st, u, &path).await,
         "DELETE" => write::delete(st, u, &path, headers).await,
@@ -187,6 +210,7 @@ struct Item {
     mtime: DateTime<Utc>,
     etag: String,
     id: i64,
+    favorite: bool,
     mounted: bool,
     /// Its storage takes changes.
     writable: bool,
@@ -200,14 +224,191 @@ pub(super) async fn asked(headers: &HeaderMap, body: Body) -> ApiResult<(PropFin
         // A whole tree in one answer: allowed to be refused (RFC 4918).
         Some(_) => return Err(ApiError::Forbidden),
     };
+    let ask = PropFind::parse(&text(body).await?)
+        .map_err(|_| bad("the request is not a valid PROPFIND"))?;
+    Ok((ask, children))
+}
+
+/// The body of a request that is XML.
+pub(super) async fn text(body: Body) -> ApiResult<String> {
     let body = axum::body::to_bytes(body, MAX_XML)
         .await
         .map_err(|_| bad("the request is too large"))?;
-    let ask = std::str::from_utf8(&body)
-        .ok()
-        .and_then(|b| PropFind::parse(b).ok())
-        .ok_or_else(|| bad("the request is not a valid PROPFIND"))?;
-    Ok((ask, children))
+    String::from_utf8(body.into()).map_err(|_| bad("the request is not UTF-8"))
+}
+
+/// `SEARCH`: files and folders by what they are.
+async fn find(st: &AppState, u: &User, body: Body) -> ApiResult<Response> {
+    let s = search::parse(body).await?;
+    let scope = search::scope(u, &s.scope)?;
+    let mut base = "/remote.php/dav/files/".to_string();
+    encode_path_into(&mut base, &u.username);
+    found(st, u, base, &scope, s).await
+}
+
+/// The answer to a search below `scope`.
+async fn found(
+    st: &AppState,
+    u: &User,
+    base: String,
+    scope: &str,
+    s: Search,
+) -> ApiResult<Response> {
+    let around = Around::of(st, u).await?;
+    let l = search::run(st, u, scope, &s).await?;
+    let answer = Answer {
+        st: st.clone(),
+        user: u.username.clone(),
+        base,
+        ask: s.select,
+    };
+    let part = move |l: Vec<search::Found>| {
+        let mut out = String::new();
+        for f in l {
+            // (Not there: unmounted since.)
+            let Some(m) = around.mounts.iter().find(|m| m.id == f.mount_id) else {
+                continue;
+            };
+            let item = Item {
+                etag: if f.is_dir {
+                    folder_etag(&around.now, &around.mounts, m, &f.path)
+                } else {
+                    vfs::version_of(m.is_hashed(), f.size, f.etag.as_deref())
+                },
+                favorite: around.favorites.contains(&f.id),
+                writable: around.writable.contains(&m.connection_id),
+                id: f.id,
+                path: f.path,
+                name: f.name,
+                is_dir: f.is_dir,
+                size: f.size,
+                mtime: f.mtime,
+                mounted: f.mounted,
+            };
+            answer.add(&mut out, &item);
+        }
+        out
+    };
+    Ok(multistatus(
+        futures::stream::iter([dav::start()])
+            .chain(futures::stream::iter(l).chunks(PART).map(part)),
+    ))
+}
+
+/// A 207 answer, a part at a time: a long listing's is large.
+fn multistatus(parts: impl futures::Stream<Item = String> + Send + 'static) -> Response {
+    let parts = parts
+        .chain(futures::stream::iter([dav::END.to_string()]))
+        .map(Ok::<_, std::convert::Infallible>);
+    xml(StatusCode::MULTI_STATUS, Body::from_stream(parts))
+}
+
+/// `PROPPATCH`: star an item, or date a file. All of it, or nothing.
+async fn proppatch(
+    st: &AppState,
+    u: &User,
+    base: &str,
+    path: &str,
+    body: Body,
+) -> ApiResult<Response> {
+    let changes = dav::parse_patch(&text(body).await?)
+        .map_err(|_| bad("the request is not a valid PROPPATCH"))?;
+    let (m, rel) = mounts::resolve(st, u.id, path).await?;
+    let node = vfs::stat(st, &m, &rel).await?;
+    let is_dir = node.is_dir;
+    let (mut star, mut date) = (None, None);
+    let mut can = Vec::new();
+    for ((ns, name), value) in &changes {
+        can.push(match (ns.as_str(), name.as_str(), value) {
+            (OC, "favorite", v) if !path.is_empty() => {
+                let v = v.as_deref().map(str::trim);
+                star = Some(matches!(v, Some("1" | "true" | "yes")));
+                true
+            }
+            (DAV, "lastmodified" | "getlastmodified", Some(v)) if !is_dir => {
+                date = search::date(v.trim()).filter(|t| t.timestamp() > 0);
+                date.is_some()
+            }
+            _ => false,
+        });
+    }
+    let mut all = !can.contains(&false);
+    if all {
+        // (One put there outside Strata gets its row first.)
+        id_of(st, &m, &rel).await?;
+        if let Some(t) = date {
+            let (st, m, rel) = (st.clone(), m.clone(), rel.clone());
+            let set = conflicts::detached(async move {
+                vfs::ensure_writable(&st, &m).await?;
+                vfs::set_date(&st, &m, &rel, &node, t).await
+            });
+            match set.await {
+                Ok(()) => {}
+                // Not one this storage takes.
+                Err(ApiError::Forbidden | ApiError::ReadOnly) => {
+                    all = false;
+                    for (((ns, _), _), can) in changes.iter().zip(&mut can) {
+                        *can = ns != DAV;
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if let (true, Some(on)) = (all, star) {
+            favorites::set(st, u.id, &m, &rel, on).await?;
+        }
+    }
+    let went: Vec<_> = changes
+        .into_iter()
+        .zip(can)
+        .map(|((name, _), can)| {
+            let status = match (all, can) {
+                (true, _) => "200 OK",
+                (_, true) => "424 Failed Dependency",
+                _ => "403 Forbidden",
+            };
+            (name, status)
+        })
+        .collect();
+    let href = href(base, path, is_dir);
+    Ok(xml(StatusCode::MULTI_STATUS, dav::patched(&href, &went)))
+}
+
+fn href(base: &str, path: &str, is_dir: bool) -> String {
+    let mut href = format!("{base}/");
+    encode_path_into(&mut href, path);
+    if is_dir && !href.ends_with('/') {
+        href.push('/');
+    }
+    href
+}
+
+/// What the items of an answer are told by, besides themselves.
+struct Around {
+    /// (Read before the items: a change in between is then still ahead.)
+    now: Cursor,
+    mounts: std::sync::Arc<Vec<Mount>>,
+    /// The connections that take changes.
+    writable: std::collections::HashSet<i64>,
+    /// Ids, as the apps know them.
+    favorites: std::collections::HashSet<i64>,
+}
+
+impl Around {
+    async fn of(st: &AppState, u: &User) -> ApiResult<Self> {
+        let mounts = mounts::user_mounts(st, u.id).await?;
+        let now = journal::current_cursor(st, u.id).await?;
+        let writable = vfs::known_writable(st, mounts.iter().map(|x| x.connection_id)).await?;
+        let favorites = favorites::of(st, u.id).await?.into_iter();
+        Ok(Self {
+            now,
+            writable: writable.into_iter().collect(),
+            favorites: favorites
+                .filter_map(|(node, mount)| node.or(mount.map(|m| MOUNT_IDS + m)))
+                .collect(),
+            mounts,
+        })
+    }
 }
 
 async fn propfind(
@@ -226,11 +427,17 @@ async fn propfind(
         // in the folder's ETag (which a Depth 0 asks for, to compare).
         vfs::scan_now_if_stale(st, &m, &rel).await?;
     }
-    let mounts = mounts::user_mounts(st, u.id).await?;
-    // Read before the listing: a change in between is then still ahead.
-    let now = journal::current_cursor(st, u.id).await?;
+    let Around {
+        now,
+        mounts,
+        writable,
+        favorites,
+    } = Around::of(st, u).await?;
     let mount_point = rel.is_empty();
-    let writable = vfs::known_writable(st, mounts.iter().map(|x| x.connection_id)).await?;
+    let id = match (mount_point, path.is_empty()) {
+        (true, true) => ROOT_IDS + u.id,
+        _ => id_of(st, &m, &rel).await?,
+    };
     let this = Item {
         name: match paths::split(path) {
             Some((_, name)) => name.into(),
@@ -248,10 +455,8 @@ async fn propfind(
         } else {
             vfs::version(&node)
         },
-        id: match (mount_point, path.is_empty()) {
-            (true, true) => ROOT_IDS + u.id,
-            _ => id_of(st, &m, &rel).await?,
-        },
+        favorite: favorites.contains(&id),
+        id,
         mounted: mount_point && !path.is_empty(),
         writable: writable.contains(&m.connection_id),
         path: path.to_string(),
@@ -281,13 +486,15 @@ async fn propfind(
             let path = paths::join(&this.path, &e.name);
             // (A mount in the list is the one at exactly that path.)
             let on = mounts.iter().find(|x| Some(x.id) == e.mount_id);
+            let id = e.id.unwrap_or(MOUNT_IDS + e.mount_id.unwrap_or(0));
             let item = Item {
                 etag: if e.is_dir {
                     folder_etag(&now, &mounts, on.unwrap_or(&m), &path)
                 } else {
                     vfs::entry_version(&m, &e)
                 },
-                id: e.id.unwrap_or(MOUNT_IDS + e.mount_id.unwrap_or(0)),
+                favorite: favorites.contains(&id),
+                id,
                 path,
                 name: e.name,
                 is_dir: e.is_dir,
@@ -303,12 +510,9 @@ async fn propfind(
         }
         out
     };
-    // A part at a time: a long listing's answer is large.
-    let parts = futures::stream::iter([start])
-        .chain(futures::stream::iter(entries).chunks(PART).map(rest))
-        .chain(futures::stream::iter([dav::END.to_string()]))
-        .map(Ok::<_, std::convert::Infallible>);
-    Ok(xml(StatusCode::MULTI_STATUS, Body::from_stream(parts)))
+    Ok(multistatus(futures::stream::iter([start]).chain(
+        futures::stream::iter(entries).chunks(PART).map(rest),
+    )))
 }
 
 /// What every item of an answer needs.
@@ -321,12 +525,7 @@ struct Answer {
 
 impl Answer {
     fn add(&self, out: &mut String, item: &Item) {
-        let mut href = self.base.clone();
-        href.push('/');
-        encode_path_into(&mut href, &item.path);
-        if item.is_dir && !href.ends_with('/') {
-            href.push('/');
-        }
+        let href = href(&self.base, &item.path, item.is_dir);
         dav::response(out, &href, &self.ask, &props(&self.st, &self.user, item));
     }
 }
@@ -379,7 +578,7 @@ fn props(st: &AppState, user: &str, i: &Item) -> Vec<Prop> {
         (OC, "id", id.into()),
         (OC, "fileid", i.id.into()),
         (OC, "permissions", permissions(i).into()),
-        (OC, "favorite", 0.into()),
+        (OC, "favorite", i64::from(i.favorite).into()),
         (OC, "comments-unread", 0.into()),
         (OC, "owner-id", user.into()),
         (OC, "owner-display-name", user.into()),
@@ -400,10 +599,16 @@ fn props(st: &AppState, user: &str, i: &Item) -> Vec<Prop> {
         ]);
     } else {
         let preview = preview::has_preview(&i.name, i.size);
+        let kind = media_type(&i.name);
+        if kind.starts_with("image/") || kind.starts_with("video/") {
+            // (The best known: uploads keep the date the photo was taken.)
+            let taken = i.mtime.timestamp().into();
+            p.push((NC, "metadata-photos-original_date_time", taken));
+        }
         p.extend([
             (DAV, "resourcetype", "".into()),
             (DAV, "getcontentlength", i.size.into()),
-            (DAV, "getcontenttype", media_type(&i.name).into()),
+            (DAV, "getcontenttype", kind.into()),
             (OC, "size", i.size.into()),
             (NC, "has-preview", preview.to_string().into()),
         ]);
@@ -426,15 +631,20 @@ fn permissions(i: &Item) -> &'static str {
     }
 }
 
+pub(super) const RAW: [&str; 12] = [
+    "arw", "cr2", "cr3", "dng", "nef", "nrw", "orf", "pef", "raf", "raw", "rw2", "srw",
+];
+
 /// A file's type by its name, for the apps to pick an icon and a viewer by
 /// (what is served is decided from the content, see `safe`).
-fn media_type(name: &str) -> String {
+pub(super) fn media_type(name: &str) -> String {
     let ext = name.rsplit_once('.').map_or("", |(_, e)| e);
-    const RAW: [&str; 12] = [
-        "arw", "cr2", "cr3", "dng", "nef", "nrw", "orf", "pef", "raf", "raw", "rw2", "srw",
-    ];
     if RAW.iter().any(|r| r.eq_ignore_ascii_case(ext)) {
         return "image/x-dcraw".into();
+    }
+    // (TypeScript, far more often than a recording: not for the media tab.)
+    if ext.eq_ignore_ascii_case("ts") {
+        return "text/plain".into();
     }
     mime_guess::from_path(name)
         .first_or_octet_stream()
@@ -454,6 +664,8 @@ mod tests {
             ("a.mov", "video/quicktime"),
             ("a.CR3", "image/x-dcraw"),
             ("a.md", "text/markdown"),
+            ("a.ts", "text/plain"),
+            ("a.mts", "video/vnd.dlna.mpeg-tts"),
             ("a", "application/octet-stream"),
         ] {
             assert_eq!(media_type(name), t, "{name}");
