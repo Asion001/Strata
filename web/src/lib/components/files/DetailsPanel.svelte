@@ -94,7 +94,7 @@
   <div class="flex items-start gap-3 border-b border-border p-4">
     <div class="grid size-12 shrink-0 place-items-center overflow-hidden rounded-lg bg-muted">
       {#if isImage(entry.name) && !entry.is_dir}
-        <img src={thumbUrl(path, entry.etag, 96)} alt="" class="size-full object-cover" />
+        <img src={thumbUrl(path, entry.etag)} alt="" class="size-full object-cover" />
       {:else}
         <FileIcon {entry} class="size-6" />
       {/if}

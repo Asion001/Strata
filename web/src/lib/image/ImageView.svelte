@@ -5,8 +5,11 @@
   // zoomed; a horizontal swipe at fit size moves to the next or previous.
   import { clamp, fit, toggle, zoomAt, MAX, MIN, type View } from './zoom';
 
+  import { needsOriginal } from './source';
+
   let {
     src,
+    original = null,
     thumb = null,
     name,
     view = $bindable(fit),
@@ -15,6 +18,8 @@
   }: {
     /** The full image (or, for a format the browser can't show, a large thumbnail). */
     src: string;
+    /** The original, fetched once zoomed past `src`'s resolution. */
+    original?: string | null;
     /** The small thumbnail shown until `src` has loaded. */
     thumb?: string | null;
     name: string;
@@ -165,6 +170,18 @@
     };
   }
 
+  // Zoomed in past the preview's pixels: fetch the original and lay it over
+  // the preview once decoded (same proportions, same box). Once asked for,
+  // it stays.
+  let wantOriginal = $state(false);
+  let originalLoaded = $state(false);
+  $effect(() => {
+    if (!original || wantOriginal || !loaded || !natural || !stage) return;
+    const s = view.s;
+    void stageW;
+    if (needsOriginal(shown().w, s, window.devicePixelRatio || 1, natural.w)) wantOriginal = true;
+  });
+
   function full(e: Event) {
     const img = e.currentTarget as HTMLImageElement;
     natural = { w: img.naturalWidth, h: img.naturalHeight };
@@ -185,6 +202,10 @@
     {#if !failed}
       <img class="full" class:shown={loaded} {src} alt={name} draggable="false" decoding="async"
         data-testid="viewer-image" onload={full} onerror={() => (failed = true)} />
+    {/if}
+    {#if original && wantOriginal}
+      <img class="full" class:shown={originalLoaded} src={original} alt="" draggable="false" decoding="async"
+        data-testid="viewer-original" onload={() => (originalLoaded = true)} />
     {/if}
   </div>
   {#if failed}
