@@ -68,8 +68,7 @@ pub async fn put(
     let new = Arrival {
         volume: m.volume_id,
         content,
-        mtime,
-        make_parent,
+        how: vfs::How { mtime, make_parent },
     };
     let (mode, replacing) = match when {
         // (`There` is the version it was by now.)
@@ -126,14 +125,19 @@ pub async fn delete(
         return Err(ApiError::Forbidden);
     }
     let node = vfs::stat(st, &m, &rel).await?;
-    let mut only = None;
-    if !node.is_dir {
-        let when = Precondition::of(headers)?;
-        when.check(Some(&node))?;
-        if let Precondition::Version(v) = when {
-            only = Some(v);
+    let when = Precondition::of(headers)?;
+    let only = match when {
+        // (A folder's ETag covers all below it, which can't be held still
+        // while it goes.)
+        Precondition::Version(_) if node.is_dir => {
+            return Err(ApiError::PreconditionFailed(None));
         }
-    }
+        Precondition::Version(v) => Some(v),
+        when => {
+            when.check(Some(&node))?;
+            None
+        }
+    };
     vfs::ensure_writable(st, &m).await?;
     conflicts::check_not_busy_inside(st, u.id, path).await?;
     let (user, at, state) = (u.id, path.to_string(), st.clone());

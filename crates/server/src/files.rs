@@ -601,7 +601,8 @@ pub async fn put_content(
     };
     let input: vfs::ByteStream = Box::pin(futures::stream::once(async move { Ok(body) }));
     // The version comes from inside the write's lock: never a later one.
-    let (_, node) = vfs::write_stream_if(&st, &m, &rel, input, None, &expect).await?;
+    let (_, node) =
+        vfs::write_stream_if(&st, &m, &rel, input, vfs::How::dated(None), &expect).await?;
     let etag = vfs::etag_for(&node);
     let mut resp = Json(json!({
         "path": path, "size": node.size, "mtime": node.mtime, "etag": etag,

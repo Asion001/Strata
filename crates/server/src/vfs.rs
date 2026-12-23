@@ -182,13 +182,17 @@ pub async fn known_writable(
     Ok(l.into_iter().collect())
 }
 
+fn no_parent() -> ApiError {
+    conflict("the folder it goes in does not exist")
+}
+
 /// The folder `path` goes in must be there (409).
 pub async fn check_parent(st: &AppState, user_id: i64, path: &str) -> ApiResult<()> {
     let (parent, _) = paths::split(path).unwrap_or_default();
     let (m, rel) = mounts::resolve(st, user_id, parent).await?;
     match stat(st, &m, &rel).await {
         Ok(n) if n.is_dir => Ok(()),
-        Ok(_) | Err(ApiError::NotFound) => Err(conflict("the folder it goes in does not exist")),
+        Ok(_) | Err(ApiError::NotFound) => Err(no_parent()),
         Err(e) => Err(e),
     }
 }
@@ -1061,6 +1065,25 @@ pub enum Expect {
     Absent,
 }
 
+/// How a new version of a file is written.
+#[derive(Debug, Clone, Copy)]
+pub struct How {
+    /// The file's own date; the time of the write if none.
+    pub mtime: Option<DateTime<Utc>>,
+    /// Make the folder it goes in if it isn't there. Without, that is a 409
+    /// (checked under the volume lock: one just deleted doesn't come back).
+    pub make_parent: bool,
+}
+
+impl How {
+    pub fn dated(mtime: Option<DateTime<Utc>>) -> Self {
+        Self {
+            mtime,
+            make_parent: true,
+        }
+    }
+}
+
 /// Check a precondition against the current state (call under the volume
 /// lock, so nothing can change between the check and the write). Metadata
 /// only; raw saves also compare content (`verify_raw_base`).
@@ -1297,7 +1320,7 @@ pub async fn put_hashed_file(
     mtime: Option<DateTime<Utc>>,
 ) -> ApiResult<bool> {
     Ok(
-        put_hashed_file_if(st, m, rel, chunks, sizes, mtime, &Expect::Any)
+        put_hashed_file_if(st, m, rel, chunks, sizes, How::dated(mtime), &Expect::Any)
             .await?
             .0,
     )
@@ -1337,7 +1360,7 @@ pub async fn put_hashed_file_if(
     rel: &str,
     chunks: &[Hash],
     sizes: &[i64],
-    mtime: Option<DateTime<Utc>>,
+    how: How,
     expect: &Expect,
 ) -> ApiResult<(bool, Node)> {
     ensure_writable(st, m).await?;
@@ -1349,10 +1372,20 @@ pub async fn put_hashed_file_if(
     // Saving over an existing file needs no parent folders: if the file is
     // still there, so is its folder. Only plain writes and creations make
     // missing parents, and never for a write that is going to be refused.
-    if !parent.is_empty() && !matches!(expect, Expect::Etag { .. } | Expect::Version(_)) {
+    if how.make_parent
+        && !parent.is_empty()
+        && !matches!(expect, Expect::Etag { .. } | Expect::Version(_))
+    {
         mkdir_in(st, m, parent).await?;
     }
     let lock = lock_volume(st, m.volume_id).await?;
+    if !how.make_parent
+        && !get_node(st, m.volume_id, parent)
+            .await?
+            .is_some_and(|n| n.is_dir)
+    {
+        return Err(no_parent());
+    }
     if *expect != Expect::Any {
         check_expect(expect, get_node(st, m.volume_id, rel).await?.as_ref())?;
     }
@@ -1360,7 +1393,7 @@ pub async fn put_hashed_file_if(
     check_chunks_stored(st, m.volume_id, chunks, sizes).await?;
     let content = manifest_hash(chunks);
     let size: i64 = sizes.iter().sum();
-    let mtime = mtime.unwrap_or_else(Utc::now);
+    let mtime = how.mtime.unwrap_or_else(Utc::now);
     let etag = content.hex()[..32].to_string();
     let inserted: Option<bool> = sqlx::query_scalar(
         "INSERT INTO nodes (volume_id, parent, name, is_dir, size, mtime, etag, content_hash, chunks, chunk_sizes)
@@ -1459,10 +1492,13 @@ pub async fn write_stream(
     m: &Mount,
     rel: &str,
     input: ByteStream,
+    mtime: Option<DateTime<Utc>>,
 ) -> ApiResult<Hash> {
-    Ok(write_stream_if(st, m, rel, input, None, &Expect::Any)
-        .await?
-        .0)
+    Ok(
+        write_stream_if(st, m, rel, input, How::dated(mtime), &Expect::Any)
+            .await?
+            .0,
+    )
 }
 
 /// `write_stream` with a precondition. Hashed: checked under the volume lock
@@ -1473,14 +1509,14 @@ pub async fn write_stream(
 /// the version written, taken under the lock (so it is never someone
 /// else's later version).
 ///
-/// `mtime` is the file's own date; storage that can't be told one (S3) has
-/// the time of the write instead.
+/// Storage that can't be told a file's own date (S3) has the time of the
+/// write instead.
 pub async fn write_stream_if(
     st: &AppState,
     m: &Mount,
     rel: &str,
     mut input: ByteStream,
-    mtime: Option<DateTime<Utc>>,
+    how: How,
     expect: &Expect,
 ) -> ApiResult<(Hash, Node)> {
     ensure_writable(st, m).await?;
@@ -1495,7 +1531,7 @@ pub async fn write_stream_if(
     }
     if m.is_hashed() {
         let s = store_stream(st, m, input).await?;
-        let (_, node) = put_hashed_file_if(st, m, rel, &s.hashes, &s.sizes, mtime, expect).await?;
+        let (_, node) = put_hashed_file_if(st, m, rel, &s.hashes, &s.sizes, how, expect).await?;
         Ok((s.whole, node))
     } else {
         let mut whole = blake3::Hasher::new();
@@ -1506,12 +1542,21 @@ pub async fn write_stream_if(
         // until the atomic close: a refused save writes nothing at all (no
         // temp files on backends that can't abort, no parent folders).
         // Plain writes (uploads, copies) lock only around the final close.
-        let early = if *expect != Expect::Any {
+        // (So is a write into a folder that must be there.)
+        let early = if *expect != Expect::Any || !how.make_parent {
             // Metadata checks run before the lock; the (up to 5 MB) content
             // comparison against the base runs once, under the lock.
             let verified = verify_raw_base(st, m, rel, expect).await?;
             let l = lock_overlapping_raw(st, m).await?;
             recheck_raw_base(st, m, rel, expect, &verified).await?;
+            if !how.make_parent {
+                let (parent, _) = paths::split(rel).unwrap_or_default();
+                match stat(st, m, parent).await {
+                    Ok(n) if n.is_dir => {}
+                    Ok(_) | Err(ApiError::NotFound) => return Err(no_parent()),
+                    Err(e) => return Err(e),
+                }
+            }
             Some(l)
         } else {
             None
@@ -1553,11 +1598,21 @@ pub async fn write_stream_if(
             let _ = w.abort().await;
             return Err(e);
         }
+        let old = match how.mtime {
+            Some(_) => stat(st, m, rel).await.ok(),
+            None => None,
+        };
         w.close().await?;
-        if let Some(t) = mtime {
+        if let Some(t) = how.mtime {
             set_raw_mtime(st, m, rel, t).await;
         }
-        let node = stat(st, m, rel).await?;
+        let mut node = stat(st, m, rel).await?;
+        // Storage too coarse for the date to tell the two apart: the time of
+        // the write does.
+        if old.is_some_and(|o| version(&o) == version(&node)) {
+            set_raw_mtime(st, m, rel, Utc::now()).await;
+            node = stat(st, m, rel).await?;
+        }
         let created = cache_node(st, m, rel, &node).await?;
         journal::record_volume(
             st,
@@ -1580,13 +1635,19 @@ async fn set_raw_mtime(st: &AppState, m: &Mount, rel: &str, t: DateTime<Utc>) {
     if m.connection_kind != "local" {
         return;
     }
-    // A whole second gets a random fraction too small to show: with none, a
-    // later change could go unnoticed (see `is_coarse`).
-    let t = if t.timestamp_subsec_nanos() == 0 {
-        t + chrono::Duration::nanoseconds(i64::from(rand::random::<u32>() % 999_999 + 1))
-    } else {
-        t
+    // Whole milliseconds and a random rest too small to show, or another
+    // file of this size and date would have this one's version.
+    let ms = t.timestamp_millis();
+    let rest = i64::from(rand::random::<u32>() % 999_999 + 1);
+    // (Not a date the version can't hold: before 1970 or after 2262.)
+    let Some(ns) = ms
+        .checked_mul(1_000_000)
+        .and_then(|n| n.checked_add(rest))
+        .filter(|n| *n > 0)
+    else {
+        return;
     };
+    let t = DateTime::from_timestamp_nanos(ns);
     let set = async {
         let root = crate::trash::local_root(st, m.connection_id).await?;
         let path = root.join(backend_path(m, rel, false));
@@ -2067,7 +2128,8 @@ async fn move_within(
     lock.release().await
 }
 
-/// Copy a file or folder tree between (or within) volumes, verifying every file.
+/// Copy a file or folder tree between (or within) volumes, verifying every
+/// file. Files keep their dates.
 pub async fn copy_tree(
     st: &AppState,
     sm: &Mount,
@@ -2079,7 +2141,7 @@ pub async fn copy_tree(
     if !is_dir {
         let node = stat(st, sm, srel).await?;
         let input = read_stream(st, sm, srel, &node, 0, node.size as u64).await?;
-        let src_hash = write_stream(st, dm, drel, input).await?;
+        let src_hash = write_stream(st, dm, drel, input, Some(node.mtime)).await?;
         let dst_hash = content_digest(st, dm, drel).await?;
         if src_hash != dst_hash {
             let _ = delete_in(st, dm, drel).await;
@@ -2150,7 +2212,7 @@ pub async fn copy_path(st: &AppState, user_id: i64, from: &str, to: &str) -> Api
             &drel,
             &chunks,
             &node.chunk_sizes.unwrap_or_default(),
-            None,
+            Some(node.mtime),
         )
         .await?;
         return Ok(());

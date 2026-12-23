@@ -345,9 +345,7 @@ pub struct Arrival {
     /// The volume it was received for.
     pub volume: i64,
     pub content: Content,
-    pub mtime: Option<DateTime<Utc>>,
-    /// Make the folder it goes in if it isn't there (else 409).
-    pub make_parent: bool,
+    pub how: vfs::How,
 }
 
 /// Where an arrival landed, and what was written.
@@ -382,20 +380,16 @@ pub async fn save(
                 None if in_place => vfs::Expect::Any,
                 None => vfs::Expect::Absent,
             };
-            // (Now that the name is claimed: the folder can't be moved away.)
-            if !new.make_parent {
-                vfs::check_parent(st, uid, &at).await?;
-            }
             let (m, rel) = mounts::resolve(st, uid, &at).await?;
             if m.volume_id != new.volume {
                 return Err(conflict(
                     "the destination folder changed; restart the upload",
                 ));
             }
-            let mtime = new.mtime;
+            let how = new.how;
             let written = match &new.content {
                 Content::Blobs(hashes, sizes) => {
-                    vfs::put_hashed_file_if(st, &m, &rel, hashes, sizes, mtime, &expect)
+                    vfs::put_hashed_file_if(st, &m, &rel, hashes, sizes, how, &expect)
                         .await
                         .map(|(_, node)| node)
                 }
@@ -404,7 +398,7 @@ pub async fn save(
                         .then(tokio::fs::File::open)
                         .map_ok(|f| tokio_util::io::ReaderStream::with_capacity(f, 256 * 1024))
                         .try_flatten();
-                    vfs::write_stream_if(st, &m, &rel, Box::pin(parts), mtime, &expect)
+                    vfs::write_stream_if(st, &m, &rel, Box::pin(parts), how, &expect)
                         .await
                         .map(|(_, node)| node)
                 }
@@ -466,8 +460,7 @@ async fn commit_detached(
     let new = Arrival {
         volume: up.volume_id,
         content,
-        mtime: up.mtime,
-        make_parent: true,
+        how: vfs::How::dated(up.mtime),
     };
     let path = save(&st, uid, &up.path, mode, new, None).await?.path;
     // (Saved: whatever fails from here, the answer says so, and is kept.)

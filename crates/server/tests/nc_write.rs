@@ -287,6 +287,9 @@ async fn folders() {
         }
         assert_eq!(p.go("MKCOL", &format!("{dir}/no/x"), &[]).await, 409);
 
+        // Its ETag is of all that is in it.
+        let etag = p.etag(&format!("/{new}")).await;
+        assert_eq!(p.go("DELETE", &new, &[("if-match", &etag)]).await, 412);
         assert_eq!(p.go("DELETE", &new, &[]).await, 204);
         assert_eq!(p.go("DELETE", &new, &[]).await, 404);
     }
@@ -342,6 +345,68 @@ async fn moves_and_copies() {
         assert_eq!(t.names(&at(b, "2")).await, ["f"]);
     }
     assert_eq!(staged(&t), 0);
+
+    // Photos keep their date wherever they go.
+    p.put("h/1.jpg", b"x", &[("x-oc-mtime", "1500000000")])
+        .await;
+    p.to("COPY", "h/1.jpg", "h/2.jpg", "F").await;
+    p.to("MOVE", "h/2.jpg", "r/3.jpg", "F").await;
+    p.to("COPY", "r/3.jpg", "r/4.jpg", "F").await;
+    p.to("MOVE", "r/4.jpg", "h/5.jpg", "F").await;
+    for path in ["/h/1.jpg", "/r/3.jpg", "/h/5.jpg"] {
+        let one = p.propfind(path, "0").await;
+        let at = one[0].get(DAV, "getlastmodified");
+        assert_eq!(at, "Fri, 14 Jul 2017 02:40:00 GMT", "{path}");
+    }
+}
+
+/// Dates a web upload may name: each version is told apart, and none makes
+/// the file unreadable.
+#[tokio::test]
+async fn dates_on_raw_storage() {
+    let Some(t) = app().await else { return };
+    both(&t).await;
+    let (m, rel) = strata_server::mounts::resolve(&t.st, 1, "r/f")
+        .await
+        .unwrap();
+    let mut seen = std::collections::HashSet::new();
+    for date in [
+        "2017-07-14T02:40:00.123Z",
+        "2017-07-14T02:40:00.123Z",
+        "1901-01-01T00:00:00Z",
+        "9000-01-01T00:00:00Z",
+        "+12000-01-01T00:00:00Z",
+    ] {
+        let date: chrono::DateTime<chrono::Utc> = date.parse().unwrap();
+        let data: vfs::ByteStream =
+            Box::pin(futures::stream::iter([Ok(Bytes::from_static(b"same"))]));
+        let how = vfs::How::dated(Some(date));
+        let (_, n) = vfs::write_stream_if(&t.st, &m, &rel, data, how, &vfs::Expect::Any)
+            .await
+            .unwrap();
+        assert!(seen.insert(vfs::version(&n)), "{date}");
+        let known = date.timestamp() == n.mtime.timestamp();
+        assert_eq!(known, date.to_rfc3339().starts_with("2017"), "{date}");
+        assert_eq!(t.download("r/f").await, b"same");
+    }
+    // The folder must be there, checked where it counts.
+    for path in ["r/no/f", "h/no/f"] {
+        let (m, rel) = strata_server::mounts::resolve(&t.st, 1, path)
+            .await
+            .unwrap();
+        let how = vfs::How {
+            mtime: None,
+            make_parent: false,
+        };
+        let data: vfs::ByteStream = Box::pin(futures::stream::iter([Ok(Bytes::from_static(b"x"))]));
+        let r = vfs::write_stream_if(&t.st, &m, &rel, data, how, &vfs::Expect::Any).await;
+        assert!(matches!(r, Err(ApiError::Conflict(_))));
+        assert!(
+            !t.names(path.split('/').next().unwrap())
+                .await
+                .contains(&"no".into())
+        );
+    }
 }
 
 #[tokio::test]
