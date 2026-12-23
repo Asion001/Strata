@@ -9,6 +9,7 @@
 | `upload_protocol` | Random sequences of upload create, status, chunk put and commit, through the real router against Postgres, on a hashed and a raw volume. No 5xx, a chunk is never taken under another hash, and a committed file is exactly its declared chunks. |
 | `token_decode` | Share tokens and change-feed cursors: no panic, malformed input refused, decoded cursors round-trip. |
 | `content_disposition` | The `Content-Disposition` header for any file name: no CR, LF or NUL, and nothing in the quoted name can end it early. |
+| `dav_request` | The phone apps' XML requests: any body is parsed or refused, and every property asked for by name is in the answer, which is valid XML. |
 
 Run one (nightly Rust; `upload_protocol` also needs `STRATA_TEST_DATABASE_URL`, a Postgres it may create a database in):
 

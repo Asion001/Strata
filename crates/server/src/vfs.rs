@@ -26,6 +26,9 @@ pub type ByteStream = Pin<Box<dyn Stream<Item = io::Result<Bytes>> + Send>>;
 
 #[derive(Clone, Debug, Serialize, sqlx::FromRow, utoipa::ToSchema)]
 pub struct Entry {
+    /// Its row's id (None: a mount point).
+    #[serde(skip)]
+    pub id: Option<i64>,
     pub name: String,
     pub is_dir: bool,
     pub size: i64,
@@ -268,15 +271,15 @@ pub async fn list(st: &AppState, user_id: i64, path: &str) -> ApiResult<(Mount, 
         maybe_scan(st, &m, &rel).await?;
     }
     let entries: Vec<Entry> = sqlx::query_as(
-        "SELECT n.name, n.is_dir, n.size, n.mtime, n.etag, NULL::bigint AS mount_id, FALSE AS offline
+        "SELECT n.id, n.name, n.is_dir, n.size, n.mtime, n.etag, NULL::bigint AS mount_id, FALSE AS offline
          FROM nodes n
          WHERE n.volume_id = $1 AND n.parent = $2 AND n.name !~ $5
            AND NOT EXISTS (SELECT 1 FROM mounts x WHERE x.owner_id = $3 AND x.parent_path = $4 AND x.name = n.name)
          UNION ALL
-         SELECT x.name, TRUE, 0, x.created_at, NULL, x.id, c.health = 'offline'
+         SELECT NULL, x.name, TRUE, 0, x.created_at, NULL, x.id, c.health = 'offline'
          FROM mounts x JOIN volumes v ON v.id = x.volume_id JOIN connections c ON c.id = v.connection_id
          WHERE x.owner_id = $3 AND x.parent_path = $4 AND x.name !~ $5
-         ORDER BY 2 DESC, 1",
+         ORDER BY 3 DESC, 2",
     )
     .bind(m.volume_id)
     .bind(&rel)
@@ -301,6 +304,16 @@ pub async fn list(st: &AppState, user_id: i64, path: &str) -> ApiResult<(Mount, 
 /// scanned before is answered from the cache while it is rescanned in the
 /// background (see `Config::raw_background_rescan`).
 pub async fn maybe_scan(st: &AppState, m: &Mount, rel: &str) -> ApiResult<()> {
+    scan_if_stale(st, m, rel, st.cfg.raw_background_rescan).await
+}
+
+/// `maybe_scan`, always waiting for the rescan: for clients that aren't told
+/// (over the change feed) once one in the background is done.
+pub async fn scan_now_if_stale(st: &AppState, m: &Mount, rel: &str) -> ApiResult<()> {
+    scan_if_stale(st, m, rel, false).await
+}
+
+async fn scan_if_stale(st: &AppState, m: &Mount, rel: &str, background: bool) -> ApiResult<()> {
     // None: never scanned; Some(fresh).
     let fresh: Option<bool> = sqlx::query_scalar(
         "SELECT scanned_at > now() - make_interval(secs => $3)
@@ -313,7 +326,7 @@ pub async fn maybe_scan(st: &AppState, m: &Mount, rel: &str) -> ApiResult<()> {
     .await?;
     match fresh {
         Some(true) => {}
-        Some(false) if st.cfg.raw_background_rescan => rescan_in_background(st, m, rel),
+        Some(false) if background => rescan_in_background(st, m, rel),
         _ => {
             scan_dir_inner(st, m, rel, true).await?;
         }
@@ -970,10 +983,19 @@ pub async fn touch_blobs(
 /// the BLAKE3 of the bytes they were based on, and the server compares it
 /// with the file's content under the lock (`Expect::Etag::base`).
 pub fn version(node: &Node) -> String {
-    match (&node.chunks, &node.etag) {
-        (Some(_), Some(e)) => e.clone(),
+    version_of(node.chunks.is_some(), node.size, node.etag.as_deref())
+}
+
+/// The same for a file in a listing.
+pub fn entry_version(m: &Mount, e: &Entry) -> String {
+    version_of(m.is_hashed(), e.size, e.etag.as_deref())
+}
+
+fn version_of(hashed: bool, size: i64, etag: Option<&str>) -> String {
+    match etag {
+        Some(e) if hashed => e.into(),
         _ => {
-            let s = format!("{}|{}", node.size, node.etag.as_deref().unwrap_or(""));
+            let s = format!("{size}|{}", etag.unwrap_or(""));
             blake3::hash(s.as_bytes()).to_hex()[..32].to_string()
         }
     }
