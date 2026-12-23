@@ -187,3 +187,14 @@ async fn a_failing_stat_is_an_error_not_a_missing_blob() {
     assert!(r.is_err(), "got {r:?}");
     assert!(store.exists(&h).await.unwrap());
 }
+
+#[test]
+fn hashes_as_text_and_bytes() {
+    let h = Hash::of(b"");
+    let hex = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262";
+    assert_eq!(h.hex(), hex);
+    assert_eq!(h.to_string(), hex);
+    assert_eq!(hex.parse::<Hash>().unwrap(), h);
+    assert_eq!(Hash::from_slice(&h.0), Some(h));
+    assert_eq!(Hash::from_slice(&h.0[1..]), None);
+}
