@@ -238,13 +238,53 @@ it("restores a big file the storage can't check only when told to", async () => 
   expect(vi.mocked(confirmDialog).mock.calls[1][0].title).toBe(
     "Restore without checking?",
   );
-  expect(matches).toEqual(['"now"']);
+  // (By version once more first: refused here too.)
+  expect(matches).toEqual(['"now"', '"now"']);
   sure = true;
   btn(items()[1], "Restore this version").click();
   await vi.waitFor(() =>
     expect(toasts.list.at(-1)?.text).toBe("Version restored."),
   );
-  expect(matches).toEqual(['"now"', '"now"', undefined]);
+  expect(matches).toEqual(['"now"', '"now"', '"now"', '"now"', undefined]);
+});
+
+it("restores a big file by version where the storage can tell", async () => {
+  await show();
+  content = new Uint8Array(5 * 1024 * 1024 + 1);
+  etagNow = '"newer"';
+  // (Asked once: the file changed since the list loaded.)
+  btn(items()[1], "Restore this version").click();
+  await vi.waitFor(() =>
+    expect(toasts.list.at(-1)?.text).toBe("Version restored."),
+  );
+  expect(matches).toEqual(['"now"', '"newer"']);
+  expect(hashes).toEqual([undefined, undefined]);
+});
+
+it("doesn't restore when the file keeps changing or can't be read", async () => {
+  await show();
+  stale = true;
+  vi.stubGlobal(
+    "fetch",
+    async () =>
+      new Response("x", {
+        headers: { etag: '"other"', "content-length": "1" },
+      }),
+  );
+  btn(items()[1], "Restore this version").click();
+  await vi.waitFor(() =>
+    expect(toasts.list.at(-1)?.text).toBe(
+      "the file keeps changing; look at it and try again",
+    ),
+  );
+  vi.stubGlobal("fetch", async () => new Response("no", { status: 409 }));
+  btn(items()[1], "Restore this version").click();
+  await vi.waitFor(() =>
+    expect(toasts.list.at(-1)?.text).toBe(
+      "couldn’t read the file to compare it; try again",
+    ),
+  );
+  expect(matches).toEqual(['"now"', '"now"']);
 });
 
 it("deletes after asking", async () => {

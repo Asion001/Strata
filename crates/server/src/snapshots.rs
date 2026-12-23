@@ -288,10 +288,14 @@ fn set_key(dir: &Path) -> String {
     blake3::hash(dir.as_os_str().as_encoded_bytes()).to_hex()[..12].to_string()
 }
 
-/// When a snapshot was taken: its folder's creation time where the
-/// filesystem keeps one (a btrfs subvolume's otime), else its date.
+/// When a snapshot was taken, at the earliest: the later of its folder's
+/// creation time and its date. (A snapshot's root can carry the times of
+/// the folder it copies; neither is ever after the snapshot was taken.)
 fn made_at(md: &std::fs::Metadata) -> Option<std::time::SystemTime> {
-    md.created().or_else(|_| md.modified()).ok()
+    match (md.created().ok(), md.modified().ok()) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 /// A folder itself, not a link to one.
@@ -459,8 +463,9 @@ async fn s3_versions(st: &AppState, m: &Mount, rel: &str) -> ApiResult<Option<Ve
     let mut out = Vec::new();
     let mut versioned = false;
     let (mut seen, mut others) = (0, 0);
-    // When each version of the key was written, delete markers included.
-    let mut written = Vec::new();
+    // When the next newer version of the key (a delete included) was
+    // written: the listing gives a key's versions newest first.
+    let mut newer: Option<DateTime<Utc>> = None;
     while let Some(e) = l.next().await {
         let e = e?;
         // The listing is by prefix (`a.txt` also finds `a.txt.bak`), in key
@@ -483,19 +488,15 @@ async fn s3_versions(st: &AppState, m: &Mount, rel: &str) -> ApiResult<Option<Ve
         if version != "null" {
             versioned = true;
         }
-        written.push(vfs::meta_mtime(md));
+        let replaced = newer;
+        newer = Some(vfs::meta_mtime(md));
         // (`null` is what the key held before versioning was turned on.)
         if md.is_deleted() || md.is_current() == Some(true) {
             continue;
         }
-        out.push(object_version(&key, version, md));
-    }
-    // A version was replaced when the next newer one (or a delete) was
-    // written.
-    written.sort_unstable();
-    for v in &mut out {
-        let next = written.partition_point(|t| *t <= v.mtime);
-        v.taken = written.get(next).copied().unwrap_or(v.mtime);
+        let mut v = object_version(&key, version, md);
+        v.taken = replaced.unwrap_or(v.mtime);
+        out.push(v);
     }
     Ok(versioned.then_some(out))
 }
@@ -541,7 +542,8 @@ async fn s3_version(
         Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Err(ApiError::NotFound),
         Err(e) => return Err(e.into()),
     };
-    if md.is_deleted() || md.is_dir() {
+    // (Not the object now: on a bucket without versioning, `null` is it.)
+    if md.is_deleted() || md.is_dir() || md.is_current() == Some(true) {
         return Err(ApiError::NotFound);
     }
     Ok(object_version(&key, version, &md))

@@ -26,13 +26,17 @@ fn set_mtime(path: &Path, secs: u64) {
     std::fs::File::open(path).unwrap().set_modified(t).unwrap();
 }
 
-/// A local connection `name` mounted raw at `at` (its folder inside it:
 /// The id of snapshot `name` in the snapshot folder `set`.
 fn sid(set: &Path, name: &str) -> String {
     let key = blake3::hash(set.canonicalize().unwrap().as_os_str().as_encoded_bytes()).to_hex();
     format!("snap:{}:{name}", &key[..12])
 }
 
+fn date(v: &Value) -> chrono::DateTime<chrono::FixedOffset> {
+    chrono::DateTime::parse_from_rfc3339(v.as_str().unwrap()).unwrap()
+}
+
+/// A local connection `name` mounted raw at `at` (its folder inside it:
 /// `base`). Returns the connection's folder.
 async fn raw_mount(t: &TestApp, name: &str, at: &str, base: &str) -> PathBuf {
     let dir = t.dir.path().join("local").join(name);
@@ -138,9 +142,8 @@ async fn snapshot_folders_list_serve_and_restore() {
     assert_eq!(list[0]["source"], "snapshot");
     assert_eq!(list[0]["label"], "day-2");
     assert_eq!(list[0]["size"], 13);
-    // Taken when the snapshot's folder was made (its creation time, where
-    // the filesystem keeps one; else its date).
-    assert!(list[0]["created_at"].as_str() >= list[1]["created_at"].as_str());
+    // Taken no earlier than its folder's date (or creation time, if later).
+    assert!(date(&list[0]["created_at"]).timestamp() >= 10_200, "{v}");
     assert_eq!(list[1]["mtime"], "1970-01-01T00:16:40Z");
 
     // Served like the file's own content: whole or a range.
@@ -437,11 +440,10 @@ async fn s3_object_versions() {
     let id = list[0]["id"].as_str().unwrap().to_string();
     assert_eq!(bytes_of(&t, "versioned/f.txt", &id, None).await.1, b"three");
     // Each says when it was replaced: by the next newer one.
-    assert!(list[0]["created_at"].as_str() >= list[1]["created_at"].as_str());
-    assert!(
-        list[0]["created_at"].as_str() > list[0]["mtime"].as_str(),
-        "{v}"
-    );
+    // (S3 dates are whole seconds: these uploads can share one.)
+    for v in list {
+        assert!(date(&v["created_at"]) >= date(&v["mtime"]), "{v}");
+    }
     // Not a version of this key, nor one at all.
     for id in [
         "s3:null",
@@ -474,8 +476,9 @@ async fn snapshots_above_a_mount_show_only_its_own_folder() {
     std::fs::create_dir_all(dir.join(".snapshots/s2")).unwrap();
     std::os::unix::fs::symlink("bob", dir.join(".snapshots/s2/alice")).unwrap();
     put(&dir.join(".snapshots/s2/bob/g.txt"), b"bob's g", 1000);
-    // A plain snapshot of a folder that has a `snapshot` folder of its own
-    // (and even an `info.xml`): read as it is, not as snapper's layout.
+    // A snapshot of a folder that has a `snapshot` folder of its own is read
+    // as it is, not as snapper's layout: in `.snapshots` without an
+    // `info.xml`, in `.zfs` even with one.
     put(&dir.join(".snapshots/s4/alice/g.txt"), b"g in s4", 900);
     put(
         &dir.join(".snapshots/s4/snapshot/alice/g.txt"),

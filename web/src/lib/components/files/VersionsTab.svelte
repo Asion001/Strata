@@ -51,14 +51,17 @@
     }
   }
 
-  /** BLAKE3 (hex) of what the file holds now, if it is still at `tag` and
-   * small enough for the server to compare (5 MB); else null. */
-  async function hashNow(tag: string): Promise<string | null> {
+  /** BLAKE3 (hex) of what the file holds now, if it is still at `tag`
+   * ('moved' if not) and small enough for the server to compare, 5 MB
+   * ('big' if not). */
+  async function hashNow(tag: string): Promise<string | 'moved' | 'big'> {
     const r = await fetch(`/api/files/content?path=${enc(path)}`, { headers: { 'x-strata': '1' }, credentials: 'same-origin' });
     const size = Number(r.headers.get('content-length') ?? Infinity);
-    if (!r.ok || r.headers.get('etag') !== tag || !(size <= 5 * 1024 * 1024)) {
+    const why = !r.ok ? null : r.headers.get('etag') !== tag ? 'moved' : !(size <= 5 * 1024 * 1024) ? 'big' : '';
+    if (why !== '') {
       r.body?.cancel().catch(() => {});
-      return null;
+      if (why === null) throw new ApiError(r.status, 'couldn’t read the file to compare it; try again');
+      return why;
     }
     const bytes = new Uint8Array(await r.arrayBuffer());
     const { createBLAKE3 } = await import('hash-wasm');
@@ -106,11 +109,19 @@
         const sure = (title: string, body: string) => confirmDialog({ title, body, confirm: 'Restore anyway', danger: true });
         if (now !== seen && !(await sure('The file changed', 'It changed since this list loaded. Restoring replaces what it holds now.'))) return;
         const hash = await hashNow(now);
-        if (hash) {
+        if (hash === 'moved') throw new ApiError(412, 'the file keeps changing; look at it and try again');
+        if (hash !== 'big') {
           await api('POST', url, undefined, { headers: { 'if-match': now, 'x-strata-base-hash': hash } });
         } else {
-          if (!(await sure('Restore without checking?', 'This storage can’t tell whether the file changes meanwhile, and it is too big to compare. Restoring replaces what it holds now.'))) return;
-          await api('POST', url);
+          // Too big to compare by content: by version where the storage
+          // can tell, else only if told to.
+          try {
+            await api('POST', url, undefined, { headers: { 'if-match': now } });
+          } catch (e) {
+            if (!(e instanceof ApiError && e.status === 412)) throw e;
+            if (!(await sure('Restore without checking?', 'This storage can’t tell whether the file changes meanwhile, and it is too big to compare. Restoring replaces what it holds now.'))) return;
+            await api('POST', url);
+          }
         }
       }
       toast('Version restored.', 'success');
