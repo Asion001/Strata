@@ -100,8 +100,12 @@ pub async fn capabilities(f: Format, headers: HeaderMap, auth: Auth) -> Response
         },
         "capabilities": {
             "core": { "pollinterval": 60, "webdav-root": "remote.php/webdav" },
+            "dav": { "chunking": "1.0" },
             "files": {
-                "bigfilechunking": false, "undelete": false, "versioning": false,
+                "bigfilechunking": true,
+                // (Reverse proxies often stop at 100 MB.)
+                "chunked_upload": { "max_size": 50 << 20, "max_parallel_count": 5 },
+                "undelete": false, "versioning": false,
                 "comments": false, "blacklisted_files": [],
             },
             "files_sharing": {
