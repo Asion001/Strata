@@ -121,20 +121,64 @@ impl VolumeLock {
     }
 }
 
-/// A raw local mount never exposes `.strata-tmp` folders (where atomic writes
-/// are staged), at any depth; no local connection or mount may point into
-/// one either. No raw mount exposes a `.strata-probe` folder (the health
-/// probes' folder, at any connection's root). The server's own state lives outside the
-/// storage base.
-pub fn is_reserved(m: &Mount, rel: &str) -> bool {
+/// No raw mount exposes a `.strata-probe` folder (the health probes'
+/// folder, at any connection's root), at any depth: another connection's
+/// root, with its probe folder, can lie inside this one. A raw local mount
+/// doesn't expose the folders where local connections stage atomic writes
+/// (`.strata-tmp`) and keep deleted items (`.strata-trash`), but only those
+/// right inside a local connection's folder (this one's, or one below it):
+/// the same name deeper down is someone's own folder and stays theirs. The
+/// server's own state lives outside the storage base.
+pub async fn is_reserved(st: &AppState, m: &Mount, rel: &str) -> ApiResult<bool> {
     if m.is_hashed() {
-        return false;
+        return Ok(false);
     }
-    let full = paths::join(&m.base_path, rel);
-    // The health probes' folder, on any backend and at any depth (another
-    // connection's root, with its marker, can be inside this one).
-    strata_storage::backend::has_probe_component(&full)
-        || (m.connection_kind == "local" && strata_storage::backend::has_reserved_component(&full))
+    reserved_in(
+        st,
+        m.connection_id,
+        &m.connection_kind,
+        &paths::join(&m.base_path, rel),
+    )
+    .await
+}
+
+/// `is_reserved` for a path inside connection `connection_id` (of kind
+/// `kind`), such as a mount's base folder.
+pub async fn reserved_in(
+    st: &AppState,
+    connection_id: i64,
+    kind: &str,
+    full: &str,
+) -> ApiResult<bool> {
+    if strata_storage::backend::has_probe_component(full) {
+        return Ok(true);
+    }
+    if kind != "local" || !strata_storage::backend::has_reserved_component(full) {
+        return Ok(false);
+    }
+    // The folders the reserved names are in, relative to this connection.
+    let parts: Vec<&str> = full.split('/').collect();
+    let holders: Vec<String> = (0..parts.len())
+        .filter(|&i| strata_storage::backend::is_reserved_name(parts[i]))
+        .map(|i| parts[..i].join("/"))
+        .collect();
+    if holders.iter().any(|h| h.is_empty()) {
+        return Ok(true);
+    }
+    // Below the root: only where another local connection has its folder.
+    // (Not cached: the names are rare, and connections change.)
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1 FROM connections c JOIN connections o
+             ON o.storage_id = c.storage_id AND o.kind = 'local'
+           WHERE c.id = $1 AND o.storage_folder IN (
+             SELECT CASE WHEN c.storage_folder = '' THEN h ELSE c.storage_folder || '/' || h END
+             FROM unnest($2::text[]) AS h))",
+    )
+    .bind(connection_id)
+    .bind(&holders)
+    .fetch_one(&st.db)
+    .await?)
 }
 
 pub async fn hashed_store(st: &AppState, m: &Mount) -> ApiResult<HashedStore> {
@@ -414,7 +458,9 @@ async fn scan_dir_inner(
             continue;
         }
         let name = e.name().trim_end_matches('/').to_string();
-        if paths::validate_name(&name).is_err() || is_reserved(m, &paths::join(rel, &name)) {
+        if paths::validate_name(&name).is_err()
+            || is_reserved(st, m, &paths::join(rel, &name)).await?
+        {
             continue;
         }
         let meta = e.metadata();

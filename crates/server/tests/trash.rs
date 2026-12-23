@@ -476,6 +476,65 @@ async fn trash_folder_is_reserved_for_local_connections_and_mounts() {
     assert_eq!(s, StatusCode::BAD_REQUEST);
 }
 
+/// Only the folders right inside a local connection's folder are reserved.
+/// The same names deeper down are someone's own folders (made before
+/// Strata, or by another program) and stay reachable, unless another local
+/// connection has its folder right above them.
+#[tokio::test]
+async fn only_reserved_folders_at_a_connection_root_are_hidden() {
+    let Some(t) = app().await else { return };
+    let outer = local_conn(&t, "Outer", "outer").await;
+    let disk = t.dir.path().join("local/outer");
+    std::fs::create_dir_all(disk.join("projects/.strata-trash")).unwrap();
+    std::fs::create_dir_all(disk.join("projects/.strata-tmp")).unwrap();
+    std::fs::write(disk.join("projects/.strata-trash/notes.txt"), b"mine").unwrap();
+    t.ok(
+        "POST",
+        "/api/mounts",
+        json!({"path": "O", "connection_id": outer, "mode": "raw"}),
+    )
+    .await;
+    let mut names = t.names("O/projects").await;
+    names.sort();
+    assert_eq!(names, [".strata-tmp", ".strata-trash"]);
+    assert_eq!(
+        t.download("O/projects/.strata-trash/notes.txt").await,
+        b"mine"
+    );
+    // A mount of one is fine too.
+    t.ok(
+        "POST",
+        "/api/mounts",
+        json!({"path": "P", "connection_id": outer, "base_path": "projects/.strata-trash", "mode": "raw"}),
+    )
+    .await;
+    assert_eq!(t.names("P").await, ["notes.txt"]);
+
+    // The connection's own trash stays hidden and out of reach.
+    let v = delete(&t, &["O/projects/.strata-trash/notes.txt"]).await;
+    assert_eq!(v["trashed"], 1);
+    assert!(disk.join(".strata-trash").is_dir());
+    assert!(!t.names("O").await.contains(&".strata-trash".to_string()));
+    let (s, _) = t.get("/api/files/list?path=O/.strata-trash").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // So is the trash of a local connection inside this one.
+    local_conn(&t, "Inner", "outer/inner").await;
+    std::fs::create_dir_all(disk.join("inner/.strata-trash/7")).unwrap();
+    std::fs::create_dir_all(disk.join("inner/keep")).unwrap();
+    assert_eq!(t.names("O/inner").await, ["keep"]);
+    let (s, _) = t.get("/api/files/list?path=O/inner/.strata-trash").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = t
+        .json(
+            "POST",
+            "/api/mounts",
+            json!({"path": "Q", "connection_id": outer, "base_path": "inner/.strata-trash", "mode": "raw"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
 #[tokio::test]
 async fn unreachable_trash_folder_is_never_read_as_empty() {
     let Some(t) = app().await else { return };
