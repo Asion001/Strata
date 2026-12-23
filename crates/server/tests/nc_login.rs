@@ -392,7 +392,7 @@ async fn status_and_ocs_answers() {
     let (s, b, _) = nc(&t, "GET", &format!("{caps}?format=json"), auth, "").await;
     assert_eq!(s, StatusCode::OK);
     let can = parse(&b)["ocs"]["data"]["capabilities"].clone();
-    assert_eq!(can["files"]["undelete"], false);
+    assert_eq!(can["files"]["undelete"], true);
     // Uploads in parts.
     assert_eq!(can["dav"]["chunking"], "1.0");
     assert_eq!(can["files"]["bigfilechunking"], true);
