@@ -106,7 +106,9 @@ async function content(req: Request): Promise<Response> {
 
 /** This user's stored copy of the requested file, as the route serves it. */
 async function offlineCopy(req: Request): Promise<Response | null> {
-  const user = await signedInHere();
+  // (A record that can't be read means no stored copy: the network's own
+  // answer or error stands.)
+  const user = await signedInHere().catch(() => null);
   const url = new URL(req.url);
   const path = url.searchParams.get('path');
   if (user === null || path === null) return null;
