@@ -293,6 +293,33 @@ CI against `web/bundle-baseline.json`).
   pdf.js's find controller. Print renders the pages to images and prints
   those.
 
+## Previews
+`crates/server/src/previews/` makes image previews in two tiers: **S** for
+grid and list tiles (short edge 320 px, long edge at most 960) and **M** for
+the viewer (fits 2048 px), WebP for the web app (JPEG for clients that need
+it), never upscaled, EXIF orientation applied.
+* **RAW files** (CR2, CR3, NEF, NRW, ARW, SRF, SR2, RAF, ORF, RW2, RWL, PEF,
+  DNG, SRW) are never decoded: `previews/raw.rs` finds the JPEG the camera
+  embedded (TIFF IFDs and SubIFDs, the RAF header, CR3's first track and PRVW
+  box, else a scan of the first 64 MB), accepts only baseline or progressive
+  JPEGs (never the lossless-JPEG sensor data), and reads only the one that
+  best fits the tier, through byte-range reads, so a remote mount sends a few
+  MB, not the whole file. The container's orientation is used when the JPEG
+  has none.
+* **Cache:** on local disk under `<data dir>/previews/`, keyed by content
+  where it has a reliable identity (the file hash in a hashed volume, a strong
+  backend ETag), so moves and renames keep previews; otherwise (our own
+  size-and-mtime tag) the path is in the key too. Pruned hourly,
+  least recently used first, under `STRATA_PREVIEW_CACHE_MB`.
+* **Bounded work:** at most `STRATA_PREVIEW_WORKERS` previews are made at
+  once, two requests for the same preview decode once, and an upload's S
+  preview is made in the background one at a time.
+* **HTTP caching:** the web app asks with `v=<the file's ETag>`; when that is
+  the current, reliable version, the answer is `immutable` for a year (a
+  changed file gets a new URL); otherwise `no-cache` with an ETag.
+`render` is the entry point for other front ends (the Nextcloud-compatible
+preview endpoint).
+
 ## Phone apps
 
 The official Nextcloud apps for iOS and Android connect through a files-only

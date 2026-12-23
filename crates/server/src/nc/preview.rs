@@ -1,8 +1,7 @@
 //! Previews for the apps: the web app's thumbnails, by file id or path.
 
 use axum::extract::{Path, Query, State};
-use axum::http::header::CACHE_CONTROL;
-use axum::http::{HeaderMap, HeaderValue};
+use axum::http::HeaderMap;
 use axum::response::Response;
 use serde::Deserialize;
 use strata_storage::paths;
@@ -10,12 +9,13 @@ use strata_storage::paths;
 use super::NcUser;
 use crate::error::{ApiError, ApiResult};
 use crate::mounts;
+use crate::previews::{self, Format, Tier};
 use crate::state::AppState;
-use crate::{thumbs, vfs};
+use crate::vfs;
 
 /// Whether `get` will have a preview for a file (its listing says so).
 pub fn has_preview(name: &str, size: i64) -> bool {
-    thumbs::is_thumbable(name) && size <= thumbs::MAX_SOURCE
+    previews::can_preview(name, size)
 }
 
 #[derive(Deserialize)]
@@ -62,17 +62,14 @@ async fn respond(
 ) -> ApiResult<Response> {
     let (m, rel) = mounts::resolve(st, user, path).await?;
     let node = vfs::stat(st, &m, &rel).await?;
-    match thumbs::thumbnail(st, &m, &rel, &node, size, headers).await {
+    // The web app's tiers (S for tiles, M above 512 px), as JPEG, which
+    // every app version shows. No `v`: the address stays the same when the
+    // file changes, unlike the web app's, so it is asked about each time.
+    let tier = Tier::from_query(None, Some(size))?;
+    match previews::respond(st, &m, &rel, &node, (tier, Format::Jpeg), None, headers).await {
         // (None for this file: the apps show an icon.)
         Err(ApiError::BadRequest(_)) => Err(ApiError::NotFound),
-        // (Asked about each time: the address stays the same when the file
-        // changes, unlike the web app's.)
-        Ok(mut resp) => {
-            resp.headers_mut()
-                .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
-            Ok(resp)
-        }
-        Err(e) => Err(e),
+        r => r,
     }
 }
 

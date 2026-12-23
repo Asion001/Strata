@@ -299,8 +299,9 @@ async fn previews() {
             assert_eq!(s, StatusCode::OK, "{uri}");
             assert_eq!(h["content-type"], "image/jpeg");
             assert_eq!(h["cache-control"], "private, no-cache");
+            // (The S tier, never upscaled: the image as it is.)
             let img = image::load_from_memory(&b).unwrap();
-            assert_eq!(img.width(), 100, "{uri}");
+            assert_eq!((img.width(), img.height()), (300, 200), "{uri}");
         }
         let txt = find(&l, "a.txt").get(OC, "fileid");
         let broken = find(&l, "broken.png").get(OC, "fileid");
