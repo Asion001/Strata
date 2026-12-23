@@ -564,6 +564,10 @@ async fn saved_before(
         Err(e) => return Err(e),
     }
     let mtime = write::mtime(headers);
+    // (Hashed, its date is saved with it: with another it is an older file.)
+    if m.is_hashed() && mtime.is_some_and(|t| t.timestamp() != node.mtime.timestamp()) {
+        return Ok(None);
+    }
     let node = vfs::note_written(st, &m, &rel, node, mtime).await?;
     Ok(Some(write::answer(st, u, path, &node, true, mtime).await))
 }

@@ -414,6 +414,29 @@ async fn over_a_damaged_file() {
     assert!(t.download("h/f").await == new);
 }
 
+/// The same content was there before, with another date.
+#[tokio::test]
+async fn over_the_same_content() {
+    let Some(t) = app().await else { return };
+    both(&t).await;
+    let p = Phone::new(&t).await;
+    for to in ["h/f", "r/f"] {
+        p.req("PUT", &format!("{F}{to}"), &[], "one").await;
+        p.up("MKCOL", "u", &[], b"").await;
+        p.up("PUT", "u/1", &[], b"one").await;
+        sqlx::query("UPDATE dav_uploads SET destination = $1")
+            .bind(to)
+            .execute(&t.st.db)
+            .await
+            .unwrap();
+        let (s, h) = p.save("u", to, &[("x-oc-mtime", "1500000000")]).await;
+        assert_eq!(s / 100, 2);
+        assert_eq!(h["x-oc-mtime"], "accepted");
+        let date = p.propfind(&format!("/{to}"), "0").await[0].get(DAV, "getlastmodified");
+        assert_eq!(date, "Fri, 14 Jul 2017 02:40:00 GMT");
+    }
+}
+
 /// Parts that can't be read are this server's fault, not the app's.
 #[tokio::test]
 async fn parts_lost_on_disk() {
