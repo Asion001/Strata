@@ -186,15 +186,22 @@ fn no_parent() -> ApiError {
     conflict("the folder it goes in does not exist")
 }
 
-/// The folder `path` goes in must be there (409).
-pub async fn check_parent(st: &AppState, user_id: i64, path: &str) -> ApiResult<()> {
-    let (parent, _) = paths::split(path).unwrap_or_default();
-    let (m, rel) = mounts::resolve(st, user_id, parent).await?;
-    match stat(st, &m, &rel).await {
+/// The folder `rel` of `m` goes in must be there (409).
+async fn parent_in(st: &AppState, m: &Mount, rel: &str) -> ApiResult<()> {
+    let (parent, _) = paths::split(rel).unwrap_or_default();
+    match stat(st, m, parent).await {
         Ok(n) if n.is_dir => Ok(()),
         Ok(_) | Err(ApiError::NotFound) => Err(no_parent()),
         Err(e) => Err(e),
     }
+}
+
+/// The folder `path` goes in must be there (409).
+pub async fn check_parent(st: &AppState, user_id: i64, path: &str) -> ApiResult<()> {
+    let (parent, _) = paths::split(path).unwrap_or_default();
+    let (m, rel) = mounts::resolve(st, user_id, parent).await?;
+    // (As the parent of anything in it.)
+    parent_in(st, &m, &paths::join(&rel, "_")).await
 }
 
 /// Can Strata write to this connection? False for read-only local folders.
@@ -763,6 +770,12 @@ async fn check_no_file_above(m: &Mount, op: &opendal::Operator, rel: &str) -> Ap
 }
 
 pub async fn mkdir_in(st: &AppState, m: &Mount, rel: &str) -> ApiResult<()> {
+    mkdir_if(st, m, rel, true).await
+}
+
+/// `mkdir_in`; without `make_parent`, the folder it goes in must be there
+/// (409, checked under the volume lock).
+pub async fn mkdir_if(st: &AppState, m: &Mount, rel: &str, make_parent: bool) -> ApiResult<()> {
     // Offline storage refuses even walking (read-only storage may be walked,
     // see below).
     st.ensure_online(m.connection_id)?;
@@ -775,6 +788,9 @@ pub async fn mkdir_in(st: &AppState, m: &Mount, rel: &str) -> ApiResult<()> {
         names.push(parts[i].to_string());
     }
     let lock = lock_volume(st, m.volume_id).await?;
+    if !make_parent {
+        parent_in(st, m, rel).await?;
+    }
     // Refuse before touching anything if a path component is a file.
     let files: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM nodes n JOIN unnest($2::text[], $3::text[]) AS a(parent, name)
@@ -1058,8 +1074,7 @@ pub enum Expect {
     /// `base` is given, with exactly this content (BLAKE3 of its bytes).
     Etag { etag: String, base: Option<Hash> },
     /// The file must exist with this ETag, which is all the client knows
-    /// (the phone apps). On raw storage that misses an outside change of the
-    /// same size within the storage's timestamp granularity.
+    /// (the phone apps). Never one that can miss a change (`is_coarse`).
     Version(String),
     /// The file must not exist (`If-None-Match: *`).
     Absent,
@@ -1095,9 +1110,8 @@ pub fn check_expect(expect: &Expect, current: Option<&Node>) -> ApiResult<()> {
     }
     match (expect, current) {
         (Expect::Any, _) | (Expect::Absent, None) => Ok(()),
-        (Expect::Etag { etag, .. } | Expect::Version(etag), Some(n)) if *etag == etag_for(n) => {
-            Ok(())
-        }
+        (Expect::Etag { etag, .. }, Some(n)) if *etag == etag_for(n) => Ok(()),
+        (Expect::Version(etag), Some(n)) if *etag == etag_for(n) && !is_coarse(n) => Ok(()),
         (_, cur) => Err(ApiError::PreconditionFailed(cur.map(etag_for))),
     }
 }
@@ -1177,6 +1191,9 @@ async fn recheck_raw_base(
 ) -> ApiResult<()> {
     let now = current_file(st, m, rel).await?;
     check_expect(expect, now.as_ref())?;
+    if *expect == Expect::Any {
+        return Ok(()); // over whatever is there
+    }
     if let (Some(a), Some(b)) = (verified, &now) {
         let same = etag_for(a) == etag_for(b);
         if !same {
@@ -1379,12 +1396,8 @@ pub async fn put_hashed_file_if(
         mkdir_in(st, m, parent).await?;
     }
     let lock = lock_volume(st, m.volume_id).await?;
-    if !how.make_parent
-        && !get_node(st, m.volume_id, parent)
-            .await?
-            .is_some_and(|n| n.is_dir)
-    {
-        return Err(no_parent());
+    if !how.make_parent {
+        parent_in(st, m, rel).await?;
     }
     if *expect != Expect::Any {
         check_expect(expect, get_node(st, m.volume_id, rel).await?.as_ref())?;
@@ -1447,8 +1460,8 @@ pub struct Stored {
     pub whole: Hash,
 }
 
-/// Store a byte stream as blobs of hashed mount `m`. (GC leaves them alone
-/// for its grace period.)
+/// Store a byte stream as blobs of hashed mount `m`. GC leaves them alone for
+/// its grace period, and those of a slow stream are refreshed meanwhile.
 pub async fn store_stream(st: &AppState, m: &Mount, mut input: ByteStream) -> ApiResult<Stored> {
     let store = hashed_store(st, m).await?;
     let mut chunker = StreamChunker::new();
@@ -1471,9 +1484,17 @@ pub async fn store_stream(st: &AppState, m: &Mount, mut input: ByteStream) -> Ap
         s.hashes.push(h);
         Ok(())
     }
+    let often =
+        std::time::Duration::from_secs((st.cfg.gc_grace_hours.max(0) as u64).saturating_mul(900));
+    let mut fresh = std::time::Instant::now();
     while let Some(b) = input.next().await {
         let b = b.map_err(|e| ApiError::Internal(e.into()))?;
         whole.update(&b);
+        if fresh.elapsed() >= often {
+            let ids: Vec<Vec<u8>> = s.hashes.iter().map(|h| h.0.to_vec()).collect();
+            touch_blobs(st, m.volume_id, &ids).await?;
+            fresh = std::time::Instant::now();
+        }
         for c in chunker.push(&b) {
             put(st, m, &store, c, &mut s).await?;
         }
@@ -1542,20 +1563,17 @@ pub async fn write_stream_if(
         // until the atomic close: a refused save writes nothing at all (no
         // temp files on backends that can't abort, no parent folders).
         // Plain writes (uploads, copies) lock only around the final close.
-        // (So is a write into a folder that must be there.)
-        let early = if *expect != Expect::Any || !how.make_parent {
+        // So is a write into a local folder that must be there: opening the
+        // file would make it again.
+        let local = m.connection_kind == "local";
+        let early = if *expect != Expect::Any || (!how.make_parent && local) {
             // Metadata checks run before the lock; the (up to 5 MB) content
             // comparison against the base runs once, under the lock.
             let verified = verify_raw_base(st, m, rel, expect).await?;
             let l = lock_overlapping_raw(st, m).await?;
             recheck_raw_base(st, m, rel, expect, &verified).await?;
             if !how.make_parent {
-                let (parent, _) = paths::split(rel).unwrap_or_default();
-                match stat(st, m, parent).await {
-                    Ok(n) if n.is_dir => {}
-                    Ok(_) | Err(ApiError::NotFound) => return Err(no_parent()),
-                    Err(e) => return Err(e),
-                }
+                parent_in(st, m, rel).await?;
             }
             Some(l)
         } else {
@@ -1593,8 +1611,13 @@ pub async fn write_stream_if(
                 }
             },
         };
-        // Again under the lock: a file may have appeared above since.
-        if let Err(e) = check_no_file_above(m, &op, rel).await {
+        // Again under the lock: a file may have appeared above since, or the
+        // folder gone.
+        let mut place = check_no_file_above(m, &op, rel).await;
+        if place.is_ok() && !how.make_parent && !local {
+            place = parent_in(st, m, rel).await;
+        }
+        if let Err(e) = place {
             let _ = w.abort().await;
             return Err(e);
         }
@@ -1679,10 +1702,12 @@ pub async fn delete(st: &AppState, user_id: i64, path: &str, to_trash: bool) -> 
     delete_version(st, user_id, path, to_trash, None).await
 }
 
-/// Refuse (412) unless `node` is version `only`, if given.
+/// Refuse (412) unless `node` is surely version `only`, if given.
 pub fn check_version(node: &Node, only: Option<&str>) -> ApiResult<()> {
     match only {
-        Some(v) if v != version(node) => Err(ApiError::PreconditionFailed(Some(etag_for(node)))),
+        Some(v) if v != version(node) || is_coarse(node) => {
+            Err(ApiError::PreconditionFailed(Some(etag_for(node))))
+        }
         _ => Ok(()),
     }
 }

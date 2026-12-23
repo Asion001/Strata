@@ -39,7 +39,7 @@ pub async fn put(
     if rel.is_empty() {
         return Ok(not_allowed());
     }
-    let mut when = Precondition::of(headers)?;
+    let when = Precondition::of(headers)?;
     // (A part would replace the whole.)
     if headers.contains_key(CONTENT_RANGE) {
         return Err(bad(
@@ -56,9 +56,6 @@ pub async fn put(
         Ok(n) if n.is_dir => return Err(conflict("a folder with that name already exists")),
         Ok(n) => {
             when.check(Some(&n))?;
-            if matches!(when, Precondition::There) {
-                when = Precondition::Version(vfs::version(&n));
-            }
         }
         Err(ApiError::NotFound) => when.check(None)?,
         Err(e) => return Err(e),
@@ -71,7 +68,6 @@ pub async fn put(
         how: vfs::How { mtime, make_parent },
     };
     let (mode, replacing) = match when {
-        // (`There` is the version it was by now.)
         Precondition::None | Precondition::There => (OnConflict::Replace, None),
         Precondition::New => (OnConflict::Fail, None),
         Precondition::Version(v) => (OnConflict::Replace, Some(vfs::etag_of(&v))),
@@ -107,7 +103,8 @@ pub async fn mkcol(st: &AppState, u: &User, path: &str) -> ApiResult<Response> {
         return Ok(not_allowed());
     }
     vfs::check_parent(st, u.id, path).await?;
-    vfs::mkdir_in(st, &m, &rel).await?;
+    let state = st.clone();
+    conflicts::detached(async move { vfs::mkdir_if(&state, &m, &rel, false).await }).await?;
     let mut resp = done(true);
     with_id(st, u, path, &mut resp).await;
     Ok(resp)
@@ -167,6 +164,8 @@ pub async fn transfer(
     };
     let (m, rel) = mounts::resolve(st, u.id, from).await?;
     let is_dir = rel.is_empty() || vfs::stat(st, &m, &rel).await?.is_dir;
+    // (Deleted in the instant after this, it is made again, as in the web
+    // app: the item is never left without a place.)
     vfs::check_parent(st, u.id, &to).await?;
     if is_dir {
         conflicts::check_not_busy_inside(st, u.id, from).await?;

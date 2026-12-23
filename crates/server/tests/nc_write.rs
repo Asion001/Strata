@@ -360,6 +360,24 @@ async fn moves_and_copies() {
     }
 }
 
+/// Blobs received so far are kept from GC while the rest arrives.
+#[tokio::test]
+async fn a_slow_upload_outlives_the_grace_period() {
+    let Some(t) = app_with(|c| c.gc_grace_hours = 0).await else {
+        return;
+    };
+    let p = Phone::new(&t).await;
+    let data = pseudo(12 << 20, 3);
+    let parts: Vec<std::io::Result<Bytes>> = data
+        .chunks(1 << 20)
+        .map(|c| Ok(Bytes::copy_from_slice(c)))
+        .collect();
+    let body = Body::from_stream(futures::stream::iter(parts));
+    let (s, _, _) = p.req("PUT", &format!("{F}slow"), &[], body).await;
+    assert_eq!(s, StatusCode::CREATED);
+    assert!(t.download("slow").await == data);
+}
+
 /// Dates a web upload may name: each version is told apart, and none makes
 /// the file unreadable.
 #[tokio::test]
@@ -389,6 +407,17 @@ async fn dates_on_raw_storage() {
         assert_eq!(known, date.to_rfc3339().starts_with("2017"), "{date}");
         assert_eq!(t.download("r/f").await, b"same");
     }
+    // One whose date can hide a change isn't surely the version it names.
+    let whole = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000);
+    let f = std::fs::File::open(t.dir.path().join("local/raw/f")).unwrap();
+    f.set_modified(whole).unwrap();
+    let p = Phone::new(&t).await;
+    let etag = p.etag("/r/f").await;
+    let h = [("if-match", etag.as_str())];
+    assert_eq!(p.put("r/f", b"new", &h).await.0, 412);
+    assert_eq!(p.go("DELETE", "r/f", &h).await, 412);
+    assert_eq!(p.put("r/f", b"new", &[("if-match", "*")]).await.0, 204);
+
     // The folder must be there, checked where it counts.
     for path in ["r/no/f", "h/no/f"] {
         let (m, rel) = strata_server::mounts::resolve(&t.st, 1, path)
@@ -400,6 +429,8 @@ async fn dates_on_raw_storage() {
         };
         let data: vfs::ByteStream = Box::pin(futures::stream::iter([Ok(Bytes::from_static(b"x"))]));
         let r = vfs::write_stream_if(&t.st, &m, &rel, data, how, &vfs::Expect::Any).await;
+        assert!(matches!(r, Err(ApiError::Conflict(_))));
+        let r = vfs::mkdir_if(&t.st, &m, &rel, false).await;
         assert!(matches!(r, Err(ApiError::Conflict(_))));
         assert!(
             !t.names(path.split('/').next().unwrap())
