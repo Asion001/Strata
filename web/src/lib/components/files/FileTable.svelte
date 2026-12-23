@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { Entry } from '$lib/api';
   import { thumbUrl } from '$lib/api';
+  import { placeholderStyle } from '$lib/image/placeholders';
   import { bytes, when, join, isImage } from '$lib/format';
   import { cn } from '$lib/utils';
   import VirtualList from '$lib/VirtualList.svelte';
@@ -53,7 +54,8 @@
           <div role="cell" class="flex w-4 justify-center"><EntryCheck {c} {e} /></div>
           <div role="cell" class="grid size-7 place-items-center">
             {#if !e.is_dir && isImage(e.name)}
-              <img loading="lazy" src={thumbUrl(join(c.listedPath, e.name), e.etag)} alt="" class="size-7 rounded object-cover" />
+              <img loading="lazy" src={thumbUrl(join(c.listedPath, e.name), e.etag)} alt="" class="size-7 rounded object-cover"
+                  style={placeholderStyle(c.placeholders.get(e.name))} />
             {:else}<FileIcon entry={e} class="size-6" />{/if}
           </div>
           <div role="cell" class="flex min-w-0 flex-1 flex-col">

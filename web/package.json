@@ -63,6 +63,7 @@
     "hash-wasm": "^4.13.0",
     "markdown-it": "^15.0.3",
     "pdfjs-dist": "6.5.438",
-    "tailwind-merge": "^3.7.0"
+    "tailwind-merge": "^3.7.0",
+    "thumbhash": "^0.1.1"
   }
 }

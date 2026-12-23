@@ -6,6 +6,7 @@ import { goto } from '$app/navigation';
 import { untrack } from 'svelte';
 import { api, contentUrl, previewUrl, thumbUrl, type Entry } from '$lib/api';
 import { join, parent, isImage } from '$lib/format';
+import { loadPlaceholders, NONE, type Placeholders } from '$lib/image/placeholders';
 import { Selection, loadPref, nextSort, savePref, sortEntries, type Sort, type SortKey } from './listing';
 import { enqueue as queueFiles, userRecorded } from '$lib/offline/app.svelte';
 import { reloadMounts } from '$lib/mounts.svelte';
@@ -53,6 +54,8 @@ export class FilesController {
   // The folder `entries` belong to. It lags `path` until a new listing
   // arrives, and every action on an entry joins with it, never with `path`.
   listedPath = $state('');
+  /** Placeholders of the listed folder's images, by name (see image/placeholders). */
+  placeholders = $state<Placeholders>(NONE);
   mount = $state<Mount | null>(null);
   editing = $state<string | null>(null);
   loading = $state(false);
@@ -187,7 +190,15 @@ export class FilesController {
       this.offlineAt = meta.offlineAt ?? null;
       void this.loadPins();
       this.entries = r.entries;
-      if (this.listedPath !== p) this.details = null;
+      if (this.listedPath !== p) {
+        this.details = null;
+        this.placeholders = NONE;
+      }
+      // (Not for a listing from the offline cache: nothing would answer.)
+      if (!this.offlineAt && r.entries.some((e: Entry) => !e.is_dir && isImage(e.name)))
+        void loadPlaceholders(p).then((ph) => {
+          if (my === this.#seq) this.placeholders = ph;
+        });
       this.listedPath = p;
       const u = this.#url();
       const f = u.searchParams.get('f');

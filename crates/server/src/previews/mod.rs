@@ -207,6 +207,13 @@ fn cache_dir(st: &AppState) -> PathBuf {
     st.cfg.data_dir.join("previews")
 }
 
+/// Where an image's placeholder is kept: beside its S preview (the WebP
+/// one, whatever format was asked for).
+fn hash_path(st: &AppState, volume_id: i64, rel: &str, node: &Node) -> PathBuf {
+    let key = cache_key(volume_id, rel, node, Tier::S, Format::WebP);
+    cache_path(st, &key, Format::WebP).with_extension("th")
+}
+
 fn cache_path(st: &AppState, key: &str, format: Format) -> PathBuf {
     cache_dir(st)
         .join(&key[..2])
@@ -292,7 +299,10 @@ pub async fn render(
     // within the second must not count as made after it.)
     let stamp = not_before.map(|_| SystemTime::now());
     match make(st, m, rel, node, raw, tier, format).await {
-        Ok(out) => {
+        Ok((out, hash)) => {
+            if let Some(h) = hash {
+                write_cached(&hash_path(st, m.volume_id, rel, node), &h, stamp).await;
+            }
             write_cached(&path, &out, stamp).await;
             Ok(done(out))
         }
@@ -324,7 +334,7 @@ async fn make(
     raw: bool,
     tier: Tier,
     format: Format,
-) -> ApiResult<Vec<u8>> {
+) -> ApiResult<(Vec<u8>, Option<Vec<u8>>)> {
     let (source, orientation) = if raw {
         let mut src = VfsSource { st, m, rel, node };
         let found = raw::extract(&mut src, tier.want_long())
@@ -340,10 +350,13 @@ async fn make(
         }
         (src, None)
     };
-    tokio::task::spawn_blocking(move || encode(&source, orientation, tier, format))
-        .await
-        .map_err(|e| ApiError::Internal(e.into()))?
-        .map_err(|e| bad(format!("cannot decode image: {e}")))
+    tokio::task::spawn_blocking(move || {
+        let (out, img) = decode_and_encode(&source, orientation, tier, format)?;
+        Ok::<_, anyhow::Error>((out, (tier == Tier::S).then(|| placeholder(&img))))
+    })
+    .await
+    .map_err(|e| ApiError::Internal(e.into()))?
+    .map_err(|e| bad(format!("cannot decode image: {e}")))
 }
 
 /// A cached preview, unless it was written before `not_before`.
@@ -414,6 +427,16 @@ pub fn encode(
     tier: Tier,
     format: Format,
 ) -> anyhow::Result<Vec<u8>> {
+    decode_and_encode(source, fallback_orientation, tier, format).map(|(out, _)| out)
+}
+
+/// `encode`, also returning the sized image (for the placeholder).
+fn decode_and_encode(
+    source: &[u8],
+    fallback_orientation: Option<u16>,
+    tier: Tier,
+    format: Format,
+) -> anyhow::Result<(Vec<u8>, image::DynamicImage)> {
     use image::{DynamicImage, ImageDecoder, ImageReader, metadata::Orientation};
     let mut dec = ImageReader::new(io::Cursor::new(source))
         .with_guessed_format()?
@@ -432,6 +455,11 @@ pub fn encode(
         img.thumbnail_exact(w, h)
     };
     img.apply_orientation(orientation);
+    Ok((encode_image(&img, tier, format)?, img))
+}
+
+/// Encode an already sized image.
+fn encode_image(img: &image::DynamicImage, tier: Tier, format: Format) -> anyhow::Result<Vec<u8>> {
     let mut out = Vec::new();
     match format {
         Format::WebP => {
@@ -451,6 +479,17 @@ pub fn encode(
         }
     }
     Ok(out)
+}
+
+/// The ThumbHash of an image (about 25 bytes): a blurred colour sketch the
+/// web app paints until the preview has loaded.
+pub fn placeholder(img: &image::DynamicImage) -> Vec<u8> {
+    let small = img.thumbnail(100, 100).to_rgba8();
+    thumbhash::rgba_to_thumb_hash(
+        small.width() as usize,
+        small.height() as usize,
+        small.as_raw(),
+    )
 }
 
 /// A preview as an HTTP response. `v` is the version the client asked for
@@ -501,6 +540,83 @@ pub async fn respond(
     );
     h.insert(header::CACHE_CONTROL, cache_control);
     h.insert(header::ETAG, etag_value);
+    Ok(resp)
+}
+
+#[derive(Deserialize)]
+pub struct FolderQuery {
+    pub path: String,
+}
+
+/// `GET /api/files/placeholders?path=<folder>`: the placeholders kept for
+/// the folder's images, `{"hashes": {"<name>": "<base64>"}}`. Only the
+/// cache is read (an image gets one when its S preview is made), so this
+/// stays cheap, and a folder that hasn't changed answers 304.
+pub async fn placeholders(
+    State(st): State<AppState>,
+    AuthUser(u): AuthUser,
+    Query(q): Query<FolderQuery>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    use base64::Engine;
+    let path = paths::normalize(&q.path)?;
+    let (m, entries) = vfs::list(&st, u.id, &path).await?;
+    let (_, rel) = mounts::resolve(&st, u.id, &path).await?;
+    let hashed = m.is_hashed();
+    let wanted = entries
+        .into_iter()
+        .filter(|e| !e.is_dir && e.mount_id.is_none() && can_preview(&e.name, e.size))
+        .map(|e| {
+            let node = Node {
+                name: e.name,
+                is_dir: false,
+                size: e.size,
+                mtime: e.mtime,
+                etag: e.etag,
+                chunks: hashed.then(Vec::new),
+                chunk_sizes: hashed.then(Vec::new),
+            };
+            let p = hash_path(&st, m.volume_id, &paths::join(&rel, &node.name), &node);
+            (node.name, p)
+        });
+    let found: Vec<(String, Vec<u8>)> = futures::stream::iter(wanted)
+        .map(|(name, p)| async move { tokio::fs::read(&p).await.ok().map(|h| (name, h)) })
+        .buffer_unordered(16)
+        .filter_map(|x| async move { x })
+        .collect()
+        .await;
+    let hashes: std::collections::BTreeMap<String, String> = found
+        .into_iter()
+        .filter(|(_, h)| !h.is_empty())
+        .map(|(n, h)| (n, base64::engine::general_purpose::STANDARD.encode(h)))
+        .collect();
+    let body = serde_json::to_vec(&serde_json::json!({ "hashes": hashes }))
+        .map_err(|e| ApiError::Internal(e.into()))?;
+    let etag = format!("\"h{}\"", &blake3::hash(&body).to_hex()[..24]);
+    let not_modified = headers
+        .get(header::IF_NONE_MATCH)
+        .is_some_and(|v| v.as_bytes() == etag.as_bytes());
+    let mut resp = if not_modified {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        Response::new(Body::from(body))
+    };
+    let h = resp.headers_mut();
+    crate::safe::protect(h);
+    if !not_modified {
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+    }
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-cache"),
+    );
+    h.insert(
+        header::ETAG,
+        HeaderValue::from_str(&etag).map_err(|e| ApiError::Internal(e.into()))?,
+    );
     Ok(resp)
 }
 
