@@ -21,7 +21,7 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use chrono::{DateTime, Utc};
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use serde::Deserialize;
 use serde_json::json;
 use strata_storage::chunker::MAX_SIZE;
@@ -32,7 +32,7 @@ use crate::conflicts::{self, OnConflict, Source};
 use crate::error::{ApiError, ApiResult, Existing, bad, conflict};
 use crate::mounts;
 use crate::state::AppState;
-use crate::vfs::{self, ByteStream};
+use crate::vfs;
 
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct ChunkSpec {
@@ -333,6 +333,93 @@ pub async fn commit(
     .await
 }
 
+/// New content, complete and checked, that is no file yet.
+pub enum Content {
+    /// Blobs of the (hashed) volume, and their sizes.
+    Blobs(Vec<Hash>, Vec<i64>),
+    /// Staged files, in order.
+    Files(Vec<std::path::PathBuf>),
+}
+
+pub struct Arrival {
+    /// The volume it was received for.
+    pub volume: i64,
+    pub content: Content,
+    pub how: vfs::How,
+}
+
+/// Where an arrival landed, and what was written.
+pub struct Saved {
+    pub path: String,
+    pub node: vfs::Node,
+    /// Into the file that was there (else it is a new one).
+    pub over: bool,
+}
+
+/// Make an arrival the file at `to` (or, by `mode`, beside it). With
+/// `replacing`, only over the file it expects (`mode` is then `Replace`). To
+/// be run `detached`.
+pub async fn save(
+    st: &AppState,
+    uid: i64,
+    to: &str,
+    mode: OnConflict,
+    new: Arrival,
+    replacing: Option<vfs::Expect>,
+) -> ApiResult<Saved> {
+    let saved = std::sync::Mutex::new(None);
+    let path = conflicts::write_at(st, uid, to, false, mode, Source::Upload, |at, in_place| {
+        let (new, saved, replacing) = (&new, &saved, &replacing);
+        async move {
+            // Saving over the file (its new content, atomically); otherwise
+            // only where nothing is (checked under the volume lock): a file
+            // written meanwhile outside these claims is never overwritten,
+            // even under "replace" (that would skip the trash).
+            let expect = match replacing {
+                Some(e) => e.clone(),
+                None if in_place => vfs::Expect::Any,
+                None => vfs::Expect::Absent,
+            };
+            let (m, rel) = mounts::resolve(st, uid, &at).await?;
+            if m.volume_id != new.volume {
+                return Err(conflict(
+                    "the destination folder changed; restart the upload",
+                ));
+            }
+            let how = new.how;
+            let written = match &new.content {
+                Content::Blobs(hashes, sizes) => {
+                    vfs::put_hashed_file_if(st, &m, &rel, hashes, sizes, how, &expect)
+                        .await
+                        .map(|(_, node)| node)
+                }
+                Content::Files(files) => {
+                    let parts = futures::stream::iter(files.clone())
+                        .then(tokio::fs::File::open)
+                        .map_ok(|f| tokio_util::io::ReaderStream::with_capacity(f, 256 * 1024))
+                        .try_flatten();
+                    vfs::write_stream_if(st, &m, &rel, Box::pin(parts), how, &expect)
+                        .await
+                        .map(|(_, node)| node)
+                }
+            };
+            match written {
+                Err(ApiError::PreconditionFailed(_)) if replacing.is_none() => {
+                    Err(conflict("something was saved there meanwhile; try again"))
+                }
+                Err(e) => Err(e),
+                Ok(node) => {
+                    *saved.lock().unwrap() = Some((node, in_place));
+                    Ok(())
+                }
+            }
+        }
+    })
+    .await?;
+    let (node, over) = saved.into_inner().unwrap().expect("written");
+    Ok(Saved { path, node, over })
+}
+
 async fn commit_detached(
     st: AppState,
     uid: i64,
@@ -364,63 +451,18 @@ async fn commit_detached(
         .iter()
         .filter_map(|c| Hash::from_slice(c))
         .collect();
-    let path = conflicts::write_at(
-        &st,
-        uid,
-        &up.path,
-        false,
-        mode,
-        Source::Upload,
-        |at, in_place| {
-            let (st, hashes, sizes, dir) = (
-                st.clone(),
-                hashes.clone(),
-                up.chunk_sizes.clone(),
-                staging_dir(&st, &id),
-            );
-            let (mtime, volume) = (up.mtime, up.volume_id);
-            // Saving over the file (its new content, atomically);
-            // otherwise only where nothing is (checked under the volume
-            // lock): a file written meanwhile outside these claims is never
-            // overwritten, even under "replace" (that would skip the trash).
-            let expect = if in_place {
-                vfs::Expect::Any
-            } else {
-                vfs::Expect::Absent
-            };
-            async move {
-                let (m, rel) = mounts::resolve(&st, uid, &at).await?;
-                if m.volume_id != volume {
-                    return Err(conflict(
-                        "the destination folder changed; restart the upload",
-                    ));
-                }
-                if m.is_hashed() {
-                    match vfs::put_hashed_file_if(&st, &m, &rel, &hashes, &sizes, mtime, &expect)
-                        .await
-                    {
-                        Err(ApiError::PreconditionFailed(_)) => {
-                            Err(conflict("something was saved there meanwhile; try again"))
-                        }
-                        r => r.map(|_| ()),
-                    }
-                } else {
-                    let stream: ByteStream =
-                        Box::pin(futures::stream::iter(hashes).then(move |h| {
-                            let f = dir.join(h.hex());
-                            async move { tokio::fs::read(f).await.map(Bytes::from) }
-                        }));
-                    match vfs::write_stream_if(&st, &m, &rel, stream, &expect).await {
-                        Err(ApiError::PreconditionFailed(_)) => {
-                            Err(conflict("something was saved there meanwhile; try again"))
-                        }
-                        r => r.map(|_| ()),
-                    }
-                }
-            }
-        },
-    )
-    .await?;
+    let content = if m.is_hashed() {
+        Content::Blobs(hashes, up.chunk_sizes.clone())
+    } else {
+        let dir = staging_dir(&st, &id);
+        Content::Files(hashes.iter().map(|h| dir.join(h.hex())).collect())
+    };
+    let new = Arrival {
+        volume: up.volume_id,
+        content,
+        how: vfs::How::dated(up.mtime),
+    };
+    let path = save(&st, uid, &up.path, mode, new, None).await?.path;
     // (Saved: whatever fails from here, the answer says so, and is kept.)
     crate::previews::warm(&st, uid, path.clone());
     let node = match mounts::resolve(&st, uid, &path).await {

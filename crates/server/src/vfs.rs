@@ -5,6 +5,7 @@
 //! * RAW volumes mirror backend folders; `nodes` is a listing cache refreshed
 //!   by scanning (on access after `raw_ttl_secs`, or a full rescan).
 
+use std::collections::HashSet;
 use std::io;
 use std::pin::Pin;
 
@@ -238,6 +239,45 @@ pub async fn ensure_writable(st: &AppState, m: &Mount) -> ApiResult<()> {
     }
 }
 
+/// Which of these connections take changes, as far as is known: without
+/// asking the storage (which may hang), for what a client is only shown.
+pub async fn known_writable(
+    st: &AppState,
+    ids: impl IntoIterator<Item = i64>,
+) -> ApiResult<HashSet<i64>> {
+    let ids: Vec<i64> = ids.into_iter().filter(|c| !st.is_offline(*c)).collect();
+    let l: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM connections
+         WHERE id = ANY($1) AND coalesce((capabilities->>'read_only')::bool, FALSE) = FALSE",
+    )
+    .bind(&ids)
+    .fetch_all(&st.db)
+    .await?;
+    Ok(l.into_iter().collect())
+}
+
+fn no_parent() -> ApiError {
+    conflict("the folder it goes in does not exist")
+}
+
+/// The folder `rel` of `m` goes in must be there (409).
+async fn parent_in(st: &AppState, m: &Mount, rel: &str) -> ApiResult<()> {
+    let (parent, _) = paths::split(rel).unwrap_or_default();
+    match stat(st, m, parent).await {
+        Ok(n) if n.is_dir => Ok(()),
+        Ok(_) | Err(ApiError::NotFound) => Err(no_parent()),
+        Err(e) => Err(e),
+    }
+}
+
+/// The folder `path` goes in must be there (409).
+pub async fn check_parent(st: &AppState, user_id: i64, path: &str) -> ApiResult<()> {
+    let (parent, _) = paths::split(path).unwrap_or_default();
+    let (m, rel) = mounts::resolve(st, user_id, parent).await?;
+    // (As the parent of anything in it.)
+    parent_in(st, &m, &paths::join(&rel, "_")).await
+}
+
 /// Can Strata write to this connection? False for read-only local folders.
 pub async fn connection_writable(st: &AppState, connection_id: i64) -> ApiResult<bool> {
     Ok(st.operator(connection_id).await?.info().capability().write)
@@ -296,7 +336,18 @@ pub async fn stat(st: &AppState, m: &Mount, rel: &str) -> ApiResult<Node> {
         Ok(meta) => meta,
         Err(e) if e.kind() == ErrorKind::NotFound => {
             // Might be a folder on backends that need the trailing slash.
-            op.stat(&backend_path(m, rel, true)).await?
+            let dir = backend_path(m, rel, true);
+            match op.stat(&dir).await {
+                // Or, on S3, there only through what is in it (put there
+                // by other programs).
+                Err(e) if e.kind() == ErrorKind::NotFound && m.connection_kind == "s3" => {
+                    match op.lister_with(&dir).limit(1).await?.next().await {
+                        Some(inside) => inside.map(|_| opendal::MetadataBuilder::dir().build())?,
+                        None => return Err(e.into()),
+                    }
+                }
+                r => r?,
+            }
         }
         Err(e) => return Err(e.into()),
     };
@@ -454,6 +505,11 @@ async fn scan_dir_inner(
     rel: &str,
     only_if_stale: bool,
 ) -> ApiResult<Vec<String>> {
+    // (Its tree is only in the database: the storage holds blobs, and by it
+    // every file would seem to be gone.)
+    if m.is_hashed() {
+        return Ok(Vec::new());
+    }
     // DB clock, the same one that stamps raw_scans.
     let asked_at: DateTime<Utc> = sqlx::query_scalar("SELECT now()").fetch_one(&st.db).await?;
     // Hold the volume lock from listing to reconciling, so no write or delete
@@ -806,6 +862,12 @@ async fn check_no_file_above(m: &Mount, op: &opendal::Operator, rel: &str) -> Ap
 }
 
 pub async fn mkdir_in(st: &AppState, m: &Mount, rel: &str) -> ApiResult<()> {
+    mkdir_if(st, m, rel, true).await
+}
+
+/// `mkdir_in`; without `make_parent`, the folder it goes in must be there
+/// (409, checked under the volume lock).
+pub async fn mkdir_if(st: &AppState, m: &Mount, rel: &str, make_parent: bool) -> ApiResult<()> {
     // Offline storage refuses even walking (read-only storage may be walked,
     // see below).
     st.ensure_online(m.connection_id)?;
@@ -818,6 +880,9 @@ pub async fn mkdir_in(st: &AppState, m: &Mount, rel: &str) -> ApiResult<()> {
         names.push(parts[i].to_string());
     }
     let lock = lock_volume(st, m.volume_id).await?;
+    if !make_parent {
+        parent_in(st, m, rel).await?;
+    }
     // Refuse before touching anything if a path component is a file.
     let files: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM nodes n JOIN unnest($2::text[], $3::text[]) AS a(parent, name)
@@ -1081,7 +1146,12 @@ fn version_of(hashed: bool, size: i64, etag: Option<&str>) -> String {
 /// prefix is the serving-rules version: bump it when the way file bytes are
 /// served changes, so cached responses don't revalidate into place.
 pub fn etag_for(node: &Node) -> String {
-    format!("\"r3-{}\"", version(node))
+    etag_of(&version(node))
+}
+
+/// `etag_for` a file whose `version` is known.
+pub fn etag_of(version: &str) -> String {
+    format!("\"r3-{version}\"")
 }
 
 /// Largest file whose content is compared on a conditional raw save.
@@ -1095,8 +1165,33 @@ pub enum Expect {
     /// The file must exist with this ETag (as from `etag_for`) and, if
     /// `base` is given, with exactly this content (BLAKE3 of its bytes).
     Etag { etag: String, base: Option<Hash> },
+    /// The file must exist with this ETag, which is all the client knows
+    /// (the phone apps). Never one that can miss a change (`is_coarse`):
+    /// such a file is refused each time, rather than an edit lost.
+    Version(String),
+    /// The file must exist, in whatever version (`If-Match: *`).
+    Present,
     /// The file must not exist (`If-None-Match: *`).
     Absent,
+}
+
+/// How a new version of a file is written.
+#[derive(Debug, Clone, Copy)]
+pub struct How {
+    /// The file's own date; the time of the write if none.
+    pub mtime: Option<DateTime<Utc>>,
+    /// Make the folder it goes in if it isn't there. Without, that is a 409
+    /// (checked under the volume lock: one just deleted doesn't come back).
+    pub make_parent: bool,
+}
+
+impl How {
+    pub fn dated(mtime: Option<DateTime<Utc>>) -> Self {
+        Self {
+            mtime,
+            make_parent: true,
+        }
+    }
 }
 
 /// Check a precondition against the current state (call under the volume
@@ -1109,8 +1204,9 @@ pub fn check_expect(expect: &Expect, current: Option<&Node>) -> ApiResult<()> {
         return Err(conflict("a folder with that name already exists"));
     }
     match (expect, current) {
-        (Expect::Any, _) | (Expect::Absent, None) => Ok(()),
+        (Expect::Any, _) | (Expect::Absent, None) | (Expect::Present, Some(_)) => Ok(()),
         (Expect::Etag { etag, .. }, Some(n)) if *etag == etag_for(n) => Ok(()),
+        (Expect::Version(etag), Some(n)) if *etag == etag_for(n) && !is_coarse(n) => Ok(()),
         (_, cur) => Err(ApiError::PreconditionFailed(cur.map(etag_for))),
     }
 }
@@ -1190,6 +1286,9 @@ async fn recheck_raw_base(
 ) -> ApiResult<()> {
     let now = current_file(st, m, rel).await?;
     check_expect(expect, now.as_ref())?;
+    if matches!(expect, Expect::Any | Expect::Present) {
+        return Ok(()); // over whatever is there
+    }
     if let (Some(a), Some(b)) = (verified, &now) {
         let same = etag_for(a) == etag_for(b);
         if !same {
@@ -1333,7 +1432,7 @@ pub async fn put_hashed_file(
     mtime: Option<DateTime<Utc>>,
 ) -> ApiResult<bool> {
     Ok(
-        put_hashed_file_if(st, m, rel, chunks, sizes, mtime, &Expect::Any)
+        put_hashed_file_if(st, m, rel, chunks, sizes, How::dated(mtime), &Expect::Any)
             .await?
             .0,
     )
@@ -1373,7 +1472,7 @@ pub async fn put_hashed_file_if(
     rel: &str,
     chunks: &[Hash],
     sizes: &[i64],
-    mtime: Option<DateTime<Utc>>,
+    how: How,
     expect: &Expect,
 ) -> ApiResult<(bool, Node)> {
     ensure_writable(st, m).await?;
@@ -1385,10 +1484,19 @@ pub async fn put_hashed_file_if(
     // Saving over an existing file needs no parent folders: if the file is
     // still there, so is its folder. Only plain writes and creations make
     // missing parents, and never for a write that is going to be refused.
-    if !parent.is_empty() && !matches!(expect, Expect::Etag { .. }) {
+    if how.make_parent
+        && !parent.is_empty()
+        && !matches!(
+            expect,
+            Expect::Etag { .. } | Expect::Version(_) | Expect::Present
+        )
+    {
         mkdir_in(st, m, parent).await?;
     }
     let lock = lock_volume(st, m.volume_id).await?;
+    if !how.make_parent {
+        parent_in(st, m, rel).await?;
+    }
     if *expect != Expect::Any {
         check_expect(expect, get_node(st, m.volume_id, rel).await?.as_ref())?;
     }
@@ -1396,7 +1504,7 @@ pub async fn put_hashed_file_if(
     check_chunks_stored(st, m.volume_id, chunks, sizes).await?;
     let content = manifest_hash(chunks);
     let size: i64 = sizes.iter().sum();
-    let mtime = mtime.unwrap_or_else(Utc::now);
+    let mtime = how.mtime.unwrap_or_else(Utc::now);
     let etag = content.hex()[..32].to_string();
     let inserted: Option<bool> = sqlx::query_scalar(
         "INSERT INTO nodes (volume_id, parent, name, is_dir, size, mtime, etag, content_hash, chunks, chunk_sizes)
@@ -1442,6 +1550,60 @@ pub async fn put_hashed_file_if(
     Ok((inserted, node))
 }
 
+/// Content stored as blobs of a hashed volume, not in any file yet.
+pub struct Stored {
+    pub hashes: Vec<Hash>,
+    pub sizes: Vec<i64>,
+    /// BLAKE3 of all of it.
+    pub whole: Hash,
+}
+
+/// Store a byte stream as blobs of hashed mount `m`. GC leaves them alone for
+/// its grace period, and those of a slow stream are refreshed meanwhile.
+pub async fn store_stream(st: &AppState, m: &Mount, mut input: ByteStream) -> ApiResult<Stored> {
+    let store = hashed_store(st, m).await?;
+    let mut chunker = StreamChunker::new();
+    let mut whole = blake3::Hasher::new();
+    let mut s = Stored {
+        hashes: Vec::new(),
+        sizes: Vec::new(),
+        whole: Hash([0; 32]),
+    };
+    async fn put(
+        st: &AppState,
+        m: &Mount,
+        store: &HashedStore,
+        c: Vec<u8>,
+        s: &mut Stored,
+    ) -> ApiResult<()> {
+        let h = Hash::of(&c);
+        s.sizes.push(c.len() as i64);
+        store_blob(st, store, m.volume_id, &h, Bytes::from(c)).await?;
+        s.hashes.push(h);
+        Ok(())
+    }
+    let often =
+        std::time::Duration::from_secs((st.cfg.gc_grace_hours.max(0) as u64).saturating_mul(900));
+    let mut fresh = std::time::Instant::now();
+    while let Some(b) = input.next().await {
+        let b = b.map_err(|e| ApiError::Internal(e.into()))?;
+        whole.update(&b);
+        if fresh.elapsed() >= often {
+            let ids: Vec<Vec<u8>> = s.hashes.iter().map(|h| h.0.to_vec()).collect();
+            touch_blobs(st, m.volume_id, &ids).await?;
+            fresh = std::time::Instant::now();
+        }
+        for c in chunker.push(&b) {
+            put(st, m, &store, c, &mut s).await?;
+        }
+    }
+    for c in chunker.finish() {
+        put(st, m, &store, c, &mut s).await?;
+    }
+    s.whole = Hash(*whole.finalize().as_bytes());
+    Ok(s)
+}
+
 /// Write a byte stream as a file at `rel` of mount `m`. Returns the BLAKE3 of
 /// what was read from the stream.
 pub async fn write_stream(
@@ -1449,8 +1611,13 @@ pub async fn write_stream(
     m: &Mount,
     rel: &str,
     input: ByteStream,
+    mtime: Option<DateTime<Utc>>,
 ) -> ApiResult<Hash> {
-    Ok(write_stream_if(st, m, rel, input, &Expect::Any).await?.0)
+    Ok(
+        write_stream_if(st, m, rel, input, How::dated(mtime), &Expect::Any)
+            .await?
+            .0,
+    )
 }
 
 /// `write_stream` with a precondition. Hashed: checked under the volume lock
@@ -1460,11 +1627,15 @@ pub async fn write_stream(
 /// nothing. Returns the stream's BLAKE3 and
 /// the version written, taken under the lock (so it is never someone
 /// else's later version).
+///
+/// Storage that can't be told a file's own date (S3) has the time of the
+/// write instead.
 pub async fn write_stream_if(
     st: &AppState,
     m: &Mount,
     rel: &str,
     mut input: ByteStream,
+    how: How,
     expect: &Expect,
 ) -> ApiResult<(Hash, Node)> {
     ensure_writable(st, m).await?;
@@ -1477,59 +1648,48 @@ pub async fn write_stream_if(
     if m.is_hashed() && *expect != Expect::Any {
         check_expect(expect, get_node(st, m.volume_id, rel).await?.as_ref())?;
     }
-    let mut whole = blake3::Hasher::new();
     if m.is_hashed() {
-        let store = hashed_store(st, m).await?;
-        let mut chunker = StreamChunker::new();
-        let mut hashes = Vec::new();
-        let mut sizes = Vec::new();
-        async fn put(
-            st: &AppState,
-            m: &Mount,
-            store: &HashedStore,
-            c: Vec<u8>,
-            hs: &mut Vec<Hash>,
-            ss: &mut Vec<i64>,
-        ) -> ApiResult<()> {
-            let h = Hash::of(&c);
-            let len = c.len() as i64;
-            store_blob(st, store, m.volume_id, &h, Bytes::from(c)).await?;
-            hs.push(h);
-            ss.push(len);
-            Ok(())
-        }
-        while let Some(b) = input.next().await {
-            let b = b.map_err(|e| ApiError::Internal(e.into()))?;
-            whole.update(&b);
-            for c in chunker.push(&b) {
-                put(st, m, &store, c, &mut hashes, &mut sizes).await?;
-            }
-        }
-        for c in chunker.finish() {
-            put(st, m, &store, c, &mut hashes, &mut sizes).await?;
-        }
-        let (_, node) = put_hashed_file_if(st, m, rel, &hashes, &sizes, None, expect).await?;
-        Ok((Hash(*whole.finalize().as_bytes()), node))
+        let s = store_stream(st, m, input).await?;
+        let (_, node) = put_hashed_file_if(st, m, rel, &s.hashes, &s.sizes, how, expect).await?;
+        Ok((s.whole, node))
     } else {
+        let mut whole = blake3::Hasher::new();
         let op = op(st, m).await?;
         let path = backend_path(m, rel, false);
-        // Conditional writes (editor saves, at most 5 MB) are checked under
+        // Conditional writes (from memory or a local file) are checked under
         // the volume lock *before* any byte is written and keep the lock
         // until the atomic close: a refused save writes nothing at all (no
         // temp files on backends that can't abort, no parent folders).
         // Plain writes (uploads, copies) lock only around the final close.
-        let early = if *expect != Expect::Any {
+        // So is a write into a local folder that must be there: opening the
+        // file would make it again.
+        //
+        // Except on S3, which is slow: no lock for that long. Nothing shows
+        // there before the close, and what was sent is dropped if it fails
+        // the checks then. (A save with its base content is small.) FTP is
+        // slow too, but can't drop what was sent: a new file there takes the
+        // lock before, and one replaced checks nothing, as ever.
+        let late = m.connection_kind == "s3" && !matches!(expect, Expect::Etag { .. });
+        let must_stay = !how.make_parent && m.connection_kind == "local";
+        if late {
+            check_expect(expect, current_file(st, m, rel).await?.as_ref())?;
+        }
+        let early = if !late && (*expect != Expect::Any || must_stay) {
             // Metadata checks run before the lock; the (up to 5 MB) content
             // comparison against the base runs once, under the lock.
             let verified = verify_raw_base(st, m, rel, expect).await?;
             let l = lock_overlapping_raw(st, m).await?;
             recheck_raw_base(st, m, rel, expect, &verified).await?;
+            if !how.make_parent {
+                parent_in(st, m, rel).await?;
+            }
             Some(l)
         } else {
             None
         };
         check_no_file_above(m, &op, rel).await?;
         let mut w = op.writer_with(&path).chunk(8 << 20).await?;
+        let mut empty = true;
         while let Some(b) = input.next().await {
             let b = match b {
                 Ok(b) => b,
@@ -1539,13 +1699,19 @@ pub async fn write_stream_if(
                 }
             };
             whole.update(&b);
+            empty &= b.is_empty();
             w.write(b).await?;
+        }
+        // (OpenDAL's FTP writer only makes a file once it has bytes: the old
+        // one would stay, and look saved.)
+        if empty && m.connection_kind == "ftp" {
+            return Err(bad("this storage can't keep an empty file"));
         }
         // The atomic close makes the file visible: do it under the volume lock
         // so the journal entry lands in the same order as the change.
         let lock = match early {
             Some(l) => l,
-            None => match lock_volume(st, m.volume_id).await {
+            None => match lock_overlapping_raw(st, m).await {
                 Ok(l) => l,
                 Err(e) => {
                     let _ = w.abort().await;
@@ -1553,13 +1719,37 @@ pub async fn write_stream_if(
                 }
             },
         };
-        // Again under the lock: a file may have appeared above since.
-        if let Err(e) = check_no_file_above(m, &op, rel).await {
+        // Again under the lock: a file may have appeared above since, or the
+        // folder gone.
+        let mut place = check_no_file_above(m, &op, rel).await;
+        if place.is_ok() && late {
+            place = async {
+                if !how.make_parent {
+                    parent_in(st, m, rel).await?;
+                }
+                check_expect(expect, current_file(st, m, rel).await?.as_ref())
+            }
+            .await;
+        }
+        if let Err(e) = place {
             let _ = w.abort().await;
             return Err(e);
         }
+        let old = match how.mtime {
+            Some(_) => stat(st, m, rel).await.ok(),
+            None => None,
+        };
         w.close().await?;
-        let node = stat(st, m, rel).await?;
+        if let Some(t) = how.mtime {
+            set_raw_mtime(st, m, rel, t).await;
+        }
+        let mut node = stat(st, m, rel).await?;
+        // Storage too coarse for the date to tell the two apart: the time of
+        // the write does.
+        if old.is_some_and(|o| version(&o) == version(&node)) {
+            set_raw_mtime(st, m, rel, Utc::now()).await;
+            node = stat(st, m, rel).await?;
+        }
         let created = cache_node(st, m, rel, &node).await?;
         journal::record_volume(
             st,
@@ -1573,6 +1763,38 @@ pub async fn write_stream_if(
         .await?;
         lock.release().await?;
         Ok((Hash(*whole.finalize().as_bytes()), node))
+    }
+}
+
+/// Give a file just written to a local folder its own date. (The file is
+/// saved either way: if this fails, it has the time of the write.)
+async fn set_raw_mtime(st: &AppState, m: &Mount, rel: &str, t: DateTime<Utc>) {
+    if m.connection_kind != "local" {
+        return;
+    }
+    // Whole milliseconds and a random rest too small to show, or another
+    // file of this size and date would have this one's version.
+    let ms = t.timestamp_millis();
+    let rest = i64::from(rand::random::<u32>() % 999_999 + 1);
+    // (Not a date the version can't hold: before 1970 or after 2262.)
+    let Some(ns) = ms
+        .checked_mul(1_000_000)
+        .and_then(|n| n.checked_add(rest))
+        .filter(|n| *n > 0)
+    else {
+        return;
+    };
+    let t = DateTime::from_timestamp_nanos(ns);
+    let set = async {
+        let root = crate::trash::local_root(st, m.connection_id).await?;
+        let path = root.join(backend_path(m, rel, false));
+        tokio::task::spawn_blocking(move || std::fs::File::open(path)?.set_modified(t.into()))
+            .await
+            .map_err(|e| ApiError::Internal(e.into()))?
+            .map_err(io_error)
+    };
+    if let Err(e) = set.await {
+        tracing::warn!("{rel:?} saved, but its date not set: {e}");
     }
 }
 
@@ -1591,6 +1813,28 @@ pub enum Deleted {
 /// Delete `path` from the user's tree: to the trash when `to_trash` and the
 /// mount supports it (see `trash`), otherwise for good.
 pub async fn delete(st: &AppState, user_id: i64, path: &str, to_trash: bool) -> ApiResult<Deleted> {
+    delete_version(st, user_id, path, to_trash, None).await
+}
+
+/// Refuse (412) unless `node` is surely version `only`, if given.
+pub fn check_version(node: &Node, only: Option<&str>) -> ApiResult<()> {
+    match only {
+        Some(v) if v != version(node) || is_coarse(node) => {
+            Err(ApiError::PreconditionFailed(Some(etag_for(node))))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `delete`; with `only`, not unless it is still that version (checked under
+/// the volume lock).
+pub async fn delete_version(
+    st: &AppState,
+    user_id: i64,
+    path: &str,
+    to_trash: bool,
+    only: Option<&str>,
+) -> ApiResult<Deleted> {
     if path.is_empty() {
         return Err(bad("cannot delete the root folder"));
     }
@@ -1611,18 +1855,23 @@ pub async fn delete(st: &AppState, user_id: i64, path: &str, to_trash: bool) -> 
         return Err(holds_connection_error());
     }
     if to_trash && crate::trash::enabled(st) && crate::trash::supports_trash(&m) {
-        return crate::trash::trash(st, user_id, path, &m, &rel)
+        return crate::trash::trash(st, user_id, path, &m, &rel, only)
             .await
             .map(Deleted::Trashed);
     }
-    delete_in(st, &m, &rel).await?;
+    delete_in_if(st, &m, &rel, only).await?;
     Ok(Deleted::Permanently)
 }
 
 pub async fn delete_in(st: &AppState, m: &Mount, rel: &str) -> ApiResult<()> {
+    delete_in_if(st, m, rel, None).await
+}
+
+async fn delete_in_if(st: &AppState, m: &Mount, rel: &str, only: Option<&str>) -> ApiResult<()> {
     ensure_writable(st, m).await?;
     let lock = lock_volume(st, m.volume_id).await?;
     let node = stat(st, m, rel).await?;
+    check_version(&node, only)?;
     delete_locked(st, m, rel, &node).await?;
     lock.release().await
 }
@@ -2024,7 +2273,8 @@ async fn move_within(
     lock.release().await
 }
 
-/// Copy a file or folder tree between (or within) volumes, verifying every file.
+/// Copy a file or folder tree between (or within) volumes, verifying every
+/// file. Files keep their dates.
 pub async fn copy_tree(
     st: &AppState,
     sm: &Mount,
@@ -2036,7 +2286,7 @@ pub async fn copy_tree(
     if !is_dir {
         let node = stat(st, sm, srel).await?;
         let input = read_stream(st, sm, srel, &node, 0, node.size as u64).await?;
-        let src_hash = write_stream(st, dm, drel, input).await?;
+        let src_hash = write_stream(st, dm, drel, input, Some(node.mtime)).await?;
         let dst_hash = content_digest(st, dm, drel).await?;
         if src_hash != dst_hash {
             let _ = delete_in(st, dm, drel).await;
@@ -2107,7 +2357,7 @@ pub async fn copy_path(st: &AppState, user_id: i64, from: &str, to: &str) -> Api
             &drel,
             &chunks,
             &node.chunk_sizes.unwrap_or_default(),
-            None,
+            Some(node.mtime),
         )
         .await?;
         return Ok(());
