@@ -304,7 +304,10 @@ async fn mounts_nest() {
 
     // One asked for before its folder was ever listed gets its id too.
     std::fs::write(files.join("outer/new.txt"), "n").unwrap();
+    let before = p.etag("/disk/sub").await;
     let id = p.propfind("/disk/new.txt", "0").await[0].get(OC, "id");
+    // (And everyone hears of the file: it is a change like any other.)
+    assert_ne!(p.etag("/disk/sub").await, before);
     let l = p.propfind("/disk", "1").await;
     assert_eq!(find(&l, "new.txt").get(OC, "id"), id);
 }
@@ -342,6 +345,26 @@ async fn folder_etags_change_with_anything_below() {
     let a4 = p.etag("/a").await;
     mount(&t, "more", "a/more", "hashed").await;
     assert_ne!(p.etag("/a").await, a4);
+}
+
+#[tokio::test]
+async fn a_long_listing_is_whole() {
+    let Some(t) = app().await else { return };
+    t.upload("many/a.txt", b"a").await;
+    sqlx::query(
+        "INSERT INTO nodes (volume_id, parent, name, is_dir, etag)
+         SELECT volume_id, parent, 'f' || i, FALSE, 'e' || i
+         FROM nodes, generate_series(1, 1000) i WHERE name = 'a.txt'",
+    )
+    .execute(&t.st.db)
+    .await
+    .unwrap();
+    let p = Phone::new(&t).await;
+    let (_, b, _) = p.req("PROPFIND", "/remote.php/webdav/many", &[], "").await;
+    let text = String::from_utf8(b).unwrap();
+    assert!(text.ends_with("</d:response></d:multistatus>\n"));
+    let hrefs: std::collections::HashSet<_> = text.split("<d:href>").skip(1).collect();
+    assert_eq!(hrefs.len(), 1002);
 }
 
 #[tokio::test]

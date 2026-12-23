@@ -3,7 +3,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use strata_nc_compat::dav::{DAV, Multistatus, OC, PropFind, Value};
+use strata_nc_compat::dav::{self, DAV, OC, PropFind, Value};
 use strata_nc_compat::xml;
 
 fuzz_target!(|data: &[u8]| {
@@ -18,9 +18,9 @@ fuzz_target!(|data: &[u8]| {
         (DAV, "displayname", text.into()),
         (OC, "size", 1.into()),
     ];
-    let mut m = Multistatus::default();
-    m.add("/x/", &ask, &has);
-    let answer = m.finish();
+    let mut answer = dav::start();
+    dav::response(&mut answer, "/x/", &ask, &has);
+    answer.push_str(dav::END);
     let root = xml::parse(&answer).expect("the answer is valid");
     assert!(root.is(DAV, "multistatus"));
     if let PropFind::Props(names) = ask {

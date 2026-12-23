@@ -9,6 +9,10 @@ pub const DAV: &str = "DAV:";
 pub const OC: &str = "http://owncloud.org/ns";
 pub const NC: &str = "http://nextcloud.org/ns";
 
+/// The most properties asked for at once (the apps ask for about 40): the
+/// answer has every one of them for every item.
+const MAX_PROPS: usize = 200;
+
 /// A property's namespace and name.
 pub type Name = (String, String);
 
@@ -32,7 +36,7 @@ impl PropFind {
             return Err(BadXml);
         }
         if let Some(prop) = root.child(DAV, "prop") {
-            return Ok(PropFind::props(prop));
+            return PropFind::props(prop);
         }
         if root.child(DAV, "propname").is_some() {
             return Ok(PropFind::Names);
@@ -42,15 +46,18 @@ impl PropFind {
     }
 
     /// The properties a `prop` element lists.
-    pub fn props(prop: &xml::Element) -> Self {
+    pub fn props(prop: &xml::Element) -> Result<Self, BadXml> {
         let mut names: Vec<Name> = Vec::new();
         for c in &prop.children {
             let n = (c.ns.clone(), c.name.clone());
             if !names.contains(&n) {
                 names.push(n);
             }
+            if names.len() > MAX_PROPS {
+                return Err(BadXml);
+            }
         }
-        PropFind::Props(names)
+        Ok(PropFind::Props(names))
     }
 }
 
@@ -83,56 +90,48 @@ impl From<i64> for Value {
 /// A property an item has.
 pub type Prop = (&'static str, &'static str, Value);
 
-/// A 207 body, one response per item.
-pub struct Multistatus(String);
-
-impl Default for Multistatus {
-    fn default() -> Self {
-        Self(format!(
-            "<?xml version=\"1.0\"?>\n<d:multistatus xmlns:d=\"{DAV}\" xmlns:oc=\"{OC}\" xmlns:nc=\"{NC}\">"
-        ))
-    }
+/// The start of a 207 body; one `response` per item follows, then `END`.
+/// (In parts, so that a long listing is never in memory whole.)
+pub fn start() -> String {
+    format!(
+        "<?xml version=\"1.0\"?>\n<d:multistatus xmlns:d=\"{DAV}\" xmlns:oc=\"{OC}\" xmlns:nc=\"{NC}\">"
+    )
 }
 
-impl Multistatus {
-    /// An item at `href` (already percent-encoded) that has `has`.
-    pub fn add(&mut self, href: &str, ask: &PropFind, has: &[Prop]) {
-        let out = &mut self.0;
-        out.push_str("<d:response><d:href>");
-        escape_into(out, href);
-        out.push_str("</d:href>");
-        let mut found = String::new();
-        let mut missing = String::new();
-        match ask {
-            PropFind::All => has
-                .iter()
-                .for_each(|(ns, n, v)| element(&mut found, ns, n, Some(v))),
-            PropFind::Names => has
-                .iter()
-                .for_each(|(ns, n, _)| element(&mut found, ns, n, None)),
-            PropFind::Props(names) => {
-                for (ns, n) in names {
-                    match has.iter().find(|h| h.0 == ns && h.1 == n) {
-                        Some((_, _, v)) => element(&mut found, ns, n, Some(v)),
-                        None => element(&mut missing, ns, n, None),
-                    }
+pub const END: &str = "</d:multistatus>\n";
+
+/// Append what an item at `href` (already percent-encoded) that has `has`
+/// answers.
+pub fn response(out: &mut String, href: &str, ask: &PropFind, has: &[Prop]) {
+    out.push_str("<d:response><d:href>");
+    escape_into(out, href);
+    out.push_str("</d:href>");
+    let mut found = String::new();
+    let mut missing = String::new();
+    match ask {
+        PropFind::All => has
+            .iter()
+            .for_each(|(ns, n, v)| element(&mut found, ns, n, Some(v))),
+        PropFind::Names => has
+            .iter()
+            .for_each(|(ns, n, _)| element(&mut found, ns, n, None)),
+        PropFind::Props(names) => {
+            for (ns, n) in names {
+                match has.iter().find(|h| h.0 == ns && h.1 == n) {
+                    Some((_, _, v)) => element(&mut found, ns, n, Some(v)),
+                    None => element(&mut missing, ns, n, None),
                 }
             }
         }
-        // (A response needs at least one propstat.)
-        if !found.is_empty() || missing.is_empty() {
-            propstat(out, &found, "200 OK");
-        }
-        if !missing.is_empty() {
-            propstat(out, &missing, "404 Not Found");
-        }
-        out.push_str("</d:response>");
     }
-
-    pub fn finish(mut self) -> String {
-        self.0.push_str("</d:multistatus>\n");
-        self.0
+    // (A response needs at least one propstat.)
+    if !found.is_empty() || missing.is_empty() {
+        propstat(out, &found, "200 OK");
     }
+    if !missing.is_empty() {
+        propstat(out, &missing, "404 Not Found");
+    }
+    out.push_str("</d:response>");
 }
 
 fn propstat(out: &mut String, props: &str, status: &str) {
@@ -228,6 +227,8 @@ mod tests {
             Ok(names(&[(DAV, "getetag"), (OC, "id")]))
         );
         assert_eq!(p(""), Err(BadXml));
+        let many: String = (0..=MAX_PROPS).map(|i| format!("<d:p{i}/>")).collect();
+        assert_eq!(p(&format!("<d:prop>{many}</d:prop>")), Err(BadXml));
         assert_eq!(PropFind::parse("<propfind/>"), Err(BadXml));
         assert_eq!(PropFind::parse("{}"), Err(BadXml));
     }
@@ -241,9 +242,9 @@ mod tests {
             (OC, "share-types", String::new().into()),
         ];
         let one = |ask: &PropFind| {
-            let mut m = Multistatus::default();
-            m.add("/x%20y/", ask, &has);
-            let text = m.finish();
+            let mut text = start();
+            response(&mut text, "/x%20y/", ask, &has);
+            text.push_str(END);
             crate::xml::parse(&text).unwrap();
             let body = text.split_once("<d:response>").unwrap().1;
             body.strip_suffix("</d:response></d:multistatus>\n")

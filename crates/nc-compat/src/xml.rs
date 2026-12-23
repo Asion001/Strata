@@ -33,6 +33,13 @@ pub struct BadXml;
 /// of theirs.
 const MAX_DEPTH: usize = 32;
 const MAX_ELEMENTS: usize = 2000;
+/// Of a name, and of a namespace (which every answer to it repeats).
+const MAX_NAME: usize = 200;
+/// XML's own namespaces: no property is in them, nor may one be declared.
+const RESERVED: [&str; 2] = [
+    "http://www.w3.org/XML/1998/namespace",
+    "http://www.w3.org/2000/xmlns/",
+];
 
 /// Parse a whole document. No DTDs: no entities but XML's own.
 pub fn parse(text: &str) -> Result<Element, BadXml> {
@@ -54,7 +61,7 @@ pub fn parse(text: &str) -> Result<Element, BadXml> {
                     return Err(BadXml);
                 }
                 let name = e.local_name().as_ref().to_string();
-                if !is_name(&name) {
+                if !is_name(&name) || ns.len() > MAX_NAME || RESERVED.contains(&ns.as_str()) {
                     return Err(BadXml);
                 }
                 open.push(Element {
@@ -114,7 +121,8 @@ fn add_text(open: &mut [Element], text: &str) -> Result<(), BadXml> {
 
 /// A name that can be written back as is (the reader takes nearly anything).
 fn is_name(s: &str) -> bool {
-    s.starts_with(|c: char| c.is_alphabetic() || c == '_')
+    s.len() <= MAX_NAME
+        && s.starts_with(|c: char| c.is_alphabetic() || c == '_')
         && s.chars()
             .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
@@ -169,6 +177,7 @@ mod tests {
     #[test]
     fn refuses() {
         let deep = "<a>".repeat(40) + &"</a>".repeat(40);
+        let long = format!("<a xmlns=\"{}\"/>", "x".repeat(300));
         let many = format!("<a>{}</a>", "<b/>".repeat(3000));
         for bad in [
             "",
@@ -186,6 +195,9 @@ mod tests {
             "<1/>",
             &deep,
             &many,
+            &long,
+            "<xml:a/>",
+            "<x:a xmlns:x=\"http://www.w3.org/2000/xmlns/\"/>",
         ] {
             assert_eq!(parse(bad), Err(BadXml), "{bad:.40}");
         }

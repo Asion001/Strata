@@ -15,9 +15,10 @@ use axum::http::header::{ALLOW, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
+use futures::StreamExt;
 use percent_encoding::percent_decode_str;
 use strata_nc_compat::dav::{
-    DAV, Multistatus, NC, OC, Prop, PropFind, Value, encode_path_into, error, http_date,
+    self, DAV, NC, OC, Prop, PropFind, Value, encode_path_into, error, http_date,
 };
 use strata_storage::paths;
 
@@ -34,6 +35,8 @@ use crate::vfs;
 const ALLOWED: &str = "OPTIONS, GET, HEAD, PROPFIND";
 /// A PROPFIND body is a list of properties.
 const MAX_XML: usize = 64 * 1024;
+/// Items to a part of an answer.
+const PART: usize = 200;
 const MOUNT_IDS: i64 = 1_000_000_000_000;
 const ROOT_IDS: i64 = 2_000_000_000_000;
 
@@ -73,9 +76,9 @@ fn failed(e: ApiError) -> Response {
     resp
 }
 
-fn xml(status: StatusCode, body: String) -> Response {
+fn xml(status: StatusCode, body: impl Into<Body>) -> Response {
     let ct = HeaderValue::from_static("application/xml; charset=utf-8");
-    (status, [(CONTENT_TYPE, ct)], body).into_response()
+    (status, [(CONTENT_TYPE, ct)], body.into()).into_response()
 }
 
 /// Where a request's address points: the part before the path (as sent, for
@@ -164,9 +167,9 @@ async fn get(
 }
 
 /// One file or folder of an answer.
-struct Item<'a> {
+struct Item {
     path: String,
-    name: &'a str,
+    name: String,
     is_dir: bool,
     size: i64,
     mtime: DateTime<Utc>,
@@ -207,23 +210,11 @@ async fn propfind(
     let mounts = mounts::user_mounts(st, u.id).await?;
     // Read before the listing: a change in between is then still ahead.
     let now = journal::current_cursor(st, u.id).await?;
-    let mut answer = Multistatus::default();
-    let mut add = |item: &Item| {
-        let mut href = base.to_string();
-        href.push('/');
-        encode_path_into(&mut href, &item.path);
-        if item.is_dir && !href.ends_with('/') {
-            href.push('/');
-        }
-        answer.add(&href, &ask, &props(st, u, item));
-    };
-
     let mount_point = rel.is_empty();
-    add(&Item {
-        path: path.to_string(),
+    let this = Item {
         name: match paths::split(path) {
-            Some((_, name)) => name,
-            None => &u.username,
+            Some((_, name)) => name.into(),
+            None => u.username.clone(),
         },
         is_dir: node.is_dir,
         size: node.size,
@@ -243,38 +234,81 @@ async fn propfind(
             (false, _) => id_of(st, &m, &rel).await?,
         },
         mounted: mount_point && !path.is_empty(),
-    });
-    if node.is_dir && children {
-        let (m, entries) = vfs::list(st, u.id, path).await?;
-        for e in &entries {
-            let path = paths::join(path, &e.name);
+        path: path.to_string(),
+    };
+    let (m, entries) = if node.is_dir && children {
+        vfs::list(st, u.id, path).await?
+    } else {
+        (m, Vec::new())
+    };
+    let answer = Answer {
+        st: st.clone(),
+        user: u.username.clone(),
+        base: base.to_string(),
+        ask,
+    };
+    let mut start = dav::start();
+    answer.add(&mut start, &this);
+    let rest = move |entries: Vec<vfs::Entry>| {
+        let mut out = String::new();
+        for e in entries {
+            let path = paths::join(&this.path, &e.name);
             // (A mount in the list is the one at exactly that path.)
             let on = mounts.iter().find(|x| Some(x.id) == e.mount_id);
-            add(&Item {
+            let item = Item {
                 etag: if e.is_dir {
                     folder_etag(&now, &mounts, on.unwrap_or(&m), &path)
                 } else {
-                    vfs::entry_version(&m, e)
+                    vfs::entry_version(&m, &e)
                 },
                 id: e.id.unwrap_or(MOUNT_IDS + e.mount_id.unwrap_or(0)),
                 path,
-                name: &e.name,
+                name: e.name,
                 is_dir: e.is_dir,
                 size: e.size,
                 mtime: e.mtime,
                 mounted: e.mount_id.is_some(),
-            });
+            };
+            answer.add(&mut out, &item);
         }
-    }
-    Ok(xml(StatusCode::MULTI_STATUS, answer.finish()))
+        out
+    };
+    // A part at a time: a long listing's answer is large.
+    let parts = futures::stream::iter([start])
+        .chain(futures::stream::iter(entries).chunks(PART).map(rest))
+        .chain(futures::stream::iter([dav::END.to_string()]))
+        .map(Ok::<_, std::convert::Infallible>);
+    Ok(xml(StatusCode::MULTI_STATUS, Body::from_stream(parts)))
 }
 
-/// The id of a file or folder that is there (cached first if need be).
+/// What every item of an answer needs.
+struct Answer {
+    st: AppState,
+    user: String,
+    base: String,
+    ask: PropFind,
+}
+
+impl Answer {
+    fn add(&self, out: &mut String, item: &Item) {
+        let mut href = self.base.clone();
+        href.push('/');
+        encode_path_into(&mut href, &item.path);
+        if item.is_dir && !href.ends_with('/') {
+            href.push('/');
+        }
+        dav::response(out, &href, &self.ask, &props(&self.st, &self.user, item));
+    }
+}
+
+/// The id of a file or folder that is there. (One put there outside Strata
+/// is found by looking at its folder, which tells everyone else of it too.)
 async fn id_of(st: &AppState, m: &Mount, rel: &str) -> ApiResult<i64> {
     if let Some(id) = vfs::node_id(st, m.volume_id, rel).await? {
         return Ok(id);
     }
-    vfs::ensure_cached(st, m, rel).await?;
+    let parent = paths::split(rel).map_or("", |(p, _)| p);
+    vfs::scan_dir(st, m, parent).await?;
     vfs::node_id(st, m.volume_id, rel)
         .await?
         .ok_or(ApiError::NotFound)
@@ -303,10 +337,10 @@ fn folder_etag(now: &Cursor, mounts: &[Mount], m: &Mount, path: &str) -> String 
 }
 
 /// Everything an item has. (What isn't here is answered as missing.)
-fn props(st: &AppState, u: &User, i: &Item) -> Vec<Prop> {
+fn props(st: &AppState, user: &str, i: &Item) -> Vec<Prop> {
     let id = format!("{:08}{}", i.id, st.instance);
     let mut p: Vec<Prop> = vec![
-        (DAV, "displayname", i.name.into()),
+        (DAV, "displayname", i.name.as_str().into()),
         (DAV, "getlastmodified", http_date(i.mtime).into()),
         (DAV, "getetag", format!("\"{}\"", i.etag).into()),
         (OC, "id", id.into()),
@@ -314,8 +348,8 @@ fn props(st: &AppState, u: &User, i: &Item) -> Vec<Prop> {
         (OC, "permissions", permissions(i).into()),
         (OC, "favorite", 0.into()),
         (OC, "comments-unread", 0.into()),
-        (OC, "owner-id", u.username.as_str().into()),
-        (OC, "owner-display-name", u.username.as_str().into()),
+        (OC, "owner-id", user.into()),
+        (OC, "owner-display-name", user.into()),
         (OC, "share-types", "".into()),
         (NC, "is-encrypted", 0.into()),
         (
@@ -332,11 +366,11 @@ fn props(st: &AppState, u: &User, i: &Item) -> Vec<Prop> {
             (NC, "has-preview", "false".into()),
         ]);
     } else {
-        let preview = preview::has_preview(i.name, i.size);
+        let preview = preview::has_preview(&i.name, i.size);
         p.extend([
             (DAV, "resourcetype", "".into()),
             (DAV, "getcontentlength", i.size.into()),
-            (DAV, "getcontenttype", media_type(i.name).into()),
+            (DAV, "getcontenttype", media_type(&i.name).into()),
             (OC, "size", i.size.into()),
             (NC, "has-preview", preview.to_string().into()),
         ]);
