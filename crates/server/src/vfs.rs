@@ -733,27 +733,21 @@ pub async fn mkdir_in(st: &AppState, m: &Mount, rel: &str) -> ApiResult<()> {
     // Offline storage refuses even walking (read-only storage may be walked,
     // see below).
     st.ensure_online(m.connection_id)?;
-    // Ancestors including rel itself.
-    let parts: Vec<&str> = rel.split('/').collect();
-    let mut parents = Vec::new();
-    let mut names = Vec::new();
-    for i in 0..parts.len() {
-        parents.push(parts[..i].join("/"));
-        names.push(parts[i].to_string());
-    }
     let lock = lock_volume(st, m.volume_id).await?;
+    let (parents, names) = with_ancestors(rel);
     // Refuse before touching anything if a path component is a file.
-    let files: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM nodes n JOIN unnest($2::text[], $3::text[]) AS a(parent, name)
+    let known: Vec<(String, String, bool)> = sqlx::query_as(
+        "SELECT n.parent, n.name, n.is_dir
+         FROM nodes n JOIN unnest($2::text[], $3::text[]) AS a(parent, name)
            ON n.parent = a.parent AND n.name = a.name
-         WHERE n.volume_id = $1 AND NOT n.is_dir",
+         WHERE n.volume_id = $1",
     )
     .bind(m.volume_id)
     .bind(&parents)
     .bind(&names)
-    .fetch_one(&st.db)
+    .fetch_all(&st.db)
     .await?;
-    if files > 0 {
+    if known.iter().any(|(_, _, is_dir)| !is_dir) {
         return Err(conflict("a file with that name already exists"));
     }
     if !m.is_hashed() {
@@ -761,29 +755,116 @@ pub async fn mkdir_in(st: &AppState, m: &Mount, rel: &str) -> ApiResult<()> {
         check_no_file_above(m, &op, rel).await?;
         let dir = backend_path(m, rel, true);
         if op.info().capability().write {
-            op.create_dir(&dir).await?;
+            if has_no_folders(m) {
+                // (Those above that are cached exist; `rel` is always checked.)
+                let known: std::collections::HashSet<String> = known
+                    .iter()
+                    .map(|(parent, name, _)| paths::join(parent, name))
+                    .filter(|known| known != rel)
+                    .collect();
+                for (parent, name) in parents.iter().zip(&names) {
+                    let folder = paths::join(parent, name);
+                    if !known.contains(&folder) {
+                        make_folder(m, &op, &folder).await?;
+                    }
+                }
+            } else {
+                op.create_dir(&dir).await?;
+            }
         } else if !op.stat(&dir).await.is_ok_and(|md| md.is_dir()) {
             // Walking existing folders (e.g. to place a mount below one) is
             // fine; creating one is not.
             return Err(ApiError::ReadOnly);
         }
     }
+    let changes = cache_folders(st, m, &parents, &names).await?;
+    journal::record_volume(st, m.volume_id, changes).await?;
+    lock.release().await
+}
+
+/// The parent and name of every folder on the way to `rel`, itself included.
+fn with_ancestors(rel: &str) -> (Vec<String>, Vec<String>) {
+    let parts: Vec<&str> = rel.split('/').collect();
+    (0..parts.len())
+        .map(|i| (parts[..i].join("/"), parts[i].to_string()))
+        .unzip()
+}
+
+/// Rows for folders that have none yet. Returns those, for the journal.
+async fn cache_folders(
+    st: &AppState,
+    m: &Mount,
+    parents: &[String],
+    names: &[String],
+) -> ApiResult<Vec<Change>> {
     let created: Vec<(String, String)> = sqlx::query_as(
         "INSERT INTO nodes (volume_id, parent, name, is_dir)
          SELECT $1, * , TRUE FROM unnest($2::text[], $3::text[])
          ON CONFLICT (volume_id, parent, name) DO NOTHING RETURNING parent, name",
     )
     .bind(m.volume_id)
-    .bind(&parents)
-    .bind(&names)
+    .bind(parents)
+    .bind(names)
     .fetch_all(&st.db)
     .await?;
-    let changes = created
+    Ok(created
         .iter()
         .map(|(p, n)| Change::create(&paths::join(p, n), true))
-        .collect();
-    journal::record_volume(st, m.volume_id, changes).await?;
-    lock.release().await
+        .collect())
+}
+
+/// Object storage has no folders, only keys: one without a marker object of
+/// its own (`folder/`) is gone with its last item.
+fn has_no_folders(m: &Mount) -> bool {
+    m.connection_kind == "s3"
+}
+
+/// The first key of a folder on object storage: its marker if it has one
+/// (that sorts first), `None` if there is no such folder.
+async fn first_key(op: &opendal::Operator, dir: &str) -> ApiResult<Option<String>> {
+    let mut l = op.lister_with(dir).limit(1).await?;
+    Ok(l.next().await.transpose()?.map(|e| e.path().to_string()))
+}
+
+/// Make a folder on object storage, unless it is there: one that others
+/// filled is left as it is.
+async fn make_folder(m: &Mount, op: &opendal::Operator, rel: &str) -> ApiResult<()> {
+    let dir = backend_path(m, rel, true);
+    if first_key(op, &dir).await?.is_none() {
+        op.create_dir(&dir).await?;
+    }
+    Ok(())
+}
+
+/// The new folders an upload to object storage brings along become folders
+/// of their own, like `mkdir`'s (elsewhere the backend makes them, for
+/// real). Nothing to do in a folder that is known already. The upload is
+/// what counts: where markers can't be written, it goes on without.
+/// (Caller holds the volume lock.)
+async fn make_new_parents(
+    st: &AppState,
+    m: &Mount,
+    op: &opendal::Operator,
+    rel: &str,
+) -> ApiResult<()> {
+    let Some((parent, _)) = paths::split(rel) else {
+        return Ok(());
+    };
+    if !has_no_folders(m) || parent.is_empty() || get_node(st, m.volume_id, parent).await?.is_some()
+    {
+        return Ok(());
+    }
+    let (parents, names) = with_ancestors(parent);
+    for (above, name) in parents.iter().zip(&names) {
+        if let Err(e) = make_folder(m, op, &paths::join(above, name)).await {
+            tracing::warn!("volume {}: no marker for a new folder", m.volume_id);
+            e.log_internal();
+            return Ok(());
+        }
+    }
+    // (In the journal at once: they stay if the upload fails after this.)
+    let changes = cache_folders(st, m, &parents, &names).await?;
+    journal::record_volume(st, m.volume_id, changes).await
 }
 
 // ---------------------------------------------------------------- reading
@@ -1478,7 +1559,11 @@ pub async fn write_stream_if(
             },
         };
         // Again under the lock: a file may have appeared above since.
-        if let Err(e) = check_no_file_above(m, &op, rel).await {
+        let ready = match check_no_file_above(m, &op, rel).await {
+            Ok(()) => make_new_parents(st, m, &op, rel).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = ready {
             let _ = w.abort().await;
             return Err(e);
         }
@@ -1558,29 +1643,68 @@ pub async fn delete_if_unchanged(
 ) -> ApiResult<bool> {
     ensure_writable(st, m).await?;
     let lock = lock_volume(st, m.volume_id).await?;
-    let now = stat(st, m, rel).await?;
-    if (now.size, &now.etag) != (expected.size, &expected.etag) {
+    let same = |now: &Node| (now.size, &now.etag) == (expected.size, &expected.etag);
+    let mut now = stat(st, m, rel).await?;
+    if !same(&now) {
         return Ok(false);
     }
-    delete_locked(st, m, rel, &now).await?;
+    let mut kept = true;
+    if has_no_folders(m) && !m.is_hashed() {
+        // Writing the parent's marker takes a while: look again after it, so
+        // the delete follows the check directly.
+        kept = keep_parent(m, &op(st, m).await?, rel).await;
+        now = stat(st, m, rel).await?;
+        if !same(&now) {
+            return Ok(false);
+        }
+    }
+    delete_kept(st, m, rel, &now, kept).await?;
     lock.release().await?;
     Ok(true)
 }
 
-/// Storage without real folders (S3) drops a folder with its last item:
-/// keep the parent of what went (a folder marker; a no-op where folders are
-/// real).
-async fn keep_parent(m: &Mount, op: &opendal::Operator, rel: &str) -> ApiResult<()> {
-    if let Some((parent, _)) = paths::split(rel)
-        && !parent.is_empty()
-        && op.info().capability().create_dir
-    {
-        op.create_dir(&backend_path(m, parent, true)).await?;
+/// Object storage drops a folder with its last item: give the parent of what
+/// is about to go a marker. Before the delete, so a crash in between can't
+/// lose the folder. The volume's own folder counts too: a mount of a folder
+/// above shows it. Returns false when it couldn't be done: that never stops
+/// a delete (a full bucket refuses the marker), it is tried again after.
+async fn keep_parent(m: &Mount, op: &opendal::Operator, rel: &str) -> bool {
+    let Some((parent, _)) = paths::split(rel) else {
+        return true;
+    };
+    if !has_no_folders(m) || (parent.is_empty() && m.base_path.is_empty()) {
+        return true;
     }
-    Ok(())
+    let dir = backend_path(m, parent, true);
+    let marked = async {
+        if first_key(op, &dir).await?.as_deref() != Some(dir.as_str()) {
+            op.create_dir(&dir).await?;
+        }
+        Ok::<_, ApiError>(())
+    };
+    match marked.await {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!("volume {}: no marker for a folder", m.volume_id);
+            e.log_internal();
+            false
+        }
+    }
 }
 
 async fn delete_locked(st: &AppState, m: &Mount, rel: &str, node: &Node) -> ApiResult<()> {
+    let kept = m.is_hashed() || keep_parent(m, &op(st, m).await?, rel).await;
+    delete_kept(st, m, rel, node, kept).await
+}
+
+/// `delete_locked` after `keep_parent`, with its answer.
+async fn delete_kept(
+    st: &AppState,
+    m: &Mount,
+    rel: &str,
+    node: &Node,
+    kept: bool,
+) -> ApiResult<()> {
     if !m.is_hashed() {
         let op = op(st, m).await?;
         if node.is_dir {
@@ -1590,7 +1714,9 @@ async fn delete_locked(st: &AppState, m: &Mount, rel: &str, node: &Node) -> ApiR
         } else {
             op.delete(&backend_path(m, rel, false)).await?;
         }
-        keep_parent(m, &op, rel).await?;
+        if !kept {
+            keep_parent(m, &op, rel).await;
+        }
     }
     // Hashed blobs are reclaimed later by GC.
     delete_subtree_rows(st, m.volume_id, rel).await?;
@@ -1719,19 +1845,24 @@ async fn remove_empty_dir(st: &AppState, m: &Mount, rel: &str) -> ApiResult<bool
     .bind(rel)
     .fetch_one(&st.db)
     .await?;
-    if has_rows || (!m.is_hashed() && !is_empty_dir(st, m, rel).await?) {
+    if has_rows {
         return Ok(false);
     }
     if !m.is_hashed() {
         let op = op(st, m).await?;
+        // (Checked after the parent's marker is written, right before the
+        // delete. A parent that now has a marker is fine either way.)
+        let kept = keep_parent(m, &op, rel).await;
+        if !is_empty_dir(st, m, rel).await? {
+            return Ok(false);
+        }
         match op.delete(&backend_path(m, rel, true)).await {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        // (Gone already: a parent marker not put back is only logged.)
-        if let Err(e) = keep_parent(m, &op, rel).await {
-            e.log_internal();
+        if !kept {
+            keep_parent(m, &op, rel).await;
         }
     }
     let (parent, name) = paths::split(rel).ok_or_else(|| bad("cannot delete the root"))?;
