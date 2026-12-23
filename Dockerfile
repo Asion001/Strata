@@ -1,14 +1,14 @@
 # syntax=docker/dockerfile:1.7
 # Strata: one image with the Rust server and the built web app.
 
-FROM node:22-bookworm-slim AS web
+FROM node:22-trixie-slim AS web
 WORKDIR /web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
 COPY web/ ./
 RUN npm run build
 
-FROM rust:1-bookworm AS server
+FROM rust:1-trixie AS server
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
@@ -16,8 +16,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked -p strata-server && cp target/release/strata /strata
 
-FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tini curl \
+FROM debian:trixie-slim
+# Security fixes newer than the base image. CI passes the date, so a cached
+# layer is at most a day old.
+ARG APT_REFRESH=
+RUN echo "packages as of ${APT_REFRESH:-the build}" \
+    && apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends ca-certificates tini curl \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --home /var/lib/strata strata \
     && mkdir -p /data /var/lib/strata && chown strata /data /var/lib/strata
