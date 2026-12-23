@@ -2,6 +2,8 @@
 //! offline, and nothing recreates the folder on the disk underneath.
 
 mod common;
+#[path = "common/hook.rs"]
+mod hook;
 
 use axum::http::StatusCode;
 use common::*;
@@ -302,4 +304,94 @@ async fn deleting_a_local_connection_removes_its_marker() {
     t.ok("DELETE", &format!("/api/connections/{id}"), json!({}))
         .await;
     assert!(!dir.join(".strata-probe").exists(), "marker left behind");
+}
+
+async fn local(t: &TestApp, path: &str) -> i64 {
+    let c = json!({"name": path, "config": {"kind": "local", "path": path}});
+    let v = t.ok("POST", "/api/connections", c).await;
+    v["id"].as_i64().unwrap()
+}
+
+async fn set_config(t: &TestApp, id: i64, enc: Vec<u8>) {
+    sqlx::query("UPDATE connections SET config_enc = $2 WHERE id = $1")
+        .bind(id)
+        .bind(enc)
+        .execute(&t.st.db)
+        .await
+        .unwrap();
+    t.st.forget_operator(id);
+}
+
+#[tokio::test]
+async fn probes_say_what_is_wrong() {
+    let Some(t) = app().await else { return };
+    let id = local(&t, "disk").await;
+    let view = || async { t.get(&format!("/api/connections/{id}")).await.1 };
+    // Reads work, writes don't.
+    let layer = hook::failing("write", |_| true);
+    hook::hook(&t.st, id, layer).await;
+    // (Writes are tried by the full check: every ten minutes, or when asked.)
+    assert_eq!(health::probe_one(&t.st, id, true, false).await, Some(0));
+    assert_eq!(view().await["health"], "degraded");
+    t.st.ops.clear();
+    assert_eq!(health::probe_one(&t.st, id, true, false).await, Some(0));
+    assert_eq!(view().await["health"], "ok");
+
+    // One at a time.
+    let running = t.st.probe_locks.get(&id).unwrap().clone();
+    let running = running.lock().await;
+    assert_eq!(health::probe_one(&t.st, id, false, true).await, None);
+    drop(running);
+    // Deleted meanwhile.
+    assert_eq!(health::probe_one(&t.st, 999, true, true).await, None);
+
+    // Settings that name no folder, or can't be read at all.
+    let outside = strata_storage::ConnectionConfig::Local {
+        path: "../x".into(),
+    };
+    set_config(&t, id, t.st.encrypt_config(&outside).unwrap()).await;
+    assert_eq!(health::probe_one(&t.st, id, true, true).await, Some(1));
+    let v = view().await;
+    assert_eq!(
+        (&v["health"], &v["health_reason"]),
+        (&json!("degraded"), &json!("failed"))
+    );
+    set_config(&t, id, vec![0]).await;
+    for failures in [2, 3] {
+        assert_eq!(
+            health::probe_one(&t.st, id, true, true).await,
+            Some(failures)
+        );
+    }
+    let row: (String, String) =
+        sqlx::query_as("SELECT health, health_reason FROM connections WHERE id = $1")
+            .bind(id)
+            .fetch_one(&t.st.db)
+            .await
+            .unwrap();
+    assert_eq!(row, ("offline".to_string(), "misconfigured".to_string()));
+    // A server that starts now knows that it is offline.
+    t.st.offline.clear();
+    health::load(&t.st).await.unwrap();
+    assert!(t.st.offline.contains_key(&id));
+}
+
+#[tokio::test]
+async fn a_folder_from_before_markers_gets_one_once_it_holds_something() {
+    let Some(t) = app().await else { return };
+    let id = local(&t, "disk").await;
+    let disk = t.dir.path().join("local/disk");
+    let marker = disk.join(format!(".strata-probe/conn-{id}"));
+    std::fs::remove_file(&marker).unwrap();
+    sqlx::query("UPDATE connections SET root_marker = FALSE")
+        .execute(&t.st.db)
+        .await
+        .unwrap();
+    t.st.forget_operator(id);
+    // Empty: it may be the mount point of a disk that isn't there.
+    assert_eq!(health::probe_one(&t.st, id, true, true).await, Some(0));
+    assert!(!marker.exists());
+    std::fs::write(disk.join("f"), "f").unwrap();
+    assert_eq!(health::probe_one(&t.st, id, true, true).await, Some(0));
+    assert!(marker.exists());
 }

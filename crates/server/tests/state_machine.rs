@@ -431,8 +431,9 @@ fn minio() -> Option<u16> {
                         return None;
                     }
                 };
+                // (On a busy machine it may not answer right away.)
                 let mut r = c
-                    .exec(ExecCommand::new(["sh", "-c", "mc alias set l http://127.0.0.1:9000 minioadmin minioadmin && mc mb l/prop"]))
+                    .exec(ExecCommand::new(["sh", "-c", "until mc alias set l http://127.0.0.1:9000 minioadmin minioadmin; do sleep 0.2; done; mc mb l/prop"]))
                     .await
                     .unwrap();
                 let _ = r.stdout_to_vec().await;
@@ -1137,6 +1138,13 @@ fn refused_markers_stop_neither_uploads_nor_deletes() {
         assert!(s.apply(&Op::Move("b/x/g".into(), "g".into())).await);
         assert!(s.apply(&Op::Delete("b/x/f".into())).await);
         assert!(keys(&op, &root).await.is_empty());
+        // A folder that is only a marker moves out, too.
+        let admin = s.t.ok("GET", "/api/connections", json!(null)).await;
+        let admin = admin.as_array().unwrap().iter().find(|c| c["name"] == "s3").unwrap();
+        let direct = s.t.st.operator(admin["id"].as_i64().unwrap()).await.unwrap();
+        direct.create_dir(&format!("{root}/y/e/")).await.unwrap();
+        assert!(s.apply(&Op::Move("b/y/e".into(), "e".into())).await);
+        assert!(keys(&op, &root).await.is_empty());
     });
 }
 
@@ -1196,5 +1204,44 @@ fn a_change_while_the_marker_is_written_survives_a_move() {
         assert!(changed.load(std::sync::atomic::Ordering::SeqCst), "the marker was written");
         let kept = direct.read(&key).await.expect("the changed file is still there");
         assert_eq!(kept.to_bytes().as_ref(), b"changed meanwhile");
+    });
+}
+
+/// A move on S3 (copy, then delete) that has to leave something behind says
+/// so: here a name Strata doesn't show.
+#[test]
+fn a_move_on_raw_s3_says_what_stayed_behind() {
+    let Some(mut s) = Sut::init_test(&Model::new()) else {
+        return;
+    };
+    rt().block_on(async {
+        let root = raw_s3_at_b(&mut s).await;
+        let op = s.t.st.operator(s.s3).await.unwrap();
+        let odd = "x".repeat(300);
+        // (S3 itself takes it; MinIO's own disk has a limit of 255.)
+        let odd = if op.write(&format!("{root}/d/{odd}"), "x").await.is_ok() {
+            odd
+        } else {
+            let odd = "bell\u{7}".to_string();
+            op.write(&format!("{root}/d/{odd}"), "x").await.unwrap();
+            odd
+        };
+        assert!(s.upload("b/d/f", b"x").await);
+        let (ok, v) = s
+            .status(
+                "POST",
+                "/api/files/move",
+                json!({"from": "b/d", "to": "b/e"}),
+            )
+            .await;
+        assert!(!ok);
+        assert!(
+            v["error"].as_str().unwrap().contains("could not be moved"),
+            "{v}"
+        );
+        assert_eq!(
+            keys(&op, &root).await,
+            ["d/".into(), format!("d/{odd}"), "e/".into(), "e/f".into()]
+        );
     });
 }

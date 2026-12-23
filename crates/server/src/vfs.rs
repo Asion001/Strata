@@ -795,11 +795,7 @@ async fn check_no_file_above(m: &Mount, op: &opendal::Operator, rel: &str) -> Ap
             }
             Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => {}
-            // A filesystem's "not a directory": a file further up.
-            Err(e) => match ApiError::from(e) {
-                ApiError::NotFound => {}
-                e => return Err(e),
-            },
+            Err(e) => return Err(e.into()),
         }
     }
     Ok(())
@@ -923,9 +919,7 @@ async fn make_new_parents(
     op: &opendal::Operator,
     rel: &str,
 ) -> ApiResult<()> {
-    let Some((parent, _)) = paths::split(rel) else {
-        return Ok(());
-    };
+    let (parent, _) = paths::split(rel).unwrap_or_default();
     if !has_no_folders(m) || parent.is_empty() || get_node(st, m.volume_id, parent).await?.is_some()
     {
         return Ok(());
@@ -1234,13 +1228,8 @@ async fn digest_node(st: &AppState, m: &Mount, rel: &str, node: &Node) -> ApiRes
 /// against metadata, and that a raw `If-Match` carries a base hash (raw
 /// metadata can be too coarse to see every change, so one without is
 /// refused with 428 rather than trusted). The content itself is compared
-/// once, under the lock (`recheck_raw_base`). Returns the version seen.
-async fn verify_raw_base(
-    st: &AppState,
-    m: &Mount,
-    rel: &str,
-    expect: &Expect,
-) -> ApiResult<Option<Node>> {
+/// once, under the lock (`recheck_raw_base`).
+async fn verify_raw_base(st: &AppState, m: &Mount, rel: &str, expect: &Expect) -> ApiResult<()> {
     let current = current_file(st, m, rel).await?;
     check_expect(expect, current.as_ref())?;
     if let (Expect::Etag { base, .. }, Some(n)) = (expect, &current) {
@@ -1255,39 +1244,28 @@ async fn verify_raw_base(
             return Err(ApiError::PreconditionFailed(Some(etag_for(n))));
         }
     }
-    Ok(current)
+    Ok(())
 }
 
-/// Under the lock: the version must still be the one `verify_raw_base`
-/// checked, and the content still the base. Metadata alone can miss a
+/// Under the lock: the version must still be the expected one, and the
+/// content still the base. Metadata alone can miss a
 /// same-size rewrite within the backend's timestamp granularity (a second,
 /// or a kernel tick), so the content is hashed again (at most 5 MB).
-async fn recheck_raw_base(
-    st: &AppState,
-    m: &Mount,
-    rel: &str,
-    expect: &Expect,
-    verified: &Option<Node>,
-) -> ApiResult<()> {
+async fn recheck_raw_base(st: &AppState, m: &Mount, rel: &str, expect: &Expect) -> ApiResult<()> {
     let now = current_file(st, m, rel).await?;
     check_expect(expect, now.as_ref())?;
-    if let (Some(a), Some(b)) = (verified, &now) {
-        let same = etag_for(a) == etag_for(b);
-        if !same {
-            return Err(ApiError::PreconditionFailed(Some(etag_for(b))));
-        }
-        if let Expect::Etag {
+    if let Some(b) = &now
+        && let Expect::Etag {
             base: Some(base), ..
         } = expect
-            && match digest_node(st, m, rel, b).await {
-                Ok(h) => h != *base,
-                // It changed again while being read: not the base either.
-                Err(ApiError::Conflict(_)) => true,
-                Err(e) => return Err(e),
-            }
-        {
-            return Err(ApiError::PreconditionFailed(Some(etag_for(b))));
+        && match digest_node(st, m, rel, b).await {
+            Ok(h) => h != *base,
+            // It changed again while being read: not the base either.
+            Err(ApiError::Conflict(_)) => true,
+            Err(e) => return Err(e),
         }
+    {
+        return Err(ApiError::PreconditionFailed(Some(etag_for(b))));
     }
     Ok(())
 }
@@ -1297,7 +1275,8 @@ async fn recheck_raw_base(
 /// meanwhile is locked too.
 async fn lock_overlapping_raw(st: &AppState, m: &Mount) -> ApiResult<VolumeLock> {
     let mut ids = overlapping_raw_volumes(st, m).await?;
-    for _ in 0..3 {
+    // (Goes round only when another volume was just put there.)
+    loop {
         let l = lock_volumes(st, &ids).await?;
         let now = overlapping_raw_volumes(st, m).await?;
         if now.iter().all(|v| ids.contains(v)) {
@@ -1306,7 +1285,6 @@ async fn lock_overlapping_raw(st: &AppState, m: &Mount) -> ApiResult<VolumeLock>
         l.release().await?;
         ids = now;
     }
-    Err(conflict("the storage layout kept changing; try again"))
 }
 
 /// Raw volumes whose folders overlap this one's on the same storage
@@ -1392,11 +1370,8 @@ fn skip_bytes(
     })
 }
 
-/// Current state of a file for a precondition check (None if missing).
+/// Current state of a raw file for a precondition check (None if missing).
 async fn current_file(st: &AppState, m: &Mount, rel: &str) -> ApiResult<Option<Node>> {
-    if m.is_hashed() {
-        return get_node(st, m.volume_id, rel).await;
-    }
     match stat(st, m, rel).await {
         Ok(n) => Ok(Some(n)),
         Err(ApiError::NotFound) => Ok(None),
@@ -1602,9 +1577,9 @@ pub async fn write_stream_if(
         let early = if *expect != Expect::Any {
             // Metadata checks run before the lock; the (up to 5 MB) content
             // comparison against the base runs once, under the lock.
-            let verified = verify_raw_base(st, m, rel, expect).await?;
+            verify_raw_base(st, m, rel, expect).await?;
             let l = lock_overlapping_raw(st, m).await?;
-            recheck_raw_base(st, m, rel, expect, &verified).await?;
+            recheck_raw_base(st, m, rel, expect).await?;
             Some(l)
         } else {
             None
@@ -1748,9 +1723,7 @@ pub async fn delete_if_unchanged(
 /// above shows it. Returns false when it couldn't be done: that never stops
 /// a delete (a full bucket refuses the marker), it is tried again after.
 async fn keep_parent(m: &Mount, op: &opendal::Operator, rel: &str) -> bool {
-    let Some((parent, _)) = paths::split(rel) else {
-        return true;
-    };
+    let (parent, _) = paths::split(rel).unwrap_or_default();
     if !has_no_folders(m) || (parent.is_empty() && m.base_path.is_empty()) {
         return true;
     }
@@ -1804,6 +1777,16 @@ async fn delete_kept(
 
 // ---------------------------------------------------------------- move / copy
 
+/// The destination of a move or copy must be free. Only a clear "not found"
+/// says so: a storage error is no reason to write over what may be there.
+async fn refuse_taken(st: &AppState, m: &Mount, rel: &str) -> ApiResult<()> {
+    match stat(st, m, rel).await {
+        Err(ApiError::NotFound) => Ok(()),
+        Err(e) => Err(e),
+        Ok(_) => Err(conflict("destination already exists")),
+    }
+}
+
 /// Move (or rename) `from` to `to` in the user's tree.
 ///
 /// * a mount point: the mount itself moves, no data is touched;
@@ -1817,9 +1800,7 @@ pub async fn move_path(st: &AppState, user_id: i64, from: &str, to: &str) -> Api
         return Err(conflict("something is mounted at the destination"));
     }
     let (dm, drel) = mounts::resolve(st, user_id, to).await?;
-    if stat(st, &dm, &drel).await.is_ok() {
-        return Err(conflict("destination already exists"));
-    }
+    refuse_taken(st, &dm, &drel).await?;
     let is_mount_point = all.iter().any(|m| m.path == from);
     let source = if is_mount_point {
         None
@@ -1876,11 +1857,8 @@ async fn children(st: &AppState, m: &Mount, rel: &str) -> ApiResult<Vec<Node>> {
     .await?)
 }
 
-/// Is a folder empty on its storage (backend for raw, tree for hashed)?
+/// Is a raw folder empty on its storage?
 async fn is_empty_dir(st: &AppState, m: &Mount, rel: &str) -> ApiResult<bool> {
-    if m.is_hashed() {
-        return Ok(children(st, m, rel).await?.is_empty());
-    }
     let dir = backend_path(m, rel, true);
     let entries = op(st, m).await?.list(&dir).await?;
     let me = dir.trim_start_matches('/');
@@ -1938,11 +1916,8 @@ async fn remove_empty_dir(st: &AppState, m: &Mount, rel: &str) -> ApiResult<bool
         if !is_empty_dir(st, m, rel).await? {
             return Ok(false);
         }
-        match op.delete(&backend_path(m, rel, true)).await {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
+        // (Deleting what is gone already is no error, on any backend.)
+        op.delete(&backend_path(m, rel, true)).await?;
         if !kept {
             keep_parent(m, &op, rel).await;
         }
@@ -2071,14 +2046,7 @@ async fn move_within(
     } else {
         None
     };
-    let op = if m.is_hashed() {
-        None
-    } else {
-        Some(op(st, m).await?)
-    };
-    let native_rename = local_dir.is_some()
-        || (!is_dir && op.as_ref().is_some_and(|o| o.info().capability().rename));
-    if !m.is_hashed() && !native_rename {
+    if !m.is_hashed() && local_dir.is_none() {
         // No native rename (e.g. S3): copy then delete, still in one volume.
         let left = move_tree(st, m, from, m, to, is_dir).await?;
         if left > 0 {
@@ -2091,22 +2059,19 @@ async fn move_within(
     // Backend rename, cache update and journal entry under one volume lock.
     let lock = lock_volume(st, m.volume_id).await?;
     // The destination was free when the move started; make sure it still is.
-    if stat(st, m, to).await.is_ok() {
-        return Err(conflict("destination already exists"));
-    }
-    if !m.is_hashed() {
-        if let Some(root) = local_dir {
-            // Local folders: a real rename(2), also for directories.
-            let a = root.join(paths::join(&m.base_path, from));
-            let b = root.join(paths::join(&m.base_path, to));
-            if let Some(p) = b.parent() {
-                tokio::fs::create_dir_all(p).await.map_err(io_error)?;
-            }
-            tokio::fs::rename(&a, &b).await.map_err(io_error)?;
-        } else if let Some(op) = &op {
-            op.rename(&backend_path(m, from, false), &backend_path(m, to, false))
-                .await?;
-        }
+    refuse_taken(st, m, to).await?;
+    if let Some(root) = local_dir {
+        // Local folders: a real rename(2), also for directories.
+        // (Asking for the operator checks that the disk is there.)
+        op(st, m).await?;
+        let (parent, _) = paths::split(to).unwrap();
+        let base = root.join(&m.base_path);
+        tokio::fs::create_dir_all(base.join(parent))
+            .await
+            .map_err(io_error)?;
+        tokio::fs::rename(base.join(from), base.join(to))
+            .await
+            .map_err(io_error)?;
     }
     let (op_, on) = paths::split(from).unwrap();
     let (np, nn) = paths::split(to).unwrap();
@@ -2209,9 +2174,7 @@ pub async fn copy_path(st: &AppState, user_id: i64, from: &str, to: &str) -> Api
     check_move_target(from, to)?;
     let (sm, srel) = mounts::resolve(st, user_id, from).await?;
     let (dm, drel) = mounts::resolve(st, user_id, to).await?;
-    if drel.is_empty() || stat(st, &dm, &drel).await.is_ok() {
-        return Err(conflict("destination already exists"));
-    }
+    refuse_taken(st, &dm, &drel).await?;
     check_not_into_itself(&sm, &srel, &dm, &drel)?;
     // Refuse before a partial copy into read-only storage.
     ensure_writable(st, &dm).await?;

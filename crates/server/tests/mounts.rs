@@ -80,9 +80,25 @@ async fn removing_a_mount_twice_at_once_removes_it_once() {
     assert_eq!(mount(&t, "m", c, "", "raw").await.0, StatusCode::OK);
     let id = mount_id(&t, "m").await;
     let uri = format!("/api/mounts/{id}");
-    let ((a, _), (b, _)) = tokio::join!(
+    // Not while another one is inside it.
+    let other = local(&t, "other").await;
+    assert_eq!(mount(&t, "m/in", other, "", "raw").await.0, StatusCode::OK);
+    let (s, v) = t.json("DELETE", &uri, json!(null)).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let inner = mount_id(&t, "m/in").await;
+    t.ok("DELETE", &format!("/api/mounts/{inner}"), json!(null))
+        .await;
+    // Both have found the mount by the time either may remove it.
+    let (tx, held) = strata_server::mounts::lock_layout(&t.st).await.unwrap();
+    let release = async {
+        queued(t.st.layout_lock.clone(), 2).await;
+        tx.rollback().await.unwrap();
+        drop(held);
+    };
+    let ((a, _), (b, _), ()) = tokio::join!(
         t.json("DELETE", &uri, json!(null)),
-        t.json("DELETE", &uri, json!(null))
+        t.json("DELETE", &uri, json!(null)),
+        release
     );
     let mut got = [a, b];
     got.sort();

@@ -50,6 +50,8 @@ proptest-state-machine = "0.9"
 testcontainers-modules = { version = "0.15", features = ["minio"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+tokio-tungstenite = "0.29"
+libc = "0.2"
 criterion = { version = "0.5", features = ["async_tokio"] }
 
 [[bench]]

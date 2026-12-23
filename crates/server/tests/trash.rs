@@ -1496,3 +1496,50 @@ async fn keep_going_reports_each_path_of_a_batch_delete() {
     assert_eq!(status, 404);
     assert_eq!(t.download("B/d.txt").await, b"d");
 }
+
+#[tokio::test]
+async fn items_on_a_storage_that_is_away_stay_in_the_trash() {
+    let Some(t) = app().await else { return };
+    let c = local_conn(&t, "disk", "disk").await;
+    let mount = json!({"path": "D", "connection_id": c, "mode": "raw"});
+    t.ok("POST", "/api/mounts", mount).await;
+    t.upload("D/raw", b"raw").await;
+    t.upload("hashed", b"hashed").await;
+    delete(&t, &["D/raw", "hashed"]).await;
+    let (disk, away) = (t.dir.path().join("local/disk"), t.dir.path().join("away"));
+    std::fs::rename(&disk, &away).unwrap();
+
+    // The others go; it stays, and the answer says so.
+    let v = t.ok("POST", "/api/trash/empty", json!({})).await;
+    assert_eq!(v, json!({"purged": 1, "failed": 1}));
+    let id = id_of(&items(&t).await, "D/raw");
+    sqlx::query("UPDATE trash SET purge_after = now() - interval '1 day'")
+        .execute(&t.st.db)
+        .await
+        .unwrap();
+    let purged = strata_server::trash::purge_expired(&t.st).await.unwrap();
+    assert_eq!(purged, 0);
+
+    // Back again: nothing was lost.
+    std::fs::rename(&away, &disk).unwrap();
+    assert_eq!(restore(&t, id).await, "D/raw");
+    assert_eq!(t.download("D/raw").await, b"raw");
+}
+
+#[tokio::test]
+async fn storage_without_a_trash_says_so() {
+    let Some(t) = app().await else { return };
+    let c = local_conn(&t, "disk", "disk").await;
+    let mount = json!({"path": "D", "connection_id": c, "mode": "raw"});
+    t.ok("POST", "/api/mounts", mount).await;
+    t.upload("D/f", b"f").await;
+    let all = strata_server::mounts::user_mounts(&t.st, 1).await.unwrap();
+    let mut m = all.iter().find(|m| m.path == "D").unwrap().clone();
+    m.connection_kind = "ftp".into();
+    let r = strata_server::trash::trash(&t.st, 1, "D/f", &m, "f").await;
+    assert!(matches!(
+        r,
+        Err(strata_server::error::ApiError::BadRequest(_))
+    ));
+    assert_eq!(t.download("D/f").await, b"f");
+}
