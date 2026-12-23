@@ -1,13 +1,15 @@
 //! The files-only Nextcloud-compatible API the official phone apps talk
-//! to: sign-in, server status and OCS. Wire formats are in
+//! to: sign-in, server status, OCS, WebDAV and previews. Wire formats are in
 //! `strata-nc-compat`.
 //!
 //! Every route takes HTTP Basic with an **app password** only (never the
 //! account's own password, nor the web app's session cookie), so these
 //! paths can be reachable where the web app sits behind an identity proxy.
 
+mod dav;
 mod login;
 mod ocs;
+mod preview;
 
 use axum::Router;
 use axum::extract::FromRequestParts;
@@ -55,9 +57,17 @@ pub fn router() -> Router<AppState> {
             )
             .route(&format!("{base}/{{*rest}}"), any(ocs::unknown));
     }
+    r = r
+        .route("/remote.php/{*rest}", any(dav::handle))
+        .route("/index.php/core/preview", get(preview::get))
+        .route("/index.php/core/preview.png", get(preview::get))
+        .route(
+            "/index.php/apps/files/api/v1/thumbnail/{x}/{y}/{*file}",
+            get(preview::thumbnail),
+        );
     // Anything else of theirs is simply not here (never the web app's page,
     // which the fallback would answer with).
-    for p in ["/index.php", "/remote.php", "/public.php", "/ocs"] {
+    for p in ["/index.php", "/public.php", "/ocs"] {
         r = r.route(
             &format!("{p}/{{*rest}}"),
             any(|| async { StatusCode::NOT_FOUND }),

@@ -10,7 +10,7 @@ use tower_http::trace::TraceLayer;
 
 use crate::state::AppState;
 use crate::{
-    app_passwords, auth, connections, files, journal, mounts, shares, thumbs, trash, uploads,
+    app_passwords, auth, connections, files, journal, mounts, previews, shares, trash, uploads,
 };
 
 /// Marks a response that must not be compressed on the fly: file contents,
@@ -124,7 +124,7 @@ pub fn router(st: AppState) -> Router {
                 .put(files::put_content)
                 .layer(DefaultBodyLimit::max(files::MAX_EDIT_BYTES + 1)),
         )
-        .route("/files/thumb", get(thumbs::get))
+        .route("/files/thumb", get(previews::get))
         .route("/files/image", get(files::image))
         .route("/files/mkdir", post(files::mkdir))
         .route("/files/move", post(files::move_))

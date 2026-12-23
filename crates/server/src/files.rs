@@ -110,6 +110,7 @@ pub async fn serve(
         // A different validator for the image route's different headers.
         safe::Purpose::ImagePreview => format!("\"r3i-{}\"", vfs::version(node)),
         safe::Purpose::Content { .. } => vfs::etag_for(node),
+        safe::Purpose::Dav => format!("\"{}\"", vfs::version(node)),
     });
     // Coarse raw versions can stay the same across a change: never 304 them.
     if let (Some(et), Some(inm)) = (&etag, headers.get(header::IF_NONE_MATCH))

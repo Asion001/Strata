@@ -34,6 +34,7 @@ async fn main() -> Result<()> {
     // Before serving: overlap checks must never see stale locations.
     strata_server::connections::backfill_locations(&st).await;
     background::spawn(st.clone());
+    tokio::spawn(strata_server::previews::run_pruner(st.clone()));
     strata_server::journal::spawn_listener(st.clone());
     let app = routes::router(st);
     let listener = tokio::net::TcpListener::bind(&bind).await?;
