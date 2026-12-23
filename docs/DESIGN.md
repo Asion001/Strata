@@ -373,6 +373,10 @@ browsing, previews, downloads, uploads (large ones in parts) and changes work.
   * *Favorites* (`favorites`) belong to a user and to the row of the item,
     which stays with it through renames and moves; a move to other storage
     takes them along. Deleting the item ends them.
+  * *Deleted files* (`dav/trashbin/`) are the trash of the web app: listed,
+    put back where they were, or deleted for good. An item's address holds its
+    name and its id, and both must fit before anything is deleted. What is in
+    a deleted folder isn't shown.
   * *A photo keeps its own date* (`X-OC-MTime`), on local raw folders also on
     disk, except where the storage can't be told one (S3 raw).
   * *Move, copy, delete* follow the web app's rules: what is replaced or deleted

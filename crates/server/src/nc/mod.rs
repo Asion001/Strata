@@ -12,6 +12,7 @@ mod ocs;
 pub mod parts;
 mod preview;
 mod search;
+mod trashbin;
 mod write;
 
 use axum::Router;

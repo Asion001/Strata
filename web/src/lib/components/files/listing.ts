@@ -66,6 +66,11 @@ export class Selection {
     }
   }
 
+  /** Select every name (keeps the anchor). */
+  selectAll(order: string[]) {
+    for (const n of order) this.names.add(n);
+  }
+
   /** Select all, or clear when everything is already selected. */
   toggleAll(order: string[]) {
     if (order.length && order.every((n) => this.names.has(n))) this.clear();

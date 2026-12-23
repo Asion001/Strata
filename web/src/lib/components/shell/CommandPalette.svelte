@@ -6,6 +6,8 @@
   import { bytes } from '$lib/format';
   import { cn } from '$lib/utils';
   import { palette } from '$lib/palette.svelte';
+  import { openShortcuts } from '$lib/shortcuts.svelte';
+  import KeyboardIcon from '@lucide/svelte/icons/keyboard';
   import { session } from '$lib/session.svelte';
   import FileIcon from '$lib/components/files/FileIcon.svelte';
   import SearchIcon from '@lucide/svelte/icons/search';
@@ -15,7 +17,7 @@
   import type { Component } from 'svelte';
 
   type Hit = Schemas['SearchHit'];
-  type Item = { id: string; label: string; detail?: string; href: string; icon?: Component; hit?: Hit };
+  type Item = { id: string; label: string; detail?: string; href?: string; run?: () => void; icon?: Component; hit?: Hit };
 
   let el = $state<HTMLDialogElement | null>(null);
   let input = $state<HTMLInputElement | null>(null);
@@ -32,6 +34,7 @@
     ...pages
       .filter((p) => p.label.toLowerCase().includes(q.trim().toLowerCase()))
       .map((p) => ({ id: 'page:' + p.href, label: p.label, href: p.href, icon: p.icon })),
+    ...('keyboard shortcuts'.includes(q.trim().toLowerCase()) ? [{ id: 'cmd:shortcuts', label: 'Keyboard shortcuts', run: openShortcuts, icon: KeyboardIcon }] : []),
     ...hits.map((h) => ({ id: 'file:' + h.path, label: h.name, detail: h.path, href: h.is_dir ? folderHref(h.path) : fileHref(h.path), hit: h }))
   ]);
 
@@ -71,7 +74,8 @@
   function choose(it: Item | undefined) {
     if (!it) return;
     palette.open = false;
-    goto(it.href);
+    if (it.run) it.run();
+    else if (it.href) goto(it.href);
   }
 
   function onkeydown(e: KeyboardEvent) {

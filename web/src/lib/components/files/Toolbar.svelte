@@ -14,6 +14,11 @@
   let { c }: { c: FilesController } = $props();
   let fileInput: HTMLInputElement;
   let folderInput: HTMLInputElement;
+  // (Also from the folder's right-click menu.)
+  $effect(() => {
+    c.chooseFiles = () => fileInput.click();
+    c.chooseFolder = () => folderInput.click();
+  });
 </script>
 
 <header class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-border px-4 py-2.5">
