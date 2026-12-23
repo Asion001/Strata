@@ -17,6 +17,11 @@ from pathlib import Path
 ROOT = Path(os.environ.get("CRITERION_DIR", "target/criterion"))
 # A regression past this share of the base median fails the comparison.
 THRESHOLD = 0.10
+# A few nanoseconds either way is code layout, not the change: a pure
+# function no change had touched (range/parse, 38 ns) measured +25% twice
+# once base and head were built apart. Slower by less than this isn't a
+# regression, whatever the percentage.
+NOISE_NS = 20
 
 # id: (what, limit, kind). "p95_ms": the 95th percentile of per-iteration
 # time across Criterion's samples, under `limit` ms. "gbps": bytes per second
@@ -106,7 +111,7 @@ def compare(base, head, failed_out=None, only=None):
             new.append(bench)
             continue
         delta = (h - b) / b
-        bad = delta > THRESHOLD
+        bad = delta > THRESHOLD and h - b > NOISE_NS
         mark = "❌" if bad else ("🟢" if delta < -THRESHOLD else "")
         rows.append(f"| `{bench}` | {fmt_ns(b)} | {fmt_ns(h)} | {delta:+.1%} | {mark} |")
         if bad:

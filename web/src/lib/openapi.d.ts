@@ -983,7 +983,7 @@ export interface components {
              * @description A delete (without `keep_going`) that failed part-way: the trash ids
              *     of the items it had already moved to the trash, for an undo.
              */
-            trash_ids: number[] | null;
+            trash_ids?: number[] | null;
         };
         /** @description What is in the way of a write, move or copy. */
         Existing: {
