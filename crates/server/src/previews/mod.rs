@@ -267,18 +267,23 @@ pub async fn render(
         content_type: format.content_type(),
         key: key.clone(),
     };
-    if let Some(b) = read_cached(&path).await {
+    // A coarse version (whole-second mtime, no etag) misses a same-size
+    // rewrite within its second, so a preview counts only if it was made
+    // after that second ended.
+    let not_before =
+        vfs::is_coarse(node).then(|| SystemTime::from(node.mtime) + Duration::from_secs(1));
+    if let Some(b) = read_cached(&path, not_before).await {
         return Ok(done(b));
     }
     let _flight = st.previews.stripe(&key).lock().await;
     // Made meanwhile by the request we waited for?
-    if let Some(b) = read_cached(&path).await {
+    if let Some(b) = read_cached(&path, not_before).await {
         return Ok(done(b));
     }
     // A file already found to have no preview isn't read again for a day
     // (a changed file has another key).
     let none = path.with_extension("none");
-    if fresh(&none, Duration::from_secs(86400)).await {
+    if fresh(&none, Duration::from_secs(86400), not_before).await {
         return Err(bad("no preview for this file"));
     }
     let _permit = st
@@ -300,11 +305,13 @@ pub async fn render(
     }
 }
 
-async fn fresh(p: &Path, within: Duration) -> bool {
+/// Whether `p` was written within `within`, and not before `not_before`.
+async fn fresh(p: &Path, within: Duration, not_before: Option<SystemTime>) -> bool {
     tokio::fs::metadata(p)
         .await
         .and_then(|m| m.modified())
         .ok()
+        .filter(|&t| not_before.is_none_or(|nb| t >= nb))
         .and_then(|t| t.elapsed().ok())
         .is_some_and(|age| age < within)
 }
@@ -340,7 +347,14 @@ async fn make(
         .map_err(|e| bad(format!("cannot decode image: {e}")))
 }
 
-async fn read_cached(path: &Path) -> Option<Vec<u8>> {
+/// A cached preview, unless it was written before `not_before`.
+async fn read_cached(path: &Path, not_before: Option<SystemTime>) -> Option<Vec<u8>> {
+    if let Some(nb) = not_before {
+        let written = tokio::fs::metadata(path).await.ok()?.modified().ok()?;
+        if written < nb {
+            return None;
+        }
+    }
     let b = tokio::fs::read(path).await.ok()?;
     // Mark it used (for pruning), at most once a day per file.
     let p = path.to_path_buf();
@@ -442,9 +456,11 @@ pub async fn respond(
         "private, no-cache"
     });
     let etag_value = HeaderValue::from_str(&etag).map_err(|e| ApiError::Internal(e.into()))?;
-    if headers
-        .get(header::IF_NONE_MATCH)
-        .is_some_and(|v| v.as_bytes() == etag.as_bytes())
+    // (Never for a coarse version: its key can outlive a rewrite.)
+    if !vfs::is_coarse(node)
+        && headers
+            .get(header::IF_NONE_MATCH)
+            .is_some_and(|v| v.as_bytes() == etag.as_bytes())
     {
         let mut resp = StatusCode::NOT_MODIFIED.into_response();
         let h = resp.headers_mut();
@@ -773,6 +789,31 @@ mod tests {
         assert_eq!(left.len(), 4);
         assert!(sub.join("f9.webp").exists() && !sub.join("f0.webp").exists());
         assert_eq!(prune_dir(&dir.path().join("missing"), 1), 0);
+    }
+
+    #[tokio::test]
+    async fn coarse_versions_need_a_preview_made_after_their_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.webp");
+        std::fs::write(&p, b"x").unwrap();
+        let written = std::fs::metadata(&p).unwrap().modified().unwrap();
+        let day = Duration::from_secs(86400);
+        let before = Some(written - Duration::from_secs(1));
+        let after = Some(written + Duration::from_secs(1));
+        assert_eq!(read_cached(&p, None).await.as_deref(), Some(&b"x"[..]));
+        assert!(read_cached(&p, before).await.is_some());
+        assert!(read_cached(&p, after).await.is_none());
+        assert!(
+            read_cached(&dir.path().join("missing"), before)
+                .await
+                .is_none()
+        );
+        assert!(fresh(&p, day, None).await && fresh(&p, day, before).await);
+        assert!(!fresh(&p, day, after).await);
+        // Which nodes are coarse: ours with whole seconds, not hashed ones.
+        let whole = format!("{:x}-{:x}", 16, 1_700_000_000u128 * 1_000_000_000);
+        assert!(vfs::is_coarse(&node("a.jpg", Some(&whole), 16, false)));
+        assert!(!vfs::is_coarse(&node("a.jpg", Some("h1"), 16, true)));
     }
 
     #[test]
