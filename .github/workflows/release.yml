@@ -1,0 +1,145 @@
+name: Release
+
+# release-please keeps a "release" pull request open with the next version
+# and its changelog, from the commit messages on main. Merging it makes the
+# tag and the GitHub release; then the jobs below add the programs, their
+# checksums and signatures, and the image as :vX.Y.Z.
+#
+# Off until the repository variable RELEASES is "on" and Actions may open pull
+# requests (CONTRIBUTING.md, "Releases").
+#
+# If a job fails after the release was made: run this workflow by hand on main
+# with the release's tag. It builds and publishes everything for that tag again.
+#
+# A pull request that changes how releases are built builds the programs too,
+# without publishing anything.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: An existing release (vX.Y.Z) to publish the files and image of again.
+        type: string
+        required: true
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/package.sh
+      - release-please-config.json
+
+concurrency:
+  group: release-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+jobs:
+  release-please:
+    if: >-
+      github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch'
+      || github.event_name == 'push' && vars.RELEASES == 'on')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    outputs:
+      # Empty when there is nothing to publish.
+      tag: ${{ steps.rp.outputs.release_created == 'true' && steps.rp.outputs.tag_name || inputs.tag }}
+    steps:
+      - id: rp
+        if: github.event_name == 'push'
+        uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  programs:
+    name: program (${{ matrix.target }})
+    needs: release-please
+    if: >-
+      !cancelled() && (github.event_name == 'pull_request'
+      || needs.release-please.outputs.tag)
+    strategy:
+      matrix:
+        include:
+          # (The older Ubuntu: its glibc runs on more systems.)
+          - { target: linux-amd64, runner: ubuntu-22.04 }
+          - { target: linux-arm64, runner: ubuntu-22.04-arm }
+          - { target: macos-arm64, runner: macos-15 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      # (No caches: what is published is built from the sources alone.)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # (The release's own commit, even if main has moved on.)
+          ref: ${{ needs.release-please.outputs.tag && format('refs/tags/{0}', needs.release-please.outputs.tag) || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - name: Build and pack
+        env:
+          NAME: strata-${{ needs.release-please.outputs.tag || 'test' }}-${{ matrix.target }}
+        run: scripts/package.sh "$NAME"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: program-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: sign and attach
+    needs: [release-please, programs]
+    if: needs.release-please.outputs.tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # the release's files
+      id-token: write # keyless signing
+      attestations: write # build provenance
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          pattern: program-*
+          merge-multiple: true
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Checksums and signatures
+        working-directory: dist
+        run: |
+          sha256sum -- *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          for f in *.tar.gz SHA256SUMS; do
+            cosign sign-blob --yes --bundle "$f.sigstore.json" "$f" >/dev/null
+          done
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release-please.outputs.tag }}
+        run: gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+
+  image:
+    needs: release-please
+    if: needs.release-please.outputs.tag
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    uses: ./.github/workflows/docker.yml
+    with:
+      version: ${{ needs.release-please.outputs.tag }}

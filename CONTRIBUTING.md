@@ -93,6 +93,17 @@ docs: explain hashed mounts
 Types: `feat`, `fix`, `perf`, `refactor`, `docs`, `test`, `build`, `ci`,
 `chore`. Releases and the changelog are generated from these.
 
+### Releases
+
+`release.yml` keeps a release pull request open with the next version and its
+changelog. Merging it tags `vX.Y.Z` and publishes the programs (Linux amd64 and
+arm64, macOS arm64), checksums, signatures and the image `:vX.Y.Z`.
+
+To switch it on, once: allow *GitHub Actions to create and approve pull
+requests* (Settings, Actions, General) and set the repository variable
+`RELEASES` to `on`. GitHub starts no checks on a pull request that Actions
+opened: close and reopen the release pull request to run them.
+
 ### Developer Certificate of Origin
 
 Every commit must be signed off under the
