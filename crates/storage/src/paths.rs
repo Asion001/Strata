@@ -94,4 +94,32 @@ mod tests {
         assert_eq!(split("a/b/c"), Some(("a/b", "c")));
         assert_eq!(split("c"), Some(("", "c")));
     }
+
+    #[test]
+    fn limits() {
+        // 16 names of 255 and their slashes: 4095 bytes, then 4096, 4097.
+        let long = vec!["a".repeat(255); 16].join("/");
+        assert!(normalize(&format!("{long}/")).is_ok());
+        assert_eq!(normalize(&format!("{long}//")), Err(PathError::TooLong));
+        assert!(validate_name(&"a".repeat(255)).is_ok());
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "a\nb",
+            &"a".repeat(256),
+            &"a".repeat(300),
+        ] {
+            assert!(validate_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn joins() {
+        assert_eq!(join("", ""), "");
+        assert_eq!(join("", "b"), "b");
+        assert_eq!(join("a", ""), "a");
+        assert_eq!(join("a/b", "c"), "a/b/c");
+    }
 }
