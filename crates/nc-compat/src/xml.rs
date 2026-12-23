@@ -61,7 +61,7 @@ pub fn parse(text: &str) -> Result<Element, BadXml> {
                     return Err(BadXml);
                 }
                 let name = e.local_name().as_ref().to_string();
-                if !is_name(&name) || ns.len() > MAX_NAME || RESERVED.contains(&ns.as_str()) {
+                if !is_name(&name) || !is_namespace(&ns) {
                     return Err(BadXml);
                 }
                 open.push(Element {
@@ -117,6 +117,14 @@ fn add_text(open: &mut [Element], text: &str) -> Result<(), BadXml> {
         None => return Err(BadXml),
     }
     Ok(())
+}
+
+/// Namespaces are addresses: none needs escaping (or grows by it).
+fn is_namespace(s: &str) -> bool {
+    s.len() <= MAX_NAME
+        && !RESERVED.contains(&s)
+        && s.bytes()
+            .all(|b| b.is_ascii_graphic() && !b"\"'&<>".contains(&b))
 }
 
 /// A name that can be written back as is (the reader takes nearly anything).
@@ -197,6 +205,7 @@ mod tests {
             &many,
             &long,
             "<xml:a/>",
+            "<a xmlns='\"'/>",
             "<x:a xmlns:x=\"http://www.w3.org/2000/xmlns/\"/>",
         ] {
             assert_eq!(parse(bad), Err(BadXml), "{bad:.40}");

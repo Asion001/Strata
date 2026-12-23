@@ -1,7 +1,8 @@
 //! Previews for the apps: the web app's thumbnails, by file id or path.
 
 use axum::extract::{Path, Query, State};
-use axum::http::HeaderMap;
+use axum::http::header::CACHE_CONTROL;
+use axum::http::{HeaderMap, HeaderValue};
 use axum::response::Response;
 use serde::Deserialize;
 use strata_storage::paths;
@@ -64,7 +65,14 @@ async fn respond(
     match thumbs::thumbnail(st, &m, &rel, &node, size, headers).await {
         // (None for this file: the apps show an icon.)
         Err(ApiError::BadRequest(_)) => Err(ApiError::NotFound),
-        r => r,
+        // (Asked about each time: the address stays the same when the file
+        // changes, unlike the web app's.)
+        Ok(mut resp) => {
+            resp.headers_mut()
+                .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
+            Ok(resp)
+        }
+        Err(e) => Err(e),
     }
 }
 

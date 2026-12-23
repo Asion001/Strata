@@ -314,7 +314,10 @@ async fn mounts_nest() {
 
 #[tokio::test]
 async fn folder_etags_change_with_anything_below() {
-    let Some(t) = app().await else { return };
+    // (As it is set by default: the web app's listings don't wait.)
+    let Some(t) = common::app_with(|c| c.raw_background_rescan = true).await else {
+        return;
+    };
     t.upload("a/b/c/x.txt", b"x").await;
     t.upload("other/y.txt", b"y").await;
     mount(&t, "disk", "a/b/disk", "raw").await;
@@ -410,6 +413,7 @@ async fn previews() {
             let (s, b, h) = p.req("GET", &uri, &[], "").await;
             assert_eq!(s, StatusCode::OK, "{uri}");
             assert_eq!(h["content-type"], "image/jpeg");
+            assert_eq!(h["cache-control"], "private, no-cache");
             let img = image::load_from_memory(&b).unwrap();
             assert_eq!(img.width(), 100, "{uri}");
         }

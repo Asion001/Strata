@@ -205,7 +205,7 @@ async fn propfind(
     if node.is_dir && !m.is_hashed() {
         // Changes made outside Strata: looked for first, so that they show
         // in the folder's ETag (which a Depth 0 asks for, to compare).
-        vfs::maybe_scan(st, &m, &rel).await?;
+        vfs::scan_now_if_stale(st, &m, &rel).await?;
     }
     let mounts = mounts::user_mounts(st, u.id).await?;
     // Read before the listing: a change in between is then still ahead.

@@ -261,13 +261,13 @@ mod tests {
         assert_eq!(
             one(&names(&[
                 (OC, "size"),
-                ("a\"b", "z"),
+                ("a:b", "z"),
                 ("", "y"),
                 (NC, "note")
             ])),
             "<d:href>/x%20y/</d:href><d:propstat><d:prop><oc:size>3</oc:size></d:prop>\
              <d:status>HTTP/1.1 200 OK</d:status></d:propstat>\
-             <d:propstat><d:prop><z xmlns=\"a&quot;b\"/><y xmlns=\"\"/><nc:note/></d:prop>\
+             <d:propstat><d:prop><z xmlns=\"a:b\"/><y xmlns=\"\"/><nc:note/></d:prop>\
              <d:status>HTTP/1.1 404 Not Found</d:status></d:propstat>"
         );
         assert!(!one(&names(&[(NC, "note")])).contains("200 OK"));

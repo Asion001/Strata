@@ -304,6 +304,16 @@ pub async fn list(st: &AppState, user_id: i64, path: &str) -> ApiResult<(Mount, 
 /// scanned before is answered from the cache while it is rescanned in the
 /// background (see `Config::raw_background_rescan`).
 pub async fn maybe_scan(st: &AppState, m: &Mount, rel: &str) -> ApiResult<()> {
+    scan_if_stale(st, m, rel, st.cfg.raw_background_rescan).await
+}
+
+/// `maybe_scan`, always waiting for the rescan: for clients that aren't told
+/// (over the change feed) once one in the background is done.
+pub async fn scan_now_if_stale(st: &AppState, m: &Mount, rel: &str) -> ApiResult<()> {
+    scan_if_stale(st, m, rel, false).await
+}
+
+async fn scan_if_stale(st: &AppState, m: &Mount, rel: &str, background: bool) -> ApiResult<()> {
     // None: never scanned; Some(fresh).
     let fresh: Option<bool> = sqlx::query_scalar(
         "SELECT scanned_at > now() - make_interval(secs => $3)
@@ -316,7 +326,7 @@ pub async fn maybe_scan(st: &AppState, m: &Mount, rel: &str) -> ApiResult<()> {
     .await?;
     match fresh {
         Some(true) => {}
-        Some(false) if st.cfg.raw_background_rescan => rescan_in_background(st, m, rel),
+        Some(false) if background => rescan_in_background(st, m, rel),
         _ => {
             scan_dir_inner(st, m, rel, true).await?;
         }
