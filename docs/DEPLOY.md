@@ -3,7 +3,47 @@
 Strata is one container (the Rust server, which also serves the web app) plus
 PostgreSQL 14+ with the `pg_trgm` extension available.
 
-## Build the image
+## Get the image
+
+`ghcr.io/asion001/strata`, for amd64 and arm64:
+
+| Tag        | What                                                  |
+|------------|-------------------------------------------------------|
+| `:vX.Y.Z`  | a release                                             |
+| `:latest`, `:main` | the newest merge to `main`, releases or not   |
+| `:<commit>`| exactly that commit of `main`                         |
+
+Images are signed with [cosign](https://docs.sigstore.dev), without a key: the
+signature names the workflow that built them. To check one:
+
+```bash
+cosign verify ghcr.io/asion001/strata:latest \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity https://github.com/Asion001/Strata/.github/workflows/docker.yml@refs/heads/main
+```
+
+What is in an image, and how it was built, is attached to it:
+
+```bash
+docker buildx imagetools inspect ghcr.io/asion001/strata:latest --format '{{ json .SBOM }}'
+docker buildx imagetools inspect ghcr.io/asion001/strata:latest --format '{{ json .Provenance }}'
+```
+
+## Without a container
+
+Each release has the program with the web app for Linux (amd64, arm64) and
+macOS (arm64). Check the download, unpack it, and point `STRATA_WEB_DIR` at its
+`web` folder:
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS
+cosign verify-blob --bundle SHA256SUMS.sigstore.json \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity https://github.com/Asion001/Strata/.github/workflows/release.yml@refs/heads/main \
+  SHA256SUMS
+```
+
+## Build the image yourself
 
 ```bash
 docker build -t strata:local .          # on the target machine, or
@@ -87,3 +127,6 @@ STRATA_USER=admin STRATA_PASSWORD=... STRATA_BIN="docker run --rm -v /tmp:/tmp s
 It checks `/healthz`, logs in, creates a folder, uploads 20 MB with the chunked
 protocol, downloads and compares the BLAKE3 hash, tests a range request and
 deletes the folder.
+
+`scripts/smoke-image.sh strata:local` does the same for an image, with a
+PostgreSQL of its own. CI runs it on both platforms before any tag moves.
