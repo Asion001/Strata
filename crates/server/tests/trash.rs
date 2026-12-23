@@ -161,6 +161,39 @@ async fn restore_takes_a_free_name_and_recreates_parents() {
     assert_eq!(restore(&t, id).await, "v1.2 (restored)");
 }
 
+/// One volume mounted twice (`a` and `work/a`): an item goes back through
+/// the mount it was deleted from, and through another one once that is gone.
+#[tokio::test]
+async fn restore_goes_back_through_the_mount_it_was_deleted_from() {
+    let Some(t) = app().await else { return };
+    let cid = local_conn(&t, "Disk", "disk").await;
+    t.ok("POST", "/api/files/mkdir", json!({"path": "work"}))
+        .await;
+    let mut ids = Vec::new();
+    for p in ["a", "work/a"] {
+        let m = t
+            .ok(
+                "POST",
+                "/api/mounts",
+                json!({"path": p, "connection_id": cid, "mode": "raw"}),
+            )
+            .await;
+        ids.push(m["id"].as_i64().unwrap());
+    }
+    t.upload("work/a/x.txt", b"x").await;
+    t.upload("work/a/y.txt", b"y").await;
+    delete(&t, &["work/a/x.txt", "work/a/y.txt"]).await;
+    let id = id_of(&items(&t).await, "work/a/x.txt");
+    assert_eq!(restore(&t, id).await, "work/a/x.txt");
+    assert_eq!(t.download("work/a/x.txt").await, b"x");
+
+    t.ok("DELETE", &format!("/api/mounts/{}", ids[1]), json!({}))
+        .await;
+    let id = id_of(&items(&t).await, "work/a/y.txt");
+    assert_eq!(restore(&t, id).await, "a/y.txt");
+    assert_eq!(t.download("a/y.txt").await, b"y");
+}
+
 #[tokio::test]
 async fn purge_and_empty_free_blobs_and_permanent_skips_trash() {
     let Some(t) = app().await else { return };

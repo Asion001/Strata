@@ -59,6 +59,7 @@ pub struct Item {
 struct Row {
     id: i64,
     volume_id: i64,
+    original_path: String,
     rel_path: String,
     name: String,
     is_dir: bool,
@@ -343,7 +344,7 @@ async fn finish_raw_trash(
 
 async fn owned_row(st: &AppState, user_id: i64, id: i64) -> ApiResult<Row> {
     sqlx::query_as(
-        "SELECT id, volume_id, rel_path, name, is_dir FROM trash
+        "SELECT id, volume_id, original_path, rel_path, name, is_dir FROM trash
          WHERE id = $1 AND owner_id = $2 AND ready",
     )
     .bind(id)
@@ -356,7 +357,7 @@ async fn owned_row(st: &AppState, user_id: i64, id: i64) -> ApiResult<Row> {
 /// Re-read a row under the volume lock (a purge or restore may have won).
 async fn row_again(st: &AppState, id: i64) -> ApiResult<Row> {
     sqlx::query_as(
-        "SELECT id, volume_id, rel_path, name, is_dir FROM trash WHERE id = $1 AND ready",
+        "SELECT id, volume_id, original_path, rel_path, name, is_dir FROM trash WHERE id = $1 AND ready",
     )
     .bind(id)
     .fetch_optional(&st.db)
@@ -475,6 +476,16 @@ async fn rename_no_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
     tokio::fs::rename(src, dst).await
 }
 
+/// The mount a restore goes through: the one it was deleted through while
+/// that is still there (one volume can be mounted twice, at `a` and at
+/// `work/a`), otherwise the volume's mount nearest the root.
+fn restore_mount<'a>(all: &'a [Mount], row: &Row) -> Option<&'a Mount> {
+    let of_volume = || all.iter().filter(|m| m.volume_id == row.volume_id);
+    of_volume()
+        .find(|m| paths::join(&m.path, &row.rel_path) == row.original_path)
+        .or_else(|| of_volume().min_by_key(|m| m.path.len()))
+}
+
 /// Put a trashed item back where it was (under a "(restored)" name if that
 /// name is taken), recreating missing parent folders. Returns its path in
 /// the user's tree.
@@ -483,10 +494,7 @@ pub async fn restore(st: &AppState, user_id: i64, id: i64) -> ApiResult<String> 
     // From here on the stored id names files on disk, not the request's.
     let id = row.id;
     let all = mounts::user_mounts(st, user_id).await?;
-    let m = all
-        .iter()
-        .filter(|m| m.volume_id == row.volume_id)
-        .min_by_key(|m| m.path.len())
+    let m = restore_mount(&all, &row)
         .cloned()
         .ok_or_else(|| conflict("the storage this came from is no longer mounted"))?;
     vfs::ensure_writable(st, &m).await?;
