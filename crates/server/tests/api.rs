@@ -1534,3 +1534,56 @@ async fn a_known_chunk_with_a_wrong_size_is_not_committed() {
         assert_eq!(s, StatusCode::NOT_FOUND, "{path} exists");
     }
 }
+
+/// Unmounting refuses the root folder, and a mount with others inside it
+/// (they'd be cut off from the tree) until those go first.
+#[tokio::test]
+async fn unmount_refuses_root_and_mounts_with_others_inside() {
+    let Some(t) = app().await else { return };
+    let (_, list) = t.get("/api/mounts").await;
+    let root = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["path"] == "")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let (s, _) = t
+        .json("DELETE", &format!("/api/mounts/{root}"), json!(null))
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    let a = local_conn(&t, "A", "a").await;
+    let b = local_conn(&t, "B", "b").await;
+    let outer = t
+        .ok(
+            "POST",
+            "/api/mounts",
+            json!({"path": "Out", "connection_id": a, "mode": "raw"}),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    let inner = t
+        .ok(
+            "POST",
+            "/api/mounts",
+            json!({"path": "Out/in", "connection_id": b, "mode": "raw"}),
+        )
+        .await["id"]
+        .as_i64()
+        .unwrap();
+    let (s, v) = t
+        .json("DELETE", &format!("/api/mounts/{outer}"), json!(null))
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    t.ok("DELETE", &format!("/api/mounts/{inner}"), json!(null))
+        .await;
+    t.ok("DELETE", &format!("/api/mounts/{outer}"), json!(null))
+        .await;
+    let (s, _) = t
+        .json("DELETE", &format!("/api/mounts/{outer}"), json!(null))
+        .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
