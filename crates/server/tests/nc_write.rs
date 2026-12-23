@@ -261,6 +261,8 @@ async fn places_it_cannot_go() {
     let make = [("x-nc-webdav-auto-mkcol", "1")];
     for dir in ["h", "r"] {
         assert_eq!(p.put(&format!("{dir}/n/m/x"), b"x", &make).await.0, 201);
+        let l = p.propfind(&format!("/{dir}/n"), "1").await;
+        assert!(find(&l, "m").is_dir());
     }
     // Someone else's.
     let (s, _, _) = p.req("PUT", "/remote.php/dav/files/eve/x", &[], "x").await;
@@ -674,6 +676,18 @@ async fn on_s3() {
     assert_eq!(p.put("s/d/v", b"two", &[("if-match", one)]).await.0, 204);
     assert_eq!(p.put("s/d/v", b"x", &[("if-match", one)]).await.0, 412);
     assert_eq!(p.put("s/d/v", b"three", &[]).await.0, 204);
+
+    // A folder other programs made: there only through what is in it.
+    let (m, _) = strata_server::mounts::resolve(&t.st, 1, "s").await.unwrap();
+    let op = t.st.operator(m.connection_id).await.unwrap();
+    op.write("theirs/in/f", "x").await.unwrap();
+    assert_eq!(p.propfind("/s/theirs/in", "1").await.len(), 2);
+    assert_eq!(p.put("s/theirs/in/g", b"x", &[]).await.0, 201);
+    assert_eq!(p.go("MKCOL", "s/theirs", &[]).await, 405);
+    assert_eq!(p.go("PROPFIND", "s/their", &[]).await, 404);
+    let make = [("x-nc-webdav-auto-mkcol", "1")];
+    assert_eq!(p.put("s/n/m/x", b"x", &make).await.0, 201);
+    assert_eq!(p.propfind("/s/n/m", "1").await.len(), 2);
 
     // What changes while the bytes are sent is seen at the end.
     let (m, rel) = strata_server::mounts::resolve(&t.st, 1, "s/d/v")

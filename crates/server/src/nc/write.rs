@@ -16,6 +16,7 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
+use strata_storage::paths;
 use tokio::io::AsyncWriteExt;
 
 use super::dav::{id_of, not_allowed, target};
@@ -62,6 +63,9 @@ pub async fn put(
     }
     let mtime = mtime(headers);
     let (content, staged) = receive(st, &m, headers, body).await?;
+    if make_parent && let Some((parent, _)) = paths::split(path) {
+        vfs::mkdir_p(st, u.id, parent).await?;
+    }
     let new = Arrival {
         volume: m.volume_id,
         content,

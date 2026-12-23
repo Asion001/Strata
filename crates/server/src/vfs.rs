@@ -262,7 +262,19 @@ pub async fn stat(st: &AppState, m: &Mount, rel: &str) -> ApiResult<Node> {
         Ok(meta) => meta,
         Err(e) if e.kind() == ErrorKind::NotFound => {
             // Might be a folder on backends that need the trailing slash.
-            op.stat(&backend_path(m, rel, true)).await?
+            let dir = backend_path(m, rel, true);
+            match op.stat(&dir).await {
+                // Or, on S3, there only through what is in it (put there
+                // by other programs).
+                Err(e)
+                    if e.kind() == ErrorKind::NotFound
+                        && m.connection_kind == "s3"
+                        && op.lister_with(&dir).limit(1).await?.next().await.is_some() =>
+                {
+                    opendal::MetadataBuilder::dir().build()
+                }
+                r => r?,
+            }
         }
         Err(e) => return Err(e.into()),
     };
@@ -1577,10 +1589,11 @@ pub async fn write_stream_if(
         // So is a write into a folder that must be there: opening the file
         // would make it again.
         //
-        // Except on S3, which is slow: no lock for that long. Nothing shows
-        // there before the close, and what was sent is dropped if it fails
-        // the checks then. (A save with its base content is small.)
-        let late = m.connection_kind == "s3" && !matches!(expect, Expect::Etag { .. });
+        // Except on remote storage, which is slow: no lock for that long.
+        // Nothing shows there before the close, and what was sent is dropped
+        // if it fails the checks then. (A save with its base content is
+        // small. A folder deleted while bytes go to FTP is made again.)
+        let late = m.connection_kind != "local" && !matches!(expect, Expect::Etag { .. });
         if late {
             check_expect(expect, current_file(st, m, rel).await?.as_ref())?;
         }
