@@ -61,7 +61,8 @@
     <div class="w-8 max-sm:hidden" aria-hidden="true"></div>
   </div>
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="relative min-h-0 flex-1" onkeydown={c.onListKeys} oncontextmenu={(ev) => menuAt(null, ev)} onfocusin={() => (c.listFocused = true)} onfocusout={c.onListFocusOut}>
+  <!-- (Focusable, as the grid is: a click on blank space keeps the keys here.) -->
+  <div class="relative min-h-0 flex-1 outline-none" tabindex="-1" onkeydown={c.onListKeys} oncontextmenu={(ev) => menuAt(null, ev)} onfocusin={() => (c.listFocused = true)} onfocusout={c.onListFocusOut}>
     {#if !c.loading && c.entries.length === 0}
       <p class="absolute inset-x-0 top-10 text-center text-muted-foreground">This folder is empty. Drop files here or press Upload.</p>
     {/if}

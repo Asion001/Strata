@@ -50,7 +50,7 @@
 </div>
 <!-- One tab stop: the focused card (arrows move, Space selects, Enter opens,
      Shift+F10 or a right-click for its menu; see `?`). -->
-<div class="relative min-h-0 flex-1" bind:clientWidth={width} role="grid" tabindex="-1" aria-label="Files" aria-multiselectable="true" aria-rowcount={rows.length}
+<div class="relative min-h-0 flex-1 outline-none" bind:clientWidth={width} role="grid" tabindex="-1" aria-label="Files" aria-multiselectable="true" aria-rowcount={rows.length}
   onkeydown={c.onListKeys} oncontextmenu={(ev) => menuAt(null, ev)} onfocusin={() => (c.listFocused = true)} onfocusout={c.onListFocusOut}>
   {#if !c.loading && c.entries.length === 0}
     <p class="absolute inset-x-0 top-10 text-center text-muted-foreground">This folder is empty. Drop files here or press Upload.</p>

@@ -63,6 +63,12 @@ test('the list by keyboard alone: move, select, menu, open, up a folder', async 
   // (Back on the folder we came out of.)
   await expect(row('sub')).toBeFocused();
   await expect(row('apple.txt')).toBeVisible();
+
+  // A click on the list's blank space keeps the keys in the list.
+  const area = (await page.getByRole('grid', { name: 'Files' }).boundingBox())!;
+  await page.mouse.click(area.x + area.width / 2, area.y + area.height - 20);
+  await page.keyboard.press('End');
+  await expect(row('cherry.txt')).toBeFocused();
   await ctx.close();
 });
 
