@@ -20,12 +20,17 @@ export async function rename(c: FilesController, e: Entry) {
   const dir = c.listedPath;
   const name = await promptDialog({ title: `Rename “${e.name}”`, label: 'New name', value: e.name, confirm: 'Rename' });
   if (!name || name === e.name) return;
+  // (Keyboard focus goes with the item to its new name, if it stays here;
+  // set first, as a refresh can land before the answer.)
   const had = c.focus === e.name;
+  if (had) c.expectFocus(e.name, name);
   await c.act(async () => {
-    const to = await transfer(c, e, join(dir, e.name), join(dir, name), false, 'Renamed', true);
-    // (Keyboard focus goes with the item to its new name, if it stayed here.)
+    const to = await transfer(c, e, join(dir, e.name), join(dir, name), false, 'Renamed', true).finally(() => had && c.expectFocus(null));
     const now = to?.slice(to.lastIndexOf('/') + 1);
-    if (had && to && now && to === join(dir, now)) c.expectFocus(e.name, now);
+    if (!had || !to || !now || to !== join(dir, now) || c.listedPath !== dir) return;
+    // (It got another name, as "name (2)": the refresh may have been first.)
+    if (c.byName.has(now) && !c.byName.has(e.name)) c.focus = now;
+    else c.expectFocus(e.name, now);
   });
 }
 

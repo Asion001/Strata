@@ -284,11 +284,12 @@ export class FilesController {
       ev.preventDefault();
       this.selection.toggleAll(this.order);
     } else if (ev.key === 'Escape' && this.selection.size) this.selection.clear();
-    // Delete, or Cmd+Backspace on a Mac (its delete key is Backspace).
-    // (With Shift: for good, past the trash.)
-    else if ((ev.key === 'Delete' || (ev.key === 'Backspace' && ev.metaKey)) && this.selection.size && !this.busy) {
+    // Delete, or Cmd+Backspace on a Mac (its delete key is Backspace): the
+    // selection, or with none, the focused item. (With Shift: for good, past
+    // the trash.)
+    else if ((ev.key === 'Delete' || (ev.key === 'Backspace' && ev.metaKey)) && (this.selection.size || this.#focusedToDelete(t)) && !this.busy) {
       ev.preventDefault();
-      void this.removeItems(this.picked, true, ev.shiftKey);
+      void this.removeItems(this.selection.size ? this.picked : [this.#focusedToDelete(t)!], true, ev.shiftKey);
     }
     // Up a folder: Backspace (as in a file manager) or Alt+Up.
     // (Only from the list or the page, not from a button or panel elsewhere.)
@@ -303,6 +304,12 @@ export class FilesController {
     // (Only those: Enter, Space or F2 would act on an item that shows no focus.)
     else if ((t === document.body || t === null) && (isTypeAhead(ev) || step(ev.key, -1, 1) !== null)) this.onListKeys(ev);
   };
+
+  /** The focused item, if a key from `t` may delete it (not a mount). */
+  #focusedToDelete(t: HTMLElement | null) {
+    const e = this.focusIndex >= 0 ? this.sorted[this.focusIndex] : undefined;
+    return e && !e.mount_id && t?.closest('[data-entry]') ? e : undefined;
+  }
 
   /** Keys on the list or grid: move, select, open, act on the focused item. */
   onListKeys = (ev: KeyboardEvent) => {
@@ -405,8 +412,8 @@ export class FilesController {
   #lastIndex = 0;
   /** When the focused item `from` goes, focus `to` (its new name). */
   #expect: { from: string; to: string } | null = null;
-  expectFocus(from: string, to: string) {
-    this.#expect = { from, to };
+  expectFocus(from: string | null, to = '') {
+    this.#expect = from === null ? null : { from, to };
   }
   onListFocusOut = (ev: FocusEvent) => {
     // (Focus to nowhere is what a removed element does; leave it on.)

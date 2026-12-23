@@ -408,6 +408,25 @@ describe('keyboard', () => {
     stop();
   });
 
+  it('Delete takes the selection, or with none the focused item', async () => {
+    const { c, stop } = await ready();
+    const row = document.createElement('div');
+    row.dataset.entry = 'b';
+    document.body.append(row);
+    row.addEventListener('keydown', c.onKeys);
+    // (Nothing focused: nothing.)
+    row.dispatchEvent(key('Delete', { bubbles: true, cancelable: true }));
+    expect(deletes()).toHaveLength(0);
+    c.focus = 'b';
+    // (Not from elsewhere on the page.)
+    c.onKeys(key('Delete'));
+    expect(deletes()).toHaveLength(0);
+    row.dispatchEvent(key('Delete', { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => expect(deletes()[0]?.body?.paths).toEqual(['A/b']));
+    row.remove();
+    stop();
+  });
+
   it('a right-click opens the menu, but not the event that follows the Menu key', async () => {
     const { c, stop } = await ready();
     const ev = new MouseEvent('contextmenu', { cancelable: true, clientX: 3, clientY: 4 });

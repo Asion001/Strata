@@ -123,8 +123,10 @@
       {#if e.mount_id}
         <a role="menuitem" tabindex="-1" class="item" href="/mounts" onclick={() => c.closeMenu()}><span>Manage mount…</span></a>
       {:else}
-        {@render item('Delete', () => c.remove(e), mac ? '⌘⌫' : 'Del', true)}
-        {#if c.mount?.trash}{@render item('Delete permanently', () => c.remove(e, true), mac ? '⇧⌘⌫' : '⇧Del', true)}{/if}
+        <!-- (The keys delete this item only when nothing is selected.) -->
+        {@const keys = !c.selection.size}
+        {@render item('Delete', () => c.remove(e), keys ? (mac ? '⌘⌫' : 'Del') : undefined, true)}
+        {#if c.mount?.trash}{@render item('Delete permanently', () => c.remove(e, true), keys ? (mac ? '⇧⌘⌫' : '⇧Del') : undefined, true)}{/if}
       {/if}
     {:else if m.kind === 'selection'}
       {@const mounts = c.picked.filter((x) => x.mount_id).length}
@@ -142,7 +144,8 @@
       {@render item('Upload a folder…', () => c.chooseFolder?.())}
       {#if c.sorted.length}
         {@render sep()}
-        {@render item('Select all', () => c.selection.selectAll(c.order), mac ? '⌘A' : 'Ctrl+A')}
+        <!-- (The keys clear a full selection: no hint then.) -->
+        {@render item('Select all', () => c.selection.selectAll(c.order), c.order.every((n) => c.selection.has(n)) ? undefined : mac ? '⌘A' : 'Ctrl+A')}
       {/if}
     {/if}
   </div>
