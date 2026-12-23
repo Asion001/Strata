@@ -289,7 +289,8 @@ export class FilesController {
     // the trash.)
     else if ((ev.key === 'Delete' || (ev.key === 'Backspace' && ev.metaKey)) && (this.selection.size || this.#focusedToDelete(t)) && !this.busy) {
       ev.preventDefault();
-      void this.removeItems(this.selection.size ? this.picked : [this.#focusedToDelete(t)!], true, ev.shiftKey);
+      const sel = this.selection.size > 0;
+      void this.removeItems(sel ? this.picked : [this.#focusedToDelete(t)!], sel, ev.shiftKey);
     }
     // Up a folder: Backspace (as in a file manager) or Alt+Up.
     // (Only from the list or the page, not from a button or panel elsewhere.)
