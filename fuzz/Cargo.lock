@@ -3274,6 +3274,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "strata-nc-compat"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "strata-server"
 version = "0.1.0"
 dependencies = [
@@ -3281,6 +3288,7 @@ dependencies = [
  "argon2",
  "async-stream",
  "axum",
+ "base64 0.22.1",
  "blake3",
  "bytes",
  "chrono",
@@ -3297,6 +3305,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "strata-nc-compat",
  "strata-storage",
  "thiserror",
  "tokio",

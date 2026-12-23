@@ -46,7 +46,7 @@ pub async fn verify_password_async(pw: String, hash: String) -> bool {
         .unwrap_or(false)
 }
 
-fn token_hash(token: &str) -> Vec<u8> {
+pub fn token_hash(token: &str) -> Vec<u8> {
     blake3::hash(token.as_bytes()).as_bytes().to_vec()
 }
 
@@ -68,6 +68,16 @@ fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     None
 }
 
+fn bearer(headers: &HeaderMap) -> Option<String> {
+    let v = headers.get(AUTHORIZATION)?.to_str().ok()?;
+    v.strip_prefix("Bearer ").map(str::to_string)
+}
+
+/// The session token a request signs in with.
+pub(crate) fn session_token(headers: &HeaderMap) -> Option<String> {
+    bearer(headers).or_else(|| cookie_value(headers, SESSION_COOKIE))
+}
+
 /// The signed-in user. Mutating requests authenticated by cookie must carry
 /// an `X-Strata` header (a CSRF guard browsers cannot add cross-site).
 pub struct AuthUser(pub User);
@@ -76,13 +86,7 @@ impl FromRequestParts<AppState> for AuthUser {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        let bearer = parts
-            .headers
-            .get(AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .map(str::to_string);
-        let token = match bearer {
+        let token = match bearer(&parts.headers) {
             Some(t) => t,
             None => {
                 let t =
@@ -143,19 +147,26 @@ pub async fn login(State(st): State<AppState>, Json(req): Json<LoginReq>) -> Api
         ),
         None => (None, DUMMY_HASH.clone()),
     };
-    let ok = verify_password_async(req.password, hash).await;
-    let Some(user) = user.filter(|_| ok) else {
-        return Err(ApiError::BadRequest("wrong username or password".into()));
-    };
+    let wrong = || ApiError::BadRequest("wrong username or password".into());
+    let ok = verify_password_async(req.password, hash.clone()).await;
+    let user = user.filter(|_| ok).ok_or_else(wrong)?;
     let token = random_token(32);
-    sqlx::query(
-        "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, now() + make_interval(days => $3))",
+    // (Only while that password still holds: a reset meanwhile signs the user
+    // out everywhere, so wait for one under way and look again.)
+    let r = sqlx::query(
+        "INSERT INTO sessions (token_hash, user_id, expires_at)
+         SELECT $1, id, now() + make_interval(days => $3) FROM users
+         WHERE id = $2 AND password_hash = $4 FOR SHARE",
     )
     .bind(token_hash(&token))
     .bind(user.id)
     .bind(st.cfg.session_days as i32)
+    .bind(&hash)
     .execute(&st.db)
     .await?;
+    if r.rows_affected() == 0 {
+        return Err(wrong());
+    }
     let cookie = format!(
         "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{}",
         st.cfg.session_days * 86400,
@@ -204,16 +215,21 @@ pub async fn change_password(
         .bind(u.id)
         .fetch_one(&st.db)
         .await?;
-    if !verify_password_async(req.old_password, hash).await {
+    if !verify_password_async(req.old_password, hash.clone()).await {
         return Err(bad("current password is wrong"));
     }
     check_password(&req.new_password)?;
     let h = hash_password(&req.new_password)?;
-    sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1")
+    // (Never over one an admin set meanwhile.)
+    let r = sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1 AND password_hash = $3")
         .bind(u.id)
         .bind(h)
+        .bind(&hash)
         .execute(&st.db)
         .await?;
+    if r.rows_affected() == 0 {
+        return Err(bad("current password is wrong"));
+    }
     Ok(Json(json!({})))
 }
 
@@ -502,17 +518,23 @@ pub async fn admin_set_password(
 ) -> ApiResult<Json<serde_json::Value>> {
     check_password(&req.password)?;
     let h = hash_password(&req.password)?;
+    let mut tx = st.db.begin().await?;
     let r = sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1")
         .bind(id)
         .bind(h)
-        .execute(&st.db)
+        .execute(&mut *tx)
         .await?;
     if r.rows_affected() == 0 {
         return Err(ApiError::NotFound);
     }
-    sqlx::query("DELETE FROM sessions WHERE user_id = $1")
-        .bind(id)
-        .execute(&st.db)
-        .await?;
+    // Signed out everywhere, connected apps too. (Allowed sign-ins before app
+    // passwords: one being collected now has its password seen, and gone.)
+    for signed_in in ["sessions", "login_flows", "app_passwords"] {
+        sqlx::query(&format!("DELETE FROM {signed_in} WHERE user_id = $1"))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
     Ok(Json(json!({})))
 }
