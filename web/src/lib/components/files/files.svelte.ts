@@ -5,7 +5,7 @@
 import { goto } from '$app/navigation';
 import { tick, untrack } from 'svelte';
 import { api, contentUrl, previewUrl, thumbUrl, type Entry } from '$lib/api';
-import { join, parent, isImage, isBrowserImage } from '$lib/format';
+import { join, parent, isImage } from '$lib/format';
 import { Selection, loadPref, nextSort, savePref, sortEntries, type Sort, type SortKey } from './listing';
 import { enqueue as queueFiles, userRecorded } from '$lib/offline/app.svelte';
 import { reloadMounts } from '$lib/mounts.svelte';
@@ -519,7 +519,8 @@ export class FilesController {
         src: previewUrl(p), download: contentUrl(p, true),
         // The list's own thumbnail URL: already in the cache, so it shows at once.
         thumb: isImage(v.name) ? thumbUrl(p, v.etag) : undefined,
-        poster: isImage(v.name) && !isBrowserImage(v.name) ? thumbUrl(p, v.etag, 1024) : undefined
+        // The large preview: what the viewer shows for big photos and RAW files.
+        poster: isImage(v.name) ? thumbUrl(p, v.etag, 'm') : undefined
       };
     });
     this.viewerIndex = viewable.indexOf(e);
