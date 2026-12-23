@@ -1004,6 +1004,21 @@ async fn restore_never_lands_under_or_on_a_new_mount() {
     assert_eq!(items(&t).await.len(), 1, "the item stays in the trash");
 }
 
+/// Two local connections to one folder share its trash: one sweep looks at
+/// it once, so an unknown folder still waits for a second sweep.
+#[tokio::test]
+async fn a_shared_trash_folder_is_swept_once_per_sweep() {
+    let Some(t) = app().await else { return };
+    local_conn(&t, "One", "shared").await;
+    local_conn(&t, "Two", "shared").await;
+    let orphan = t.dir.path().join("local/shared/.strata-trash/876543");
+    std::fs::create_dir_all(&orphan).unwrap();
+    assert_eq!(strata_server::trash::reconcile(&t.st).await.unwrap(), 0);
+    assert!(orphan.exists());
+    assert_eq!(strata_server::trash::reconcile(&t.st).await.unwrap(), 1);
+    assert!(!orphan.exists());
+}
+
 #[tokio::test]
 async fn orphan_trash_folders_are_set_aside_and_doomed_ones_removed() {
     let Some(t) = app().await else { return };

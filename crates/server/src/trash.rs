@@ -875,11 +875,20 @@ async fn sweep_orphans(st: &AppState) -> usize {
     static SEEN: std::sync::Mutex<BTreeSet<PathBuf>> = std::sync::Mutex::new(BTreeSet::new());
     let seen = || SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let mut handled = 0;
+    // Connections that share a folder share its trash: once per sweep, or
+    // the second look would count as the next sweep.
+    let mut swept = BTreeSet::new();
     for cid in conns {
         let Ok(root) = local_root(st, cid).await else {
             continue;
         };
         let trash = root.join(TRASH_DIR);
+        let real = tokio::fs::canonicalize(&trash)
+            .await
+            .unwrap_or_else(|_| trash.clone());
+        if !swept.insert(real) {
+            continue;
+        }
         // What the last sweep of this folder found unknown (kept per folder).
         let before: BTreeSet<PathBuf> = {
             let mut all = seen();
