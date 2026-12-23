@@ -46,6 +46,9 @@ pub struct Config {
     pub preview_workers: usize,
     /// Preview cache size cap in MB (STRATA_PREVIEW_CACHE_MB, default 10240).
     pub preview_cache_mb: u64,
+    /// How much of unfinished uploads in parts (the phone apps') is kept for
+    /// each user, in MB (STRATA_UPLOAD_PARTS_MB, default 51200).
+    pub upload_parts_mb: u64,
 }
 
 fn env(name: &str) -> Option<String> {
@@ -106,6 +109,9 @@ impl Config {
             preview_cache_mb: env("STRATA_PREVIEW_CACHE_MB")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(10_240),
+            upload_parts_mb: env("STRATA_UPLOAD_PARTS_MB")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(51_200),
             data_dir,
         }
         .checked()

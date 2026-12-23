@@ -44,6 +44,9 @@ pub enum ApiError {
     /// A precondition (header) the write needs is missing; says which.
     #[error("{0}")]
     PreconditionRequired(&'static str),
+    /// There is no room for it on the server (507).
+    #[error("{0}")]
+    NoSpace(&'static str),
     /// The storage behind this path is offline (see the health probes).
     #[error("{0}")]
     Unavailable(String),
@@ -131,6 +134,8 @@ pub fn read_error(e: std::io::Error) -> ApiError {
 pub fn io_error(e: std::io::Error) -> ApiError {
     if e.kind() == std::io::ErrorKind::ReadOnlyFilesystem {
         ApiError::ReadOnly
+    } else if e.kind() == std::io::ErrorKind::StorageFull {
+        ApiError::NoSpace("the server's disk is full")
     } else {
         ApiError::Internal(e.into())
     }
@@ -154,6 +159,7 @@ impl ApiError {
             ApiError::RangeNotSatisfiable => StatusCode::RANGE_NOT_SATISFIABLE,
             ApiError::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
             ApiError::PreconditionRequired(_) => StatusCode::PRECONDITION_REQUIRED,
+            ApiError::NoSpace(_) => StatusCode::INSUFFICIENT_STORAGE,
             ApiError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }

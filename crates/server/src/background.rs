@@ -63,6 +63,7 @@ pub async fn gc(st: &AppState, grace_hours: i64) -> anyhow::Result<usize> {
         }
     }
     clean_dir(&st.staging, Duration::from_secs(2 * 86400)).await;
+    crate::nc::parts::expire(st).await?;
     // Leftovers of interrupted atomic writes on local connections.
     let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM connections WHERE kind = 'local'")
         .fetch_all(&st.db)

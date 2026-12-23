@@ -76,6 +76,7 @@ Set these in `deploy/strata.env` (or the environment):
 | `STRATA_GC_GRACE_HOURS` | `24` | How long unreferenced blobs wait before garbage collection |
 | `STRATA_RAW_TTL_SECS` | `30` | Seconds before a raw mount is rescanned on access |
 | `STRATA_RAW_BACKGROUND_RESCAN` | `true` | Answer a stale raw folder from the cache and rescan it in the background (`false`: the request waits for the rescan) |
+| `STRATA_UPLOAD_PARTS_MB` | `51200` | Room for unfinished uploads in parts (from the phone apps), per user, in MB on the data disk |
 | `STRATA_TRASH_DAYS` | `30` | Days deleted items stay in the trash; `0` makes new deletes permanent (items already in the trash keep their date) |
 | `STRATA_VERSIONS_MAX_DAYS` | `365` | Days earlier versions of files on hashed storage are kept at most, after thinning (one a minute for the first hour, one an hour for a day, one a day for 30 days, then one a week); `0` keeps what the thinning keeps. History follows a file through renames, moves within the same storage and the trash; a move to other storage starts it afresh |
 | `STRATA_BUSY_WAIT_MS` | `60000` | How long a move, copy or upload waits for another one writing the same name before giving up |

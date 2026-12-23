@@ -10,6 +10,14 @@ fuzz_target!(|data: &[u8]| {
     let Ok(text) = std::str::from_utf8(data) else {
         return;
     };
+    let _ = strata_nc_compat::search::Search::parse(text);
+    let _ = strata_nc_compat::search::parse_favorites(text);
+    if let Ok(changes) = dav::parse_patch(text) {
+        let went: Vec<_> = changes.into_iter().map(|(n, _)| (n, "200 OK")).collect();
+        let answer = dav::patched("/x", &went);
+        let root = xml::parse(&answer).expect("the answer is valid");
+        assert_eq!(root.children[0].children.len(), went.len() + 1);
+    }
     let Ok(ask) = PropFind::parse(text) else {
         return;
     };
