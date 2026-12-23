@@ -369,10 +369,12 @@ async fn s3_object_versions() {
         "mc mb l/plain l/versioned",
         "mc version enable l/versioned",
     ] {
-        minio
+        // (Read its output: that waits for it to finish.)
+        let mut r = minio
             .exec(ExecCommand::new(["sh", "-c", cmd]))
             .await
             .unwrap();
+        r.stdout_to_vec().await.unwrap();
     }
     for (name, bucket) in [("plain", "plain"), ("versioned", "versioned")] {
         let c = t

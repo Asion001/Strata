@@ -544,8 +544,10 @@ async fn s3_version(
     let key = vfs::backend_path(m, rel, false);
     let md = match op.stat_with(&key).version(version).await {
         Ok(md) => md,
-        Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Err(ApiError::NotFound),
-        Err(e) => return Err(e.into()),
+        // (A storage that can't answer now says so; one that refuses the
+        // id, such as `null` where versioning was never on, doesn't keep it.)
+        Err(e) if e.is_temporary() => return Err(e.into()),
+        Err(_) => return Err(ApiError::NotFound),
     };
     if md.is_deleted() || md.is_dir() {
         return Err(ApiError::NotFound);
