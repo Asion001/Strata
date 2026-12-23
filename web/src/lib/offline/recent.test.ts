@@ -4,17 +4,18 @@ import { MemoryCacheStorage } from '../testing/caches';
 import * as recent from './recent';
 import { MB } from './lru';
 import { tx } from './idb';
-import { LAST_USER, META, USER_KEY } from './keys';
+import { LAST_USER } from './keys';
+import { forgetUser, recordUser } from './user';
 
 /** Who signed in on this device (as the app records it). */
 const signIn = async (user: number) => {
   ls.set(LAST_USER, JSON.stringify({ id: user, username: 'u', is_admin: false }));
-  await (await caches.open(META)).put(USER_KEY, new Response(String(user)));
+  await recordUser(user);
 };
 /** A sign-out, as the app does it: the last user first, then the record. */
 const signOut = async () => {
   ls.delete(LAST_USER);
-  await caches.delete(META);
+  await forgetUser();
 };
 
 let store: MemoryCacheStorage;
@@ -56,7 +57,7 @@ describe('recent files', () => {
     expect(r!.headers.get('set-cookie')).toBeNull();
     // Another user sees nothing of it.
     expect(await recent.lookup(2, 'a.png')).toBeUndefined();
-    expect((await store.keys()).filter((k) => k !== META)).toEqual([recent.filesCache(1)]);
+    expect((await store.keys())).toEqual([recent.filesCache(1)]);
   });
 
   it('opening the same version again only marks it used', async () => {
@@ -212,7 +213,7 @@ describe('recent files', () => {
     await (await caches.open(`${recent.LISTS}1`)).put('/l', new Response('{}'));
     await (await caches.open('strata-shell-x')).put('/', new Response('shell'));
     await recent.clearAll();
-    expect((await store.keys()).filter((k) => k !== META)).toEqual(['strata-shell-x']);
+    expect((await store.keys())).toEqual(['strata-shell-x']);
     expect(await recent.list(1)).toEqual([]);
   });
 
@@ -229,7 +230,7 @@ describe('recent files', () => {
       s.put({ id: 'j2', user: 2 });
     });
     await recent.keepOnlyUser(2);
-    expect((await store.keys()).filter((k) => k !== META).sort()).toEqual([recent.filesCache(2), `${recent.LISTS}2`, 'strata-shell-x'].sort());
+    expect((await store.keys()).sort()).toEqual([recent.filesCache(2), `${recent.LISTS}2`, 'strata-shell-x'].sort());
     expect(await recent.list(1)).toEqual([]);
     expect((await recent.list(2)).length).toBe(1);
     expect(await tx('jobs', 'readonly', (s) => s.getAllKeys())).toEqual(['j2']);
@@ -322,10 +323,10 @@ describe('recent files', () => {
 });
 
 describe('who is signed in here', () => {
-  it('a page goes by localStorage, so a lost Cache Storage record costs no pin (issue #29)', async () => {
+  it('a page goes by localStorage, so a lost record costs no pin (issue #29)', async () => {
     served['/c/a'] = { body: file(3) };
     await signIn(1);
-    await caches.delete(META); // (what WebKit sometimes does to it)
+    await forgetUser();
     expect(await recent.signedInHere()).toBe(1);
     expect(await recent.pin(1, 'a', '"v"', '/c/a', true)).toBe(true);
   });
@@ -347,7 +348,10 @@ describe('who is signed in here', () => {
     await signIn(3);
     vi.stubGlobal('localStorage', undefined);
     expect(await recent.signedInHere()).toBe(3);
-    await caches.delete(META);
+    // (Nothing in Cache Storage is needed for it: WebKit can lose that.)
+    for (const k of await store.keys()) await store.delete(k);
+    expect(await recent.signedInHere()).toBe(3);
+    await forgetUser();
     expect(await recent.signedInHere()).toBeNull();
   });
 });

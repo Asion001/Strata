@@ -4,6 +4,7 @@
 
 // (The queue, the cache and the chunker load on first use, not with the app.)
 import { LAST_USER, META, SYNC_TAG, USER_KEY } from './keys';
+import { forgetUser, recordUser } from './user';
 import { isActive, movesOn, type Job } from './jobs';
 import type { Deps } from './queue';
 import { ApiError, type User } from '../api';
@@ -31,6 +32,8 @@ export async function signedIn(u: User) {
   } catch {}
   // (Apart: with no Cache Storage, other users' queued uploads still go.)
   const done = (async () => {
+    await recordUser(u.id).catch(() => {});
+    // (Read by the service worker of older versions, until it is replaced.)
     try {
       if (typeof caches !== 'undefined') await (await caches.open(META)).put(USER_KEY, new Response(String(u.id)));
     } catch {}
@@ -92,6 +95,7 @@ export async function signOut(user: number | null, logout: () => Promise<unknown
   try {
     localStorage.removeItem(LAST_USER);
   } catch {}
+  await forgetUser().catch(() => {});
   if (typeof caches !== 'undefined') await caches.delete(META).catch(() => false);
   await recent.clearAll().catch(() => {});
   uploads.jobs = [];

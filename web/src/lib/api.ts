@@ -16,6 +16,7 @@ import { untrack } from 'svelte';
 import { session } from './session.svelte';
 
 import { OFFLINE_AT } from './offline/keys';
+import { forgetUser } from './offline/user';
 
 export async function api<T = any>(method: string, url: string, body?: unknown, meta?: { offlineAt?: string | null }): Promise<T> {
   const init: RequestInit = { method, headers: { 'x-strata': '1' }, credentials: 'same-origin' };
@@ -126,5 +127,6 @@ export function forgetOfflineUser() {
   try {
     localStorage.removeItem('strata-last-user');
   } catch {}
+  void forgetUser().catch(() => {});
   if (typeof caches !== 'undefined') void caches.delete('strata-meta').catch(() => false);
 }
