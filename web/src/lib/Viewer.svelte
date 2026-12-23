@@ -9,6 +9,7 @@
   import { viewerSource } from './image/source';
   import { trapFocus } from './focus';
   import { Preloader } from './image/preload';
+  import { dataSaver } from './data-saver.svelte';
   import { fit, MAX, zoomAt, type View } from './image/zoom';
   import ImageView from './image/ImageView.svelte';
   import { staleApp } from './lazy';
@@ -108,11 +109,11 @@
   });
 
   // Once the current image is in, the next two and the previous one are
-  // fetched ahead; any other is let go.
+  // fetched ahead (none with data saver on); any other is let go.
   const preload = new Preloader();
   $effect(() => {
     // (Not an image, nothing to wait for.)
-    const around = ready || !shownImage ? [index, index + 1, index + 2, index - 1] : [index];
+    const around = (ready || !shownImage) && !dataSaver.on ? [index, index + 1, index + 2, index - 1] : [index];
     preload.keep(around.map((j) => (items[j] ? imageSrc(items[j]) : null)));
   });
 
@@ -242,7 +243,7 @@
         {#if shownImage}
           {#key item.src}
             <!-- SVG is shown only through <img> (the image route), which never runs scripts. -->
-            <ImageView src={shownImage} original={source.original} thumb={item.thumb ?? null} name={item.name} bind:view
+            <ImageView src={shownImage} original={source.original} thumb={item.thumb ?? null} name={item.name} saver={dataSaver.on} bind:view
               onswipe={step} onsize={(w, h) => { ready = true; if (shownImage === item.src) dims = { w, h }; }} />
           {/key}
           {#if !isBrowserImage(item.name)}
@@ -257,7 +258,7 @@
       {:else if isVideo(item.name) || isAudio(item.name)}
         <!-- Keyed by file: each one gets a fresh player and its own position. -->
         {#if Player}{#key item.src}
-          <Player kind={isVideo(item.name) ? 'video' : 'audio'} src={item.src} name={item.name}
+          <Player kind={isVideo(item.name) ? 'video' : 'audio'} src={item.src} name={item.name} saver={dataSaver.on}
             owner={session.user?.id ?? null}
             file={session.user && !item.src.startsWith('/api/public/') ? `${session.user.id}|${item.src}` : null} />
         {/key}{/if}
