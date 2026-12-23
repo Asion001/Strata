@@ -8,13 +8,14 @@
 //! nothing. (Nor does a slow phone hold up other writes meanwhile.)
 
 use axum::body::Body;
-use axum::http::header::{CONTENT_LENGTH, ETAG, HeaderName, HeaderValue, IF_MATCH, IF_NONE_MATCH};
+use axum::http::header::{
+    CONTENT_LENGTH, CONTENT_RANGE, ETAG, HeaderName, HeaderValue, IF_MATCH, IF_NONE_MATCH,
+};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
-use strata_storage::paths;
 use tokio::io::AsyncWriteExt;
 
 use super::dav::{id_of, not_allowed, target};
@@ -39,10 +40,17 @@ pub async fn put(
         return Ok(not_allowed());
     }
     let mut when = Precondition::of(headers)?;
+    // (A part would replace the whole.)
+    if headers.contains_key(CONTENT_RANGE) {
+        return Err(bad(
+            "a file is uploaded whole; Content-Range isn't supported",
+        ));
+    }
     // Refused before the content is sent, where possible.
     vfs::ensure_writable(st, &m).await?;
-    if !flag(headers, "x-nc-webdav-auto-mkcol") {
-        check_parent(st, u.id, path).await?;
+    let make_parent = flag(headers, "x-nc-webdav-auto-mkcol");
+    if !make_parent {
+        vfs::check_parent(st, u.id, path).await?;
     }
     match vfs::stat(st, &m, &rel).await {
         Ok(n) if n.is_dir => return Err(conflict("a folder with that name already exists")),
@@ -61,6 +69,7 @@ pub async fn put(
         volume: m.volume_id,
         content,
         mtime,
+        make_parent,
     };
     let (mode, replacing) = match when {
         // (`There` is the version it was by now.)
@@ -98,7 +107,7 @@ pub async fn mkcol(st: &AppState, u: &User, path: &str) -> ApiResult<Response> {
     if rel.is_empty() || is_there(st, &m, &rel).await? {
         return Ok(not_allowed());
     }
-    check_parent(st, u.id, path).await?;
+    vfs::check_parent(st, u.id, path).await?;
     vfs::mkdir_in(st, &m, &rel).await?;
     let mut resp = done(true);
     with_id(st, u, path, &mut resp).await;
@@ -117,13 +126,21 @@ pub async fn delete(
         return Err(ApiError::Forbidden);
     }
     let node = vfs::stat(st, &m, &rel).await?;
+    let mut only = None;
     if !node.is_dir {
-        Precondition::of(headers)?.check(Some(&node))?;
+        let when = Precondition::of(headers)?;
+        when.check(Some(&node))?;
+        if let Precondition::Version(v) = when {
+            only = Some(v);
+        }
     }
     vfs::ensure_writable(st, &m).await?;
     conflicts::check_not_busy_inside(st, u.id, path).await?;
     let (user, at, state) = (u.id, path.to_string(), st.clone());
-    conflicts::detached(async move { vfs::delete(&state, user, &at, true).await }).await?;
+    conflicts::detached(async move {
+        vfs::delete_version(&state, user, &at, true, only.as_deref()).await
+    })
+    .await?;
     Ok(done(false))
 }
 
@@ -146,7 +163,7 @@ pub async fn transfer(
     };
     let (m, rel) = mounts::resolve(st, u.id, from).await?;
     let is_dir = rel.is_empty() || vfs::stat(st, &m, &rel).await?.is_dir;
-    check_parent(st, u.id, &to).await?;
+    vfs::check_parent(st, u.id, &to).await?;
     if is_dir {
         conflicts::check_not_busy_inside(st, u.id, from).await?;
     }
@@ -235,26 +252,21 @@ async fn is_there(st: &AppState, m: &Mount, rel: &str) -> ApiResult<bool> {
     }
 }
 
-/// WebDAV makes nothing in a folder that isn't there (409).
-async fn check_parent(st: &AppState, user: i64, path: &str) -> ApiResult<()> {
-    let (parent, _) = paths::split(path).unwrap_or_default();
-    let (m, rel) = mounts::resolve(st, user, parent).await?;
-    match vfs::stat(st, &m, &rel).await {
-        Ok(n) if n.is_dir => Ok(()),
-        Ok(_) | Err(ApiError::NotFound) => Err(conflict("the folder it goes in does not exist")),
-        Err(e) => Err(e),
-    }
-}
-
 fn flag(headers: &HeaderMap, name: &str) -> bool {
     headers
         .get(name)
         .is_some_and(|v| v == "1" || v.as_bytes().eq_ignore_ascii_case(b"true"))
 }
 
-/// The file's own date (`X-OC-MTime`: seconds since 1970).
+/// The file's own date (`X-OC-MTime`: seconds since 1970, of which some
+/// clients send a fraction; it is left out).
 fn mtime(headers: &HeaderMap) -> Option<DateTime<Utc>> {
-    let secs: i64 = number(headers, "x-oc-mtime")?;
+    let value = headers.get("x-oc-mtime")?.to_str().ok()?.trim();
+    let (secs, part) = value.split_once('.').unwrap_or((value, "0"));
+    let secs: i64 = secs.parse().ok()?;
+    if !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     // (0 and before: the app doesn't know. After the year 9999: nonsense.)
     (1..253_402_300_800)
         .contains(&secs)

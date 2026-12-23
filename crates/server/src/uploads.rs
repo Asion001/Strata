@@ -346,6 +346,8 @@ pub struct Arrival {
     pub volume: i64,
     pub content: Content,
     pub mtime: Option<DateTime<Utc>>,
+    /// Make the folder it goes in if it isn't there (else 409).
+    pub make_parent: bool,
 }
 
 /// Where an arrival landed, and what was written.
@@ -380,6 +382,10 @@ pub async fn save(
                 None if in_place => vfs::Expect::Any,
                 None => vfs::Expect::Absent,
             };
+            // (Now that the name is claimed: the folder can't be moved away.)
+            if !new.make_parent {
+                vfs::check_parent(st, uid, &at).await?;
+            }
             let (m, rel) = mounts::resolve(st, uid, &at).await?;
             if m.volume_id != new.volume {
                 return Err(conflict(
@@ -461,6 +467,7 @@ async fn commit_detached(
         volume: up.volume_id,
         content,
         mtime: up.mtime,
+        make_parent: true,
     };
     let path = save(&st, uid, &up.path, mode, new, None).await?.path;
     // (Saved: whatever fails from here, the answer says so, and is kept.)

@@ -186,15 +186,6 @@ struct Item {
     writable: bool,
 }
 
-/// Whether what is on `m` can be changed (as far as is known right now: the
-/// apps only leave out what they'd be refused).
-async fn writable(st: &AppState, m: &Mount) -> bool {
-    !st.is_offline(m.connection_id)
-        && vfs::connection_writable(st, m.connection_id)
-            .await
-            .unwrap_or(false)
-}
-
 async fn propfind(
     st: &AppState,
     u: &User,
@@ -228,6 +219,7 @@ async fn propfind(
     // Read before the listing: a change in between is then still ahead.
     let now = journal::current_cursor(st, u.id).await?;
     let mount_point = rel.is_empty();
+    let writable = vfs::known_writable(st, mounts.iter().map(|x| x.connection_id)).await?;
     let this = Item {
         name: match paths::split(path) {
             Some((_, name)) => name.into(),
@@ -251,7 +243,7 @@ async fn propfind(
             (false, _) => id_of(st, &m, &rel).await?,
         },
         mounted: mount_point && !path.is_empty(),
-        writable: writable(st, &m).await,
+        writable: writable.contains(&m.connection_id),
         path: path.to_string(),
     };
     let (m, entries) = if node.is_dir && children {
@@ -259,13 +251,12 @@ async fn propfind(
     } else {
         (m, Vec::new())
     };
-    // (Of the mounts in the list.)
-    let mut takes = std::collections::HashMap::new();
-    for id in entries.iter().filter_map(|e| e.mount_id) {
-        if let Some(on) = mounts.iter().find(|x| x.id == id) {
-            takes.insert(id, writable(st, on).await);
-        }
-    }
+    // (The mounts in the list that take changes.)
+    let takes: std::collections::HashSet<i64> = mounts
+        .iter()
+        .filter(|x| writable.contains(&x.connection_id))
+        .map(|x| x.id)
+        .collect();
     let answer = Answer {
         st: st.clone(),
         user: u.username.clone(),
@@ -294,7 +285,7 @@ async fn propfind(
                 mtime: e.mtime,
                 mounted: e.mount_id.is_some(),
                 writable: match e.mount_id {
-                    Some(id) => takes.get(&id).copied().unwrap_or(false),
+                    Some(id) => takes.contains(&id),
                     None => this.writable,
                 },
             };

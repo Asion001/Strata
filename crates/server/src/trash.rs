@@ -119,13 +119,15 @@ const REMEMBER_SHARES: &str = "INSERT INTO trash_shares (trash_id, share_id, nod
 /// Move `rel` of mount `m` (shown to the user as `original_path`) to the
 /// owner's trash. The caller has checked that it is not a mount point and
 /// holds no mount points. Returns the trash id, or `None` when the item is in
-/// the trash but its row isn't ready yet (reconcile finishes it).
+/// the trash but its row isn't ready yet (reconcile finishes it). With
+/// `only`, not unless it is still that version (see `vfs::delete_version`).
 pub async fn trash(
     st: &AppState,
     user_id: i64,
     original_path: &str,
     m: &Mount,
     rel: &str,
+    only: Option<&str>,
 ) -> ApiResult<Option<i64>> {
     if !supports_trash(m) {
         return Err(bad("this storage has no trash"));
@@ -140,6 +142,7 @@ pub async fn trash(
         Some(local_root(st, m.connection_id).await?)
     };
     let node = vfs::stat(st, m, rel).await?;
+    vfs::check_version(&node, only)?;
     let like = subtree_like(rel);
     let id = match &root {
         None => {

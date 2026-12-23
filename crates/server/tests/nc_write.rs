@@ -10,6 +10,8 @@ use common::{TestApp, app, app_with, pseudo};
 use phone::{Phone, find, mount};
 use serde_json::{Value, json};
 use strata_nc_compat::dav::{DAV, OC};
+use strata_server::error::ApiError;
+use strata_server::vfs;
 
 const F: &str = "/remote.php/dav/files/admin/";
 
@@ -97,8 +99,16 @@ async fn uploads() {
         let (_, l) = t.get("/api/shares").await;
         assert!(l.to_string().contains(share["token"].as_str().unwrap()));
 
+        // With a fraction, as some send it.
+        for date in ["1500000000.0", "1500000000.987"] {
+            let (_, h) = p.put(&path, b"3", &[("x-oc-mtime", date)]).await;
+            assert_eq!(h["x-oc-mtime"], "accepted");
+            let one = p.propfind(&format!("/{path}"), "0").await;
+            let at = one[0].get(DAV, "getlastmodified");
+            assert_eq!(at, "Fri, 14 Jul 2017 02:40:00 GMT");
+        }
         // No date, or none that can be: the time of the upload.
-        for bad in ["0", "-5", "soon", "99999999999999"] {
+        for bad in ["0", "-5", "soon", "1.x", "1500000000.1e3", "99999999999999"] {
             let (s, h) = p.put(&path, b"3", &[("x-oc-mtime", bad)]).await;
             assert_eq!(s, StatusCode::NO_CONTENT);
             assert!(!h.contains_key("x-oc-mtime"), "{bad}");
@@ -152,6 +162,10 @@ async fn a_broken_upload_changes_nothing() {
         }
         assert_eq!(t.download(&old).await, b"old");
         assert_eq!(p.go("PROPFIND", &new, &[]).await, 404);
+        // A part isn't the whole.
+        let part = [("content-range", "bytes 0-1/3")];
+        assert_eq!(p.put(&old, b"ol", &part).await.0, 400);
+        assert_eq!(t.download(&old).await, b"old");
         for sum in [
             "SHA1:a9993e364706816aba3e25717850c26c9cd0d89d",
             "md5:900150983CD24FB0D6963F7D28E17F72",
@@ -368,6 +382,59 @@ async fn moves_it_refuses() {
     assert_eq!(t.download("h/disk/x").await, b"x");
 }
 
+/// A folder that is moved away while something is uploaded into it stays away.
+#[tokio::test]
+async fn the_folder_goes_during_an_upload() {
+    let Some(t) = app().await else { return };
+    both(&t).await;
+    let p = Phone::new(&t).await;
+    for dir in ["h", "r"] {
+        let (trip, italy) = (format!("{dir}/trip"), format!("{dir}/italy"));
+        p.go("MKCOL", &trip, &[]).await;
+        let (send, rx) = tokio::sync::mpsc::unbounded_channel::<std::io::Result<Bytes>>();
+        let body = Body::from_stream(futures::stream::unfold(rx, |mut rx| async {
+            rx.recv().await.map(|b| (b, rx))
+        }));
+        let uri = format!("{F}{trip}/v.mov");
+        let upload = p.req("PUT", &uri, &[], body);
+        let meanwhile = async {
+            send.send(Ok(Bytes::from_static(b"first"))).unwrap();
+            // (Received: the upload is past its first checks.)
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert_eq!(p.to("MOVE", &trip, &italy, "F").await, 201);
+            drop(send);
+        };
+        let ((s, _, _), ()) = tokio::join!(upload, meanwhile);
+        assert_eq!(s, StatusCode::CONFLICT);
+        assert_eq!(p.go("PROPFIND", &trip, &[]).await, 404);
+        assert!(t.names(&italy).await.is_empty());
+    }
+    assert_eq!(staged(&t), 0);
+}
+
+/// Checked again under the lock, where it goes.
+#[tokio::test]
+async fn deletes_only_the_version_it_names() {
+    let Some(t) = app().await else { return };
+    both(&t).await;
+    let p = Phone::new(&t).await;
+    let me = t.ok("GET", "/api/auth/me", Value::Null).await;
+    let id = me["id"].as_i64().unwrap();
+    for path in ["h/f", "r/f"] {
+        let (_, h) = p.put(path, b"one", &[]).await;
+        let one = h["etag"].to_str().unwrap().trim_matches('"').to_string();
+        let (_, h) = p.put(path, b"two!", &[]).await;
+        for to_trash in [true, false] {
+            let r = vfs::delete_version(&t.st, id, path, to_trash, Some(&one)).await;
+            assert!(matches!(r, Err(ApiError::PreconditionFailed(_))));
+        }
+        assert_eq!(t.download(path).await, b"two!");
+        let two = h["etag"].to_str().unwrap();
+        assert_eq!(p.go("DELETE", path, &[("if-match", two)]).await, 204);
+    }
+    assert_eq!(trash(&t).await, ["f", "f"]);
+}
+
 /// Nothing in a folder goes while something in it is being written.
 #[tokio::test]
 async fn waits_for_what_is_being_written() {
@@ -427,8 +494,9 @@ async fn storage_that_takes_no_changes() {
         eprintln!("skipping: permission bits are not enforced (running as root?)");
         return;
     }
-    // (Seen when it is next opened.)
-    t.st.forget_operator(id);
+    // (Seen by the next check.)
+    t.ok("POST", &format!("/api/connections/{id}/probe"), json!({}))
+        .await;
     for (method, path) in [("PUT", "r/x"), ("MKCOL", "r/x"), ("DELETE", "r/f")] {
         assert_eq!(p.go(method, path, &[]).await, 403, "{method}");
     }

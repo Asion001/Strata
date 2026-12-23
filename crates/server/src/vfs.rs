@@ -5,6 +5,7 @@
 //! * RAW volumes mirror backend folders; `nodes` is a listing cache refreshed
 //!   by scanning (on access after `raw_ttl_secs`, or a full rescan).
 
+use std::collections::HashSet;
 use std::io;
 use std::pin::Pin;
 
@@ -161,6 +162,34 @@ pub async fn ensure_writable(st: &AppState, m: &Mount) -> ApiResult<()> {
         Ok(())
     } else {
         Err(ApiError::ReadOnly)
+    }
+}
+
+/// Which of these connections take changes, as far as is known: without
+/// asking the storage (which may hang), for what a client is only shown.
+pub async fn known_writable(
+    st: &AppState,
+    ids: impl IntoIterator<Item = i64>,
+) -> ApiResult<HashSet<i64>> {
+    let ids: Vec<i64> = ids.into_iter().filter(|c| !st.is_offline(*c)).collect();
+    let l: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM connections
+         WHERE id = ANY($1) AND coalesce((capabilities->>'read_only')::bool, FALSE) = FALSE",
+    )
+    .bind(&ids)
+    .fetch_all(&st.db)
+    .await?;
+    Ok(l.into_iter().collect())
+}
+
+/// The folder `path` goes in must be there (409).
+pub async fn check_parent(st: &AppState, user_id: i64, path: &str) -> ApiResult<()> {
+    let (parent, _) = paths::split(path).unwrap_or_default();
+    let (m, rel) = mounts::resolve(st, user_id, parent).await?;
+    match stat(st, &m, &rel).await {
+        Ok(n) if n.is_dir => Ok(()),
+        Ok(_) | Err(ApiError::NotFound) => Err(conflict("the folder it goes in does not exist")),
+        Err(e) => Err(e),
     }
 }
 
@@ -1489,6 +1518,7 @@ pub async fn write_stream_if(
         };
         check_no_file_above(m, &op, rel).await?;
         let mut w = op.writer_with(&path).chunk(8 << 20).await?;
+        let mut empty = true;
         while let Some(b) = input.next().await {
             let b = match b {
                 Ok(b) => b,
@@ -1498,7 +1528,13 @@ pub async fn write_stream_if(
                 }
             };
             whole.update(&b);
+            empty &= b.is_empty();
             w.write(b).await?;
+        }
+        // (OpenDAL's FTP writer only makes a file once it has bytes: the old
+        // one would stay, and look saved.)
+        if empty && m.connection_kind == "ftp" {
+            return Err(bad("this storage can't keep an empty file"));
         }
         // The atomic close makes the file visible: do it under the volume lock
         // so the journal entry lands in the same order as the change.
@@ -1579,6 +1615,26 @@ pub enum Deleted {
 /// Delete `path` from the user's tree: to the trash when `to_trash` and the
 /// mount supports it (see `trash`), otherwise for good.
 pub async fn delete(st: &AppState, user_id: i64, path: &str, to_trash: bool) -> ApiResult<Deleted> {
+    delete_version(st, user_id, path, to_trash, None).await
+}
+
+/// Refuse (412) unless `node` is version `only`, if given.
+pub fn check_version(node: &Node, only: Option<&str>) -> ApiResult<()> {
+    match only {
+        Some(v) if v != version(node) => Err(ApiError::PreconditionFailed(Some(etag_for(node)))),
+        _ => Ok(()),
+    }
+}
+
+/// `delete`; with `only`, not unless it is still that version (checked under
+/// the volume lock).
+pub async fn delete_version(
+    st: &AppState,
+    user_id: i64,
+    path: &str,
+    to_trash: bool,
+    only: Option<&str>,
+) -> ApiResult<Deleted> {
     if path.is_empty() {
         return Err(bad("cannot delete the root folder"));
     }
@@ -1596,18 +1652,23 @@ pub async fn delete(st: &AppState, user_id: i64, path: &str, to_trash: bool) -> 
     }
     let (m, rel) = mounts::resolve(st, user_id, path).await?;
     if to_trash && crate::trash::enabled(st) && crate::trash::supports_trash(&m) {
-        return crate::trash::trash(st, user_id, path, &m, &rel)
+        return crate::trash::trash(st, user_id, path, &m, &rel, only)
             .await
             .map(Deleted::Trashed);
     }
-    delete_in(st, &m, &rel).await?;
+    delete_in_if(st, &m, &rel, only).await?;
     Ok(Deleted::Permanently)
 }
 
 pub async fn delete_in(st: &AppState, m: &Mount, rel: &str) -> ApiResult<()> {
+    delete_in_if(st, m, rel, None).await
+}
+
+async fn delete_in_if(st: &AppState, m: &Mount, rel: &str, only: Option<&str>) -> ApiResult<()> {
     ensure_writable(st, m).await?;
     let lock = lock_volume(st, m.volume_id).await?;
     let node = stat(st, m, rel).await?;
+    check_version(&node, only)?;
     delete_locked(st, m, rel, &node).await?;
     lock.release().await
 }
