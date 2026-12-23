@@ -259,37 +259,37 @@ pub async fn trash(
             }
             let src = root.join(paths::join(&m.base_path, rel));
             let dir = item_dir(root, id);
-            let moved = async {
-                make_item_dir(root, id).await?;
-                tokio::fs::rename(&src, dir.join(name)).await
-            }
-            .await;
-            if let Err(e) = moved {
+            // (Which step failed decides the answer: see below.)
+            let moved = match make_item_dir(root, id).await {
+                Err(e) => Err((true, e)),
+                Ok(_) => tokio::fs::rename(&src, dir.join(name))
+                    .await
+                    .map_err(|e| (false, e)),
+            };
+            if let Err((making_dir, e)) = moved {
                 // Nothing moved: forget the row (reconcile does it if this fails).
                 let _ = tokio::fs::remove_dir(&dir).await;
                 let _ = sqlx::query("DELETE FROM trash WHERE id = $1")
                     .bind(id)
                     .execute(&st.db)
                     .await;
-                return Err(
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::CrossesDevices
-                            | std::io::ErrorKind::ResourceBusy
-                            | std::io::ErrorKind::PermissionDenied
-                            | std::io::ErrorKind::ReadOnlyFilesystem
-                    ) {
-                        // A disk mounted inside the connection (or on the item
-                        // itself), or a trash folder that can't be written: no
-                        // rename to the trash is possible. Say so; the client
-                        // may then delete permanently.
-                        conflict(
-                            "this item can't be moved to the trash (it is on another disk than its connection, or the trash folder can't be written); delete it permanently instead",
-                        )
-                    } else {
-                        io_error(e)
-                    },
-                );
+                use std::io::ErrorKind::*;
+                return Err(match (making_dir, e.kind()) {
+                    // The trash folder can't be written: a permanent delete
+                    // doesn't need it.
+                    (true, PermissionDenied | ReadOnlyFilesystem) => conflict(
+                        "the trash folder of this storage can't be written; delete it permanently instead",
+                    ),
+                    // A disk mounted inside the connection (or on the item
+                    // itself): no rename into the trash is possible.
+                    (false, CrossesDevices | ResourceBusy) => conflict(
+                        "this item can't be moved to the trash (it is on another disk than its connection); delete it permanently instead",
+                    ),
+                    // The folder the item is in can't be written: a
+                    // permanent delete would be refused the same way.
+                    (false, PermissionDenied | ReadOnlyFilesystem) => ApiError::ReadOnly,
+                    _ => io_error(e),
+                });
             }
             // The item is in the trash now: report success even if the
             // bookkeeping below fails (reconcile completes it).

@@ -1006,6 +1006,44 @@ async fn restore_never_lands_under_or_on_a_new_mount() {
 
 /// Two local connections to one folder share its trash: one sweep looks at
 /// it once, so an unknown folder still waits for a second sweep.
+/// An item in a folder that can't be written can't go to the trash, and a
+/// permanent delete would be refused too: the answer doesn't offer one.
+#[tokio::test]
+async fn an_item_in_a_folder_that_cant_be_written_is_not_offered_a_permanent_delete() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(t) = app().await else { return };
+    let cid = local_conn(&t, "Disk", "disk").await;
+    let locked = t.dir.path().join("local/disk/locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::write(locked.join("a.txt"), b"a").unwrap();
+    t.ok(
+        "POST",
+        "/api/mounts",
+        json!({"path": "Disk", "connection_id": cid, "mode": "raw"}),
+    )
+    .await;
+    assert_eq!(t.names("Disk/locked").await, ["a.txt"]);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::File::create(locked.join("probe")).is_ok() {
+        // (Running as root: permissions don't stop renames.)
+        let _ = std::fs::remove_file(locked.join("probe"));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let (s, v) = t
+        .json(
+            "POST",
+            "/api/files/delete",
+            json!({"paths": ["Disk/locked/a.txt"]}),
+        )
+        .await;
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert!(!v.to_string().contains("delete it permanently"), "{v}");
+    assert!(locked.join("a.txt").exists());
+    assert!(items(&t).await.is_empty());
+}
+
 #[tokio::test]
 async fn a_shared_trash_folder_is_swept_once_per_sweep() {
     let Some(t) = app().await else { return };
