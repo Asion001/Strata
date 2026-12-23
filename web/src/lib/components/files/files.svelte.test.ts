@@ -380,6 +380,14 @@ describe('keyboard', () => {
     c.keepFocus();
     expect(c.focus).toBe('c');
     await vi.waitFor(() => expect(document.activeElement).toBe(row));
+    // (A rename: focus goes with it to its new name.)
+    c.expectFocus('c', 'c2');
+    c.entries = c.entries.map((e) => (e.name === 'c' ? { ...e, name: 'c2' } : e));
+    c.keepFocus();
+    expect(c.focus).toBe('c2');
+    c.entries = c.entries.map((e) => (e.name === 'c2' ? { ...e, name: 'c' } : e));
+    c.focus = 'c';
+    c.keepFocus();
     // (The last one goes: the one before it.)
     c.entries = c.entries.filter((e) => e.name !== 'c');
     c.keepFocus();

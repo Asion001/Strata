@@ -21,11 +21,12 @@ export async function rename(c: FilesController, e: Entry) {
   const name = await promptDialog({ title: `Rename “${e.name}”`, label: 'New name', value: e.name, confirm: 'Rename' });
   if (!name || name === e.name) return;
   const had = c.focus === e.name;
-  let to: string | null = null;
-  await c.act(async () => (to = await transfer(c, e, join(dir, e.name), join(dir, name), false, 'Renamed', true)));
-  // (Keyboard focus goes with the item to its new name.)
-  const now = to === null ? null : (to as string).slice((to as string).lastIndexOf('/') + 1);
-  if (had && now !== null && c.listedPath === dir && c.byName.has(now)) c.focus = now;
+  await c.act(async () => {
+    const to = await transfer(c, e, join(dir, e.name), join(dir, name), false, 'Renamed', true);
+    // (Keyboard focus goes with the item to its new name, if it stayed here.)
+    const now = to?.slice(to.lastIndexOf('/') + 1);
+    if (had && to && now && to === join(dir, now)) c.expectFocus(e.name, now);
+  });
 }
 
 /** Move or copy one item, asking when its name is taken there. */

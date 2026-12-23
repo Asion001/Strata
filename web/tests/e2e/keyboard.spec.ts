@@ -38,13 +38,21 @@ test('the list by keyboard alone: move, select, menu, open, up a folder', async 
   await page.keyboard.press('Escape');
   await expect(page.getByText('2 selected')).toBeHidden();
 
-  // Details with i, then the shortcuts sheet with ?.
+  // Details with Alt+Enter, then the shortcuts sheet with ?.
   await page.keyboard.press('Alt+Enter');
   await expect(page.getByRole('heading', { name: 'banana.txt' })).toBeVisible();
   await page.keyboard.press('Alt+Enter');
   await page.keyboard.press('?');
   await expect(page.getByRole('dialog', { name: 'Keyboard shortcuts' })).toBeVisible();
   await page.keyboard.press('Escape');
+
+  // F2 renames; focus stays on the item under its new name.
+  await expect(row('banana.txt')).toBeFocused();
+  await page.keyboard.press('F2');
+  const box = page.getByRole('dialog').getByRole('textbox');
+  await box.fill('blueberry.txt');
+  await box.press('Enter');
+  await expect(row('blueberry.txt')).toBeFocused();
 
   // Enter on a folder opens it; Backspace comes back.
   await page.keyboard.press('Home');

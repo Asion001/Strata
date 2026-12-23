@@ -403,6 +403,11 @@ export class FilesController {
    *  focus goes back to the list, not to the page. */
   listFocused = false;
   #lastIndex = 0;
+  /** When the focused item `from` goes, focus `to` (its new name). */
+  #expect: { from: string; to: string } | null = null;
+  expectFocus(from: string, to: string) {
+    this.#expect = { from, to };
+  }
   onListFocusOut = (ev: FocusEvent) => {
     // (Focus to nowhere is what a removed element does; leave it on.)
     const to = ev.relatedTarget as Node | null;
@@ -413,9 +418,12 @@ export class FilesController {
   keepFocus() {
     const i = this.focusIndex;
     if (i >= 0) this.#lastIndex = i;
-    // The focused item went: focus the one now in its place.
+    // The focused item went: focus it under its new name, or the one now in
+    // its place.
     else if (this.focus !== null) {
-      this.focus = this.sorted[Math.min(this.#lastIndex, this.sorted.length - 1)]?.name ?? null;
+      const x = this.#expect;
+      this.#expect = null;
+      this.focus = x && x.from === this.focus && this.byName.has(x.to) ? x.to : (this.sorted[Math.min(this.#lastIndex, this.sorted.length - 1)]?.name ?? null);
       this.#run = null;
     }
     const name = this.focus;
