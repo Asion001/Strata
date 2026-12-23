@@ -29,8 +29,10 @@ on:
       - scripts/package.sh
       - release-please-config.json
 
+# Runs on main go one at a time: two merges in quick succession must not both
+# see the merged release PR and make (or rebuild) the same release.
 concurrency:
-  group: release-${{ github.event.pull_request.number || github.sha }}
+  group: release-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions: {}
