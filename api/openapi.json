@@ -1205,6 +1205,15 @@
         ],
         "type": "object"
       },
+      "Source": {
+        "description": "Where an earlier version comes from (shown as its label).",
+        "enum": [
+          "strata",
+          "snapshot",
+          "s3"
+        ],
+        "type": "string"
+      },
       "StatBody": {
         "properties": {
           "etag": {
@@ -1447,17 +1456,24 @@
         "description": "One earlier version of a file.",
         "properties": {
           "created_at": {
-            "description": "When this content was replaced.",
+            "description": "When this content was replaced (for a snapshot: when it was taken).",
             "format": "date-time",
             "type": "string"
           },
           "etag": {
-            "description": "The version's ETag, as `/api/files/content` gave it for this content.",
+            "description": "The version's ETag, as its content route gives it.",
             "type": "string"
           },
           "id": {
-            "format": "int64",
-            "type": "integer"
+            "description": "Kept by Strata: a number. Kept by the storage: `snap:<name>` or\n`s3:<version id>`.",
+            "type": "string"
+          },
+          "label": {
+            "description": "The snapshot's name, for a snapshot.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "mtime": {
             "description": "The file's modification time while this was its content.",
@@ -1467,22 +1483,39 @@
           "size": {
             "format": "int64",
             "type": "integer"
+          },
+          "source": {
+            "$ref": "#/components/schemas/Source",
+            "description": "Who keeps it. Only Strata's own versions can be deleted."
           }
         },
         "required": [
           "id",
+          "source",
           "size",
           "mtime",
           "created_at",
-          "etag"
+          "etag",
+          "label"
         ],
         "type": "object"
       },
       "VersionsBody": {
         "description": "A file's earlier versions.",
         "properties": {
+          "keeper": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Source",
+                "description": "Who keeps this file's versions (none where `supported` is false)."
+              }
+            ]
+          },
           "supported": {
-            "description": "False where the storage keeps no versions (raw folders).",
+            "description": "False where neither Strata nor the storage keeps versions (a raw\nfolder without snapshots, a bucket without versioning).",
             "type": "boolean"
           },
           "versions": {
@@ -1495,7 +1528,8 @@
         },
         "required": [
           "versions",
-          "supported"
+          "supported",
+          "keeper"
         ],
         "type": "object"
       }
@@ -5246,12 +5280,12 @@
         "operationId": "delete_version",
         "parameters": [
           {
+            "description": "A number (Strata's), snap:<name> or s3:<version id>",
             "in": "path",
             "name": "id",
             "required": true,
             "schema": {
-              "format": "int64",
-              "type": "integer"
+              "type": "string"
             }
           },
           {
@@ -5282,7 +5316,7 @@
                 }
               }
             },
-            "description": "Bad request (a parameter or the body)"
+            "description": "A version the storage keeps (only Strata's own can be removed)"
           },
           "401": {
             "content": {
@@ -5363,12 +5397,12 @@
         "operationId": "get_version_content",
         "parameters": [
           {
+            "description": "A number (Strata's), snap:<name> or s3:<version id>",
             "in": "path",
             "name": "id",
             "required": true,
             "schema": {
-              "format": "int64",
-              "type": "integer"
+              "type": "string"
             }
           },
           {
@@ -5539,12 +5573,12 @@
         "operationId": "restore_version",
         "parameters": [
           {
+            "description": "A number (Strata's), snap:<name> or s3:<version id>",
             "in": "path",
             "name": "id",
             "required": true,
             "schema": {
-              "format": "int64",
-              "type": "integer"
+              "type": "string"
             }
           },
           {
@@ -8639,7 +8673,7 @@
       "name": "trash"
     },
     {
-      "description": "Earlier contents of files on hashed storage (kept across renames, moves within the same storage and the trash)",
+      "description": "Earlier contents of files: kept by Strata on hashed storage (across renames, moves within the same storage and the trash), or by the storage itself on raw folders (btrfs/ZFS snapshots, S3 object versions; read-only)",
       "name": "versions"
     },
     {

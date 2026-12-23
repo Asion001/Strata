@@ -59,7 +59,7 @@ pub(crate) fn like_escape(s: &str) -> String {
         .replace('_', "\\_")
 }
 
-fn backend_path(m: &Mount, rel: &str, is_dir: bool) -> String {
+pub(crate) fn backend_path(m: &Mount, rel: &str, is_dir: bool) -> String {
     let p = paths::join(&m.base_path, rel);
     match (p.is_empty(), is_dir) {
         (true, _) => "/".into(),
@@ -293,7 +293,7 @@ pub async fn stat(st: &AppState, m: &Mount, rel: &str) -> ApiResult<Node> {
     Ok(node)
 }
 
-fn meta_mtime(meta: &opendal::Metadata) -> DateTime<Utc> {
+pub(crate) fn meta_mtime(meta: &opendal::Metadata) -> DateTime<Utc> {
     meta.last_modified()
         .and_then(|t| {
             DateTime::<Utc>::from_timestamp_nanos(t.into_inner().as_nanosecond() as i64).into()

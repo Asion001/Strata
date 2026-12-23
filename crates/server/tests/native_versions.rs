@@ -1,0 +1,373 @@
+//! Versions the storage keeps itself, on raw mounts (task 061): snapshot
+//! folders of a local connection (plain `.snapshots/<name>`, snapper's
+//! `.snapshots/<n>/snapshot` with `info.xml`, ZFS's `.zfs/snapshot/<name>`)
+//! and S3 object versions (MinIO, needs Docker). Listed, served and restored
+//! from, never removed.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use axum::body::Body;
+use axum::http::StatusCode;
+use common::*;
+use serde_json::{Value, json};
+
+/// Write `bytes` at `path` with this mtime (seconds after the epoch).
+fn put(path: &Path, bytes: &[u8], mtime: u64) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, bytes).unwrap();
+    set_mtime(path, mtime);
+}
+
+fn set_mtime(path: &Path, secs: u64) {
+    let t = SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+    std::fs::File::open(path).unwrap().set_modified(t).unwrap();
+}
+
+/// A local connection `name` mounted raw at `at` (its folder inside it:
+/// `base`). Returns the connection's folder.
+async fn raw_mount(t: &TestApp, name: &str, at: &str, base: &str) -> PathBuf {
+    let dir = t.dir.path().join("local").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let c = t
+        .ok(
+            "POST",
+            "/api/connections",
+            json!({"name": name, "config": {"kind": "local", "path": name}}),
+        )
+        .await;
+    t.ok(
+        "POST",
+        "/api/mounts",
+        json!({"path": at, "connection_id": c["id"], "base_path": base, "mode": "raw"}),
+    )
+    .await;
+    dir
+}
+
+async fn versions(t: &TestApp, path: &str) -> Value {
+    let (s, v) = t
+        .get(&format!("/api/files/versions?path={}", enc(path)))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v
+}
+
+async fn bytes_of(t: &TestApp, path: &str, id: &str, range: Option<&str>) -> (StatusCode, Vec<u8>) {
+    let extra: Vec<(&str, &str)> = range.map(|r| ("range", r)).into_iter().collect();
+    let (s, b, _) = t
+        .raw(
+            "GET",
+            &format!("/api/files/versions/{}/content?path={}", enc(id), enc(path)),
+            Body::empty(),
+            &extra,
+        )
+        .await;
+    (s, b)
+}
+
+async fn call(
+    t: &TestApp,
+    method: &str,
+    path: &str,
+    id: &str,
+    if_match: Option<&str>,
+) -> StatusCode {
+    let extra: Vec<(&str, &str)> = if_match.map(|e| ("if-match", e)).into_iter().collect();
+    let tail = if method == "POST" { "/restore" } else { "" };
+    t.raw(
+        method,
+        &format!("/api/files/versions/{}{tail}?path={}", enc(id), enc(path)),
+        Body::empty(),
+        &extra,
+    )
+    .await
+    .0
+}
+
+async fn current(t: &TestApp, path: &str) -> Vec<u8> {
+    let (s, b, _) = t
+        .raw(
+            "GET",
+            &format!("/api/files/content?path={}", enc(path)),
+            Body::empty(),
+            &[],
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    b
+}
+
+#[tokio::test]
+async fn snapshot_folders_list_serve_and_restore() {
+    let Some(t) = app().await else { return };
+    let dir = raw_mount(&t, "snap", "S", "").await;
+    put(&dir.join("docs/a.txt"), b"current", 3000);
+    let snaps = dir.join(".snapshots");
+    put(&snaps.join("day-1/docs/a.txt"), b"first draft", 1000);
+    put(&snaps.join("day-2/docs/a.txt"), b"second draft!", 2000);
+    // The same size and date as the file now: not an earlier version.
+    put(&snaps.join("day-3/docs/a.txt"), b"current", 3000);
+    // A snapshot from before the file existed.
+    std::fs::create_dir_all(snaps.join("day-0/docs")).unwrap();
+    for (i, d) in ["day-0", "day-1", "day-2", "day-3"].iter().enumerate() {
+        set_mtime(&snaps.join(d), 10_000 + i as u64 * 100);
+    }
+
+    let v = versions(&t, "S/docs/a.txt").await;
+    assert_eq!(v["supported"], true);
+    assert_eq!(v["keeper"], "snapshot");
+    let list = v["versions"].as_array().unwrap();
+    let ids: Vec<&str> = list.iter().map(|v| v["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["snap:day-2", "snap:day-1"], "{v}");
+    assert_eq!(list[0]["source"], "snapshot");
+    assert_eq!(list[0]["label"], "day-2");
+    assert_eq!(list[0]["size"], 13);
+    assert_eq!(list[0]["created_at"], "1970-01-01T02:50:00Z");
+    assert_eq!(list[1]["mtime"], "1970-01-01T00:16:40Z");
+
+    // Served like the file's own content: whole or a range.
+    let (s, b) = bytes_of(&t, "S/docs/a.txt", "snap:day-1", None).await;
+    assert_eq!((s, b.as_slice()), (StatusCode::OK, &b"first draft"[..]));
+    let (s, b) = bytes_of(&t, "S/docs/a.txt", "snap:day-1", Some("bytes=6-10")).await;
+    assert_eq!(
+        (s, b.as_slice()),
+        (StatusCode::PARTIAL_CONTENT, &b"draft"[..])
+    );
+    // Only the listed ones: not the copy that matches the file, nor names
+    // that aren't snapshots of it.
+    for id in [
+        "snap:day-3",
+        "snap:day-0",
+        "snap:nope",
+        "snap:..",
+        "snap:../x",
+        "s3:abc",
+        "x",
+    ] {
+        assert_eq!(
+            bytes_of(&t, "S/docs/a.txt", id, None).await.0,
+            StatusCode::NOT_FOUND,
+            "{id}"
+        );
+    }
+
+    // Never removed from here.
+    assert_eq!(
+        call(&t, "DELETE", "S/docs/a.txt", "snap:day-1", None).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert!(snaps.join("day-1/docs/a.txt").exists());
+
+    // Restore: refused when the file changed since the client looked,
+    // then written back like a save.
+    assert_eq!(
+        call(
+            &t,
+            "POST",
+            "S/docs/a.txt",
+            "snap:day-1",
+            Some("\"r3-stale\"")
+        )
+        .await,
+        StatusCode::PRECONDITION_FAILED
+    );
+    assert_eq!(current(&t, "S/docs/a.txt").await, b"current");
+    assert_eq!(
+        call(&t, "POST", "S/docs/a.txt", "snap:day-1", None).await,
+        StatusCode::OK
+    );
+    assert_eq!(current(&t, "S/docs/a.txt").await, b"first draft");
+    assert_eq!(
+        std::fs::read(snaps.join("day-1/docs/a.txt")).unwrap(),
+        b"first draft"
+    );
+    // The snapshot that matched the old content is an earlier version now.
+    let v = versions(&t, "S/docs/a.txt").await;
+    let ids: Vec<&str> = v["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["snap:day-3", "snap:day-2", "snap:day-1"], "{v}");
+}
+
+#[tokio::test]
+async fn snapper_and_zfs_layouts_and_mounts_of_a_subfolder() {
+    let Some(t) = app().await else { return };
+    // Mounted from a subfolder: the snapshots are of the connection's
+    // folder, above the mount.
+    let dir = raw_mount(&t, "vol", "V", "photos").await;
+    put(&dir.join("photos/p.jpg"), b"now", 5000);
+    let snapper = dir.join(".snapshots/12");
+    put(&snapper.join("snapshot/photos/p.jpg"), b"then", 4000);
+    std::fs::write(
+        snapper.join("info.xml"),
+        "<?xml version=\"1.0\"?>\n<snapshot>\n  <type>single</type>\n  <num>12</num>\n  <date>2026-11-30 22:15:00</date>\n</snapshot>\n",
+    )
+    .unwrap();
+    put(
+        &dir.join(".zfs/snapshot/auto-hourly/photos/p.jpg"),
+        b"earlier",
+        3000,
+    );
+    set_mtime(&dir.join(".zfs/snapshot/auto-hourly"), 1_000_000);
+
+    let v = versions(&t, "V/p.jpg").await;
+    let list = v["versions"].as_array().unwrap();
+    assert_eq!(list.len(), 2, "{v}");
+    assert_eq!(list[0]["id"], "snap:12");
+    assert_eq!(list[0]["created_at"], "2026-11-30T22:15:00Z");
+    assert_eq!(list[1]["id"], "snap:auto-hourly");
+    assert_eq!(bytes_of(&t, "V/p.jpg", "snap:12", None).await.1, b"then");
+    assert_eq!(
+        bytes_of(&t, "V/p.jpg", "snap:auto-hourly", None).await.1,
+        b"earlier"
+    );
+}
+
+#[tokio::test]
+async fn links_out_of_a_snapshot_and_folders_are_not_versions() {
+    let Some(t) = app().await else { return };
+    let dir = raw_mount(&t, "evil", "E", "").await;
+    put(&dir.join("a.txt"), b"mine", 2000);
+    // Something outside the snapshot (here: outside the connection too).
+    let secret = t.dir.path().join("secret.txt");
+    put(&secret, b"not yours", 1000);
+    std::fs::create_dir_all(dir.join(".snapshots/s1")).unwrap();
+    std::os::unix::fs::symlink(&secret, dir.join(".snapshots/s1/a.txt")).unwrap();
+    // A folder where the file was.
+    std::fs::create_dir_all(dir.join(".snapshots/s2/a.txt")).unwrap();
+    // A link inside the snapshot to a file inside it is fine.
+    put(&dir.join(".snapshots/s3/real.txt"), b"inside", 1500);
+    std::os::unix::fs::symlink("real.txt", dir.join(".snapshots/s3/a.txt")).unwrap();
+
+    let v = versions(&t, "E/a.txt").await;
+    let ids: Vec<&str> = v["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["snap:s3"], "{v}");
+    for id in ["snap:s1", "snap:s2"] {
+        assert_eq!(
+            bytes_of(&t, "E/a.txt", id, None).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    // Folders have no versions; a plain folder without snapshots keeps none.
+    let (s, _) = t.get("/api/files/versions?path=E/.snapshots").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let plain = raw_mount(&t, "plain", "P", "").await;
+    put(&plain.join("x.txt"), b"x", 1000);
+    assert_eq!(
+        versions(&t, "P/x.txt").await,
+        json!({"versions": [], "supported": false, "keeper": null})
+    );
+}
+
+/// S3 object versions, against MinIO.
+#[tokio::test]
+async fn s3_object_versions() {
+    use testcontainers_modules::minio::MinIO;
+    use testcontainers_modules::testcontainers::ImageExt;
+    use testcontainers_modules::testcontainers::core::{ExecCommand, IntoContainerPort};
+    use testcontainers_modules::testcontainers::runners::AsyncRunner;
+
+    let Some(t) = app().await else { return };
+    let minio = match MinIO::default()
+        .with_name("cgr.dev/chainguard/minio")
+        .with_tag("latest@sha256:304e0bbeb70a9aa0c40ff26d5a9c0a24296019c6d326ba8b75214fb73441d6e9")
+        .start()
+        .await
+    {
+        Ok(c) => c,
+        Err(e) if std::env::var_os("CI").is_some() => panic!("can't start MinIO: {e:?}"),
+        Err(e) => {
+            eprintln!("skipping: can't start MinIO (Docker running?): {e}");
+            return;
+        }
+    };
+    let port = minio.get_host_port_ipv4(9000.tcp()).await.unwrap();
+    for cmd in [
+        "mc alias set l http://127.0.0.1:9000 minioadmin minioadmin",
+        "mc mb l/plain l/versioned",
+        "mc version enable l/versioned",
+    ] {
+        minio
+            .exec(ExecCommand::new(["sh", "-c", cmd]))
+            .await
+            .unwrap();
+    }
+    for (name, bucket) in [("plain", "plain"), ("versioned", "versioned")] {
+        let c = t
+            .ok(
+                "POST",
+                "/api/connections",
+                json!({"name": name, "config": {
+                    "kind": "s3", "bucket": bucket, "region": "us-east-1",
+                    "endpoint": format!("http://127.0.0.1:{port}"),
+                    "access_key_id": "minioadmin", "secret_access_key": "minioadmin",
+                }}),
+            )
+            .await;
+        t.ok(
+            "POST",
+            "/api/mounts",
+            json!({"path": name, "connection_id": c["id"], "base_path": "d", "mode": "raw"}),
+        )
+        .await;
+    }
+    for content in [&b"one"[..], b"two", b"three"] {
+        t.upload("versioned/f.txt", content).await;
+        t.upload("plain/f.txt", content).await;
+    }
+    // (A neighbour sharing the prefix isn't a version of it.)
+    t.upload("versioned/f.txt.bak", b"other").await;
+
+    assert_eq!(
+        versions(&t, "plain/f.txt").await,
+        json!({"versions": [], "supported": false, "keeper": null})
+    );
+    let v = versions(&t, "versioned/f.txt").await;
+    assert_eq!(v["keeper"], "s3");
+    let list = v["versions"].as_array().unwrap();
+    assert_eq!(list.len(), 2, "{v}");
+    assert!(
+        list.iter()
+            .all(|v| v["source"] == "s3" && v["id"].as_str().unwrap().starts_with("s3:"))
+    );
+    let newest = list[0]["id"].as_str().unwrap().to_string();
+    let oldest = list[1]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        bytes_of(&t, "versioned/f.txt", &newest, None).await.1,
+        b"two"
+    );
+    assert_eq!(
+        bytes_of(&t, "versioned/f.txt", &oldest, Some("bytes=1-"))
+            .await
+            .1,
+        b"ne"
+    );
+    assert_eq!(
+        call(&t, "DELETE", "versioned/f.txt", &oldest, None).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        call(&t, "POST", "versioned/f.txt", &oldest, None).await,
+        StatusCode::OK
+    );
+    assert_eq!(current(&t, "versioned/f.txt").await, b"one");
+    // The bucket kept what the restore replaced.
+    assert_eq!(
+        versions(&t, "versioned/f.txt").await["versions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+}

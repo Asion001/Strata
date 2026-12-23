@@ -1,6 +1,8 @@
 <script lang="ts">
-  // Earlier versions of one file (hashed storage keeps them on every save):
-  // download, restore (the current content becomes a version) or delete.
+  // Earlier versions of one file: those Strata keeps on hashed storage
+  // (every save; download, restore, delete) and those the storage keeps
+  // itself on raw folders (snapshots, S3 object versions; download and
+  // restore only).
   import { api, enc, type Schemas } from '$lib/api';
   import { bytes, when } from '$lib/format';
   import { confirmDialog } from '$lib/dialogs.svelte';
@@ -25,6 +27,7 @@
 
   let versions = $state<Version[] | null>(null);
   let supported = $state(true);
+  let keeper = $state<Schemas['VersionsBody']['keeper']>(null);
   let busy = $state(false);
   let seq = 0;
 
@@ -35,6 +38,7 @@
       if (my !== seq) return;
       versions = v.versions;
       supported = v.supported;
+      keeper = v.keeper;
     } catch (e) {
       if (my === seq) versions = [];
       toastError(e);
@@ -46,18 +50,26 @@
     load();
   });
 
-  const url = (v: Version) => `/api/files/versions/${v.id}/content?path=${enc(path)}&download=1`;
+  const id = (v: Version) => encodeURIComponent(v.id);
+  const url = (v: Version) => `/api/files/versions/${id(v)}/content?path=${enc(path)}&download=1`;
+
+  /** What a restore does to the content the file has now. */
+  const replaced = (v: Version) =>
+    v.source === 'strata' ? 'What it holds now is kept as a version.' : v.source === 's3' ? 'The bucket keeps what it holds now as a version.' : 'What it holds now is replaced; older snapshots stay as they are.';
+
+  const detail = (v: Version) =>
+    v.source === 'snapshot' ? `snapshot ${v.label ?? ''} · taken ${when(v.created_at)}` : v.source === 's3' ? `S3 version · replaced ${when(v.created_at)}` : `replaced ${when(v.created_at)}`;
 
   async function restore(v: Version) {
     const ok = await confirmDialog({
       title: 'Restore this version?',
-      body: `The file goes back to how it was on ${new Date(v.mtime).toLocaleString()}. What it holds now is kept as a version.`,
+      body: `The file goes back to how it was on ${new Date(v.mtime).toLocaleString()}. ${replaced(v)}`,
       confirm: 'Restore'
     });
     if (!ok) return;
     busy = true;
     try {
-      await api('POST', `/api/files/versions/${v.id}/restore?path=${enc(path)}`);
+      await api('POST', `/api/files/versions/${id(v)}/restore?path=${enc(path)}`);
       toast('Version restored.', 'success');
     } catch (e) {
       toastError(e);
@@ -72,7 +84,7 @@
     if (!ok) return;
     busy = true;
     try {
-      await api('DELETE', `/api/files/versions/${v.id}?path=${enc(path)}`);
+      await api('DELETE', `/api/files/versions/${id(v)}?path=${enc(path)}`);
     } catch (e) {
       toastError(e);
     } finally {
@@ -87,18 +99,22 @@
 {:else if !supported}
   <p class="text-sm text-muted-foreground">This storage keeps no earlier versions of files.</p>
 {:else if !versions.length}
-  <p class="text-sm text-muted-foreground">No earlier versions yet. Each time this file is saved, what it held before is kept here.</p>
+  <p class="text-sm text-muted-foreground">
+    {#if keeper === 'snapshot'}No snapshot holds an earlier version of this file.{:else if keeper === 's3'}The bucket keeps no earlier versions of this file yet.{:else}No earlier versions yet. Each time this file is saved, what it held before is kept here.{/if}
+  </p>
 {:else}
   <ul class="grid gap-2" aria-label="Earlier versions">
     {#each versions as v (v.id)}
       <li class="flex items-center gap-2 rounded-lg border border-border p-2.5 text-sm">
         <div class="min-w-0 flex-1">
           <div class="font-medium" title={v.mtime}>{when(v.mtime)}</div>
-          <div class="text-xs text-muted-foreground">{bytes(v.size)} · replaced {when(v.created_at)}</div>
+          <div class="truncate text-xs text-muted-foreground">{bytes(v.size)} · {detail(v)}</div>
         </div>
         <a class={cn(buttonClass('ghost', 'icon'), 'size-8')} aria-label="Download this version" href={url(v)} download><DownloadIcon /></a>
         <Button variant="ghost" size="icon" class="size-8" aria-label="Restore this version" disabled={busy} onclick={() => restore(v)}><RotateCcwIcon /></Button>
-        <Button variant="ghost" size="icon" class="size-8 text-destructive hover:text-destructive" aria-label="Delete this version" disabled={busy} onclick={() => del(v)}><TrashIcon /></Button>
+        {#if v.source === 'strata'}
+          <Button variant="ghost" size="icon" class="size-8 text-destructive hover:text-destructive" aria-label="Delete this version" disabled={busy} onclick={() => del(v)}><TrashIcon /></Button>
+        {/if}
       </li>
     {/each}
   </ul>

@@ -1,8 +1,10 @@
-//! Earlier versions of files on hashed volumes (`file_versions`).
+//! Earlier versions of files: on hashed volumes those Strata keeps
+//! (`file_versions`), on raw mounts those the storage keeps (`snapshots`).
 //!
 //! `vfs::put_hashed_file_if` keeps the content a write replaces; this module
 //! lists, serves, restores and deletes those versions, and thins them out in
-//! the hourly background job (`prune`).
+//! the hourly background job (`prune`). The storage's own versions are only
+//! listed, served and restored from.
 
 use std::collections::HashSet;
 
@@ -21,20 +23,59 @@ use crate::error::{ApiError, ApiResult, bad, conflict};
 use crate::files::{self, PathQuery};
 use crate::mounts::{self, Mount};
 use crate::safe;
+use crate::snapshots::{self, NativeVersion, Source};
 use crate::state::AppState;
 use crate::vfs::{self, Node};
 
 /// One earlier version of a file.
-#[derive(Serialize, sqlx::FromRow, utoipa::ToSchema)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct Version {
-    pub id: i64,
+    /// Kept by Strata: a number. Kept by the storage: `snap:<name>` or
+    /// `s3:<version id>`.
+    pub id: String,
+    /// Who keeps it. Only Strata's own versions can be deleted.
+    pub source: Source,
+    /// The snapshot's name, for a snapshot.
+    pub label: Option<String>,
     pub size: i64,
     /// The file's modification time while this was its content.
     pub mtime: DateTime<Utc>,
-    /// When this content was replaced.
+    /// When this content was replaced (for a snapshot: when it was taken).
     pub created_at: DateTime<Utc>,
-    /// The version's ETag, as `/api/files/content` gave it for this content.
+    /// The version's ETag, as its content route gives it.
     pub etag: String,
+}
+
+impl Version {
+    fn native(v: &NativeVersion) -> Self {
+        Self {
+            id: v.id.clone(),
+            source: v.source,
+            label: v.label.clone(),
+            size: v.size,
+            mtime: v.mtime,
+            created_at: v.taken,
+            etag: vfs::etag_for(&v.node("")),
+        }
+    }
+}
+
+/// A version id: Strata's own (a number), or one the storage keeps.
+enum Id {
+    Strata(i64),
+    Native(String),
+}
+
+impl Id {
+    fn parse(id: &str) -> ApiResult<Self> {
+        if let Ok(n) = id.parse::<i64>() {
+            return Ok(Self::Strata(n));
+        }
+        if id.starts_with("snap:") || id.starts_with("s3:") {
+            return Ok(Self::Native(id.to_string()));
+        }
+        Err(ApiError::NotFound)
+    }
 }
 
 /// id, size, mtime, created_at, stored etag.
@@ -63,9 +104,29 @@ impl Row {
     }
 }
 
-/// The file at `path` in the user's tree: its mount, path in the mount, and
-/// node id. `None` for a file on a raw mount (no versions there yet).
-async fn file(st: &AppState, user_id: i64, path: &str) -> ApiResult<(Mount, String, Option<i64>)> {
+/// The file at `path` in the user's tree.
+struct File {
+    m: Mount,
+    rel: String,
+    /// Its `nodes.id` on a hashed mount (none on a raw one).
+    node_id: Option<i64>,
+    node: Node,
+}
+
+impl File {
+    fn name(&self) -> &str {
+        paths::split(&self.rel).map(|(_, n)| n).unwrap_or_default()
+    }
+
+    async fn native(&self, st: &AppState, id: &str) -> ApiResult<NativeVersion> {
+        if self.m.is_hashed() {
+            return Err(ApiError::NotFound);
+        }
+        snapshots::find(st, &self.m, &self.rel, &self.node, id).await
+    }
+}
+
+async fn file(st: &AppState, user_id: i64, path: &str) -> ApiResult<File> {
     let path = paths::normalize(path)?;
     let (m, rel) = mounts::resolve(st, user_id, &path).await?;
     let node = vfs::stat(st, &m, &rel).await?;
@@ -73,7 +134,12 @@ async fn file(st: &AppState, user_id: i64, path: &str) -> ApiResult<(Mount, Stri
         return Err(bad("folders have no versions"));
     }
     if !m.is_hashed() {
-        return Ok((m, rel, None));
+        return Ok(File {
+            m,
+            rel,
+            node_id: None,
+            node,
+        });
     }
     let (parent, name) = paths::split(&rel).ok_or_else(|| bad("this is a mount point"))?;
     let id: i64 = sqlx::query_scalar(
@@ -85,7 +151,12 @@ async fn file(st: &AppState, user_id: i64, path: &str) -> ApiResult<(Mount, Stri
     .fetch_optional(&st.db)
     .await?
     .ok_or(ApiError::NotFound)?;
-    Ok((m, rel, Some(id)))
+    Ok(File {
+        m,
+        rel,
+        node_id: Some(id),
+        node,
+    })
 }
 
 /// A version of this file, or 404 (another file's version counts as none).
@@ -110,10 +181,20 @@ pub async fn list(
     AuthUser(u): AuthUser,
     Query(q): Query<PathQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let (m, _, node_id) = file(&st, u.id, &q.path).await?;
-    let Some(node_id) = node_id else {
-        return Ok(Json(json!({ "versions": [], "supported": false })));
+    let f = file(&st, u.id, &q.path).await?;
+    let Some(node_id) = f.node_id else {
+        let native = snapshots::list(&st, &f.m, &f.rel, &f.node).await?;
+        let keeper = native.as_ref().map(|(s, _)| *s);
+        let versions: Vec<Version> = native
+            .iter()
+            .flat_map(|(_, v)| v)
+            .map(Version::native)
+            .collect();
+        return Ok(Json(json!({
+            "versions": versions, "supported": keeper.is_some(), "keeper": keeper,
+        })));
     };
+    let m = f.m;
     let rows: Vec<ListRow> = sqlx::query_as(
         "SELECT id, size, mtime, created_at, coalesce(etag, substr(encode(content_hash, 'hex'), 1, 32)) FROM file_versions
          WHERE volume_id = $1 AND node_id = $2 ORDER BY created_at DESC, id DESC",
@@ -125,7 +206,9 @@ pub async fn list(
     let versions: Vec<Version> = rows
         .into_iter()
         .map(|(id, size, mtime, created_at, etag)| Version {
-            id,
+            id: id.to_string(),
+            source: Source::Strata,
+            label: None,
             size,
             mtime,
             created_at,
@@ -140,7 +223,9 @@ pub async fn list(
             }),
         })
         .collect();
-    Ok(Json(json!({ "versions": versions, "supported": true })))
+    Ok(Json(
+        json!({ "versions": versions, "supported": true, "keeper": Source::Strata }),
+    ))
 }
 
 /// `GET /api/files/versions/{id}/content?path=`: a version's bytes, served
@@ -149,18 +234,26 @@ pub async fn list(
 pub async fn content(
     State(st): State<AppState>,
     AuthUser(u): AuthUser,
-    Path(id): Path<i64>,
+    Path(id): Path<String>,
     Query(q): Query<PathQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let (m, rel, node_id) = file(&st, u.id, &q.path).await?;
-    let row = row(&st, &m, node_id, id).await?;
-    let name = paths::split(&rel).map(|(_, n)| n).unwrap_or_default();
-    let node = row.node(name);
+    let f = file(&st, u.id, &q.path).await?;
     let purpose = safe::Purpose::Content {
         download: q.download.is_some(),
     };
-    files::serve(&st, &m, &rel, &node, &headers, purpose).await
+    match Id::parse(&id)? {
+        Id::Strata(id) => {
+            let node = row(&st, &f.m, f.node_id, id).await?.node(f.name());
+            files::serve(&st, &f.m, &f.rel, &node, &headers, purpose).await
+        }
+        Id::Native(id) => {
+            let v = f.native(&st, &id).await?;
+            let node = v.node(f.name());
+            let origin = files::Origin::Native(&v);
+            files::serve_from(&st, &f.m, &f.rel, &node, &headers, purpose, origin).await
+        }
+    }
 }
 
 /// `POST /api/files/versions/{id}/restore?path=`: make a version the file's
@@ -169,49 +262,37 @@ pub async fn content(
 pub async fn restore(
     State(st): State<AppState>,
     AuthUser(u): AuthUser,
-    Path(id): Path<i64>,
+    Path(id): Path<String>,
     Query(q): Query<PathQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let (m, rel, node_id) = file(&st, u.id, &q.path).await?;
-    vfs::ensure_writable(&st, &m).await?;
-    let row = row(&st, &m, node_id, id).await?;
-    // Only into this same file (not another one moved to its path since),
-    // and with If-Match only if it is still at that version.
-    let expect = vfs::Expect::Node {
-        id: node_id.ok_or(ApiError::NotFound)?,
-        etag: match headers.get(header::IF_MATCH) {
-            Some(v) => Some(files::single_etag(v)?),
-            None => None,
-        },
+    let f = file(&st, u.id, &q.path).await?;
+    vfs::ensure_writable(&st, &f.m).await?;
+    let if_match = match headers.get(header::IF_MATCH) {
+        Some(v) => Some(files::single_etag(v)?),
+        None => None,
     };
-    // Refresh the blobs first: GC never takes a blob refreshed within its
-    // grace period, so they stay until the file references them again.
-    if !vfs::touch_blobs(&st, m.volume_id, &row.chunks)
-        .await?
-        .is_empty()
-    {
-        return Err(conflict("this version's content is no longer stored"));
-    }
-    let chunks: Vec<Hash> = row
-        .chunks
-        .iter()
-        .map(|c| Hash::from_slice(c).ok_or_else(|| conflict("this version is damaged")))
-        .collect::<ApiResult<_>>()?;
-    let (_, node) = vfs::put_hashed_file_if(
-        &st,
-        &m,
-        &rel,
-        &chunks,
-        &row.chunk_sizes,
-        // (Into the file where it is: never a folder made again.)
-        vfs::How {
-            mtime: None,
-            make_parent: false,
-        },
-        &expect,
-    )
-    .await?;
+    let node = match Id::parse(&id)? {
+        Id::Strata(id) => restore_strata(&st, &f, id, if_match).await?,
+        Id::Native(id) => {
+            let v = f.native(&st, &id).await?;
+            // Through the normal raw write (journal, conflicts), into the
+            // file where it is: with If-Match only if it is still at that
+            // version, else as long as it is there at all.
+            let expect = match if_match {
+                Some(etag) => vfs::Expect::Etag { etag, base: None },
+                None => vfs::Expect::Present,
+            };
+            let bytes = snapshots::read_all(&v, &st, &f.m).await?;
+            let how = vfs::How {
+                mtime: None,
+                make_parent: false,
+            };
+            vfs::write_stream_if(&st, &f.m, &f.rel, bytes, how, &expect)
+                .await?
+                .1
+        }
+    };
     let etag = vfs::etag_for(&node);
     let path = paths::normalize(&q.path)?;
     let mut resp = Json(json!({
@@ -224,17 +305,71 @@ pub async fn restore(
     Ok(resp)
 }
 
+/// Restore one of Strata's own versions (a hashed mount).
+async fn restore_strata(
+    st: &AppState,
+    f: &File,
+    id: i64,
+    if_match: Option<String>,
+) -> ApiResult<Node> {
+    let (m, rel, node_id) = (&f.m, &f.rel, f.node_id);
+    let row = row(st, m, node_id, id).await?;
+    // Only into this same file (not another one moved to its path since),
+    // and with If-Match only if it is still at that version.
+    let expect = vfs::Expect::Node {
+        id: node_id.ok_or(ApiError::NotFound)?,
+        etag: if_match,
+    };
+    // Refresh the blobs first: GC never takes a blob refreshed within its
+    // grace period, so they stay until the file references them again.
+    if !vfs::touch_blobs(st, m.volume_id, &row.chunks)
+        .await?
+        .is_empty()
+    {
+        return Err(conflict("this version's content is no longer stored"));
+    }
+    let chunks: Vec<Hash> = row
+        .chunks
+        .iter()
+        .map(|c| Hash::from_slice(c).ok_or_else(|| conflict("this version is damaged")))
+        .collect::<ApiResult<_>>()?;
+    let (_, node) = vfs::put_hashed_file_if(
+        st,
+        m,
+        rel,
+        &chunks,
+        &row.chunk_sizes,
+        // (Into the file where it is: never a folder made again.)
+        vfs::How {
+            mtime: None,
+            make_parent: false,
+        },
+        &expect,
+    )
+    .await?;
+    Ok(node)
+}
+
 /// `DELETE /api/files/versions/{id}?path=`: forget a version (its blobs go
 /// with the next GC unless something else uses them).
 pub async fn delete(
     State(st): State<AppState>,
     AuthUser(u): AuthUser,
-    Path(id): Path<i64>,
+    Path(id): Path<String>,
     Query(q): Query<PathQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let (m, _, node_id) = file(&st, u.id, &q.path).await?;
+    let f = file(&st, u.id, &q.path).await?;
+    let id = match Id::parse(&id)? {
+        Id::Strata(id) => id,
+        Id::Native(id) => {
+            // (404 for one that isn't this file's, like Strata's own.)
+            f.native(&st, &id).await?;
+            return Err(bad("versions the storage keeps can't be removed here"));
+        }
+    };
+    let m = f.m;
     vfs::ensure_writable(&st, &m).await?;
-    let node_id = node_id.ok_or(ApiError::NotFound)?;
+    let node_id = f.node_id.ok_or(ApiError::NotFound)?;
     let gone =
         sqlx::query("DELETE FROM file_versions WHERE id = $1 AND volume_id = $2 AND node_id = $3")
             .bind(id)

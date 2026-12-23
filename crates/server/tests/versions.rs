@@ -60,7 +60,7 @@ async fn a_save_keeps_what_it_replaced_and_the_same_bytes_keep_nothing() {
     let v = list(&t, "a.txt").await;
     assert_eq!(v.len(), 1, "{v:?}");
     assert_eq!(v[0]["size"], 5);
-    let id = v[0]["id"].as_i64().unwrap();
+    let id = v[0]["id"].as_str().unwrap().parse::<i64>().unwrap();
     assert_eq!(
         version_bytes(&t, "a.txt", id).await,
         (StatusCode::OK, b"first".to_vec())
@@ -88,7 +88,7 @@ async fn a_save_keeps_what_it_replaced_and_the_same_bytes_keep_nothing() {
     assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
     let v = list(&t, "a.txt").await;
     assert_eq!(v.len(), 2);
-    let newest = v[0]["id"].as_i64().unwrap();
+    let newest = v[0]["id"].as_str().unwrap().parse::<i64>().unwrap();
     assert_eq!(version_bytes(&t, "a.txt", newest).await.1, b"second");
     assert_eq!(v[0]["etag"], etag.as_str());
 
@@ -117,7 +117,11 @@ async fn restoring_makes_the_current_content_a_version() {
     let one = pseudo(BIG, 1);
     t.upload("big.bin", &one).await;
     t.upload_replacing("big.bin", b"small now").await;
-    let id = list(&t, "big.bin").await[0]["id"].as_i64().unwrap();
+    let id = list(&t, "big.bin").await[0]["id"]
+        .as_str()
+        .unwrap()
+        .parse::<i64>()
+        .unwrap();
 
     // A stale If-Match is refused and changes nothing.
     let (s, _) = restore(&t, "big.bin", id, Some("\"nope\"")).await;
@@ -131,7 +135,7 @@ async fn restoring_makes_the_current_content_a_version() {
     assert_eq!(t.download("big.bin").await, one);
     let v = list(&t, "big.bin").await;
     assert_eq!(v.len(), 2, "{v:?}");
-    let newest = v[0]["id"].as_i64().unwrap();
+    let newest = v[0]["id"].as_str().unwrap().parse::<i64>().unwrap();
     assert_eq!(version_bytes(&t, "big.bin", newest).await.1, b"small now");
 
     // With the right If-Match it works too.
@@ -164,7 +168,7 @@ async fn versions_follow_the_file_and_go_when_it_is_gone_for_good() {
     .await;
     let v = list(&t, "Moved/b.txt").await;
     assert_eq!(v.len(), 1);
-    let id = v[0]["id"].as_i64().unwrap();
+    let id = v[0]["id"].as_str().unwrap().parse::<i64>().unwrap();
 
     // Trash and restore: still there.
     let d = t
@@ -176,7 +180,7 @@ async fn versions_follow_the_file_and_go_when_it_is_gone_for_good() {
     assert_eq!(count(&t, "SELECT count(*) FROM file_versions").await, 1);
     t.ok("POST", &format!("/api/trash/{trash_id}/restore"), json!({}))
         .await;
-    assert_eq!(list(&t, "Moved/b.txt").await[0]["id"], id);
+    assert_eq!(list(&t, "Moved/b.txt").await[0]["id"], id.to_string());
 
     // A new file at a used name starts without history.
     t.ok(
@@ -198,7 +202,11 @@ async fn gc_keeps_what_a_version_references_until_it_is_deleted() {
     let old = pseudo(BIG, 3);
     t.upload("f.bin", &old).await;
     t.upload_replacing("f.bin", b"new").await;
-    let id = list(&t, "f.bin").await[0]["id"].as_i64().unwrap();
+    let id = list(&t, "f.bin").await[0]["id"]
+        .as_str()
+        .unwrap()
+        .parse::<i64>()
+        .unwrap();
     sqlx::query("UPDATE blobs SET created_at = now() - interval '3 days'")
         .execute(&t.st.db)
         .await
@@ -234,7 +242,11 @@ async fn a_version_whose_blobs_are_gone_is_not_restored() {
     let Some(t) = app().await else { return };
     t.upload("f.txt", b"old").await;
     t.upload_replacing("f.txt", b"new").await;
-    let id = list(&t, "f.txt").await[0]["id"].as_i64().unwrap();
+    let id = list(&t, "f.txt").await[0]["id"]
+        .as_str()
+        .unwrap()
+        .parse::<i64>()
+        .unwrap();
     // As if GC had marked the blob (it never does while a version uses it).
     sqlx::query("UPDATE blobs SET deleting = TRUE WHERE size = 3 AND hash = (SELECT chunks[1] FROM file_versions)")
         .execute(&t.st.db)
@@ -251,7 +263,11 @@ async fn only_this_files_versions_and_only_for_its_users() {
     t.upload("a.txt", b"a1").await;
     t.upload_replacing("a.txt", b"a2").await;
     t.upload("b.txt", b"b1").await;
-    let id = list(&t, "a.txt").await[0]["id"].as_i64().unwrap();
+    let id = list(&t, "a.txt").await[0]["id"]
+        .as_str()
+        .unwrap()
+        .parse::<i64>()
+        .unwrap();
     // Another file's version id is not found through this file.
     assert_eq!(
         version_bytes(&t, "b.txt", id).await.0,
@@ -326,7 +342,10 @@ async fn raw_folders_say_they_keep_no_versions() {
     .await;
     let (s, v) = t.get("/api/files/versions?path=Plain/x.txt").await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(v, json!({"versions": [], "supported": false}));
+    assert_eq!(
+        v,
+        json!({"versions": [], "supported": false, "keeper": null})
+    );
     assert_eq!(
         version_bytes(&t, "Plain/x.txt", 1).await.0,
         StatusCode::NOT_FOUND
