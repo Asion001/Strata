@@ -338,6 +338,10 @@ browsing, previews, downloads, uploads (large ones in parts) and changes work.
   password made at that moment. A started sign-in lasts 20 minutes. Anyone can
   start one, so nothing is stored until a user allows it: the page token
   carries the app's name and expiry, signed with a key made at each start.
+* **A QR code** (Settings, "Connect a phone") does the same without the page:
+  it holds a password made for it. Until an app uses it, that password isn't
+  listed and ends after 10 minutes or when the code is closed or its session ends. The first use
+  gives it the app's name and makes it an app password like any other.
 * **Addresses.** The app is told to use the address it reached, so a reverse
   proxy must pass on the `Host` header (or send `X-Forwarded-Host`).
 * **WebDAV** (`/remote.php/dav/files/<user>/`, and the older
@@ -379,10 +383,13 @@ browsing, previews, downloads, uploads (large ones in parts) and changes work.
     goes to the trash where there is one.
   * Requests are parsed without DTDs or entities, and a whole tree at once
     (`Depth: infinity`) is refused.
+* **Checked in CI** by `nc_apps.rs` (what each app asks for, in order) and the
+  `litmus` WebDAV suite (`scripts/webdav-check.sh`, which lists where Strata
+  differs on purpose).
 * **Behind an identity proxy** (one that signs people in before the site is
   reachable) the apps' own requests need a way past it: `/status.php`,
   `/index.php/*`, `/login/v2/poll`, `/remote.php/*` and `/ocs/*`. The page the
-  user opens can stay behind it.
+  user opens can stay behind it. See `docs/MOBILE.md`.
 
 ## Security notes
 * Argon2id passwords; sessions are random tokens stored as BLAKE3 hashes.

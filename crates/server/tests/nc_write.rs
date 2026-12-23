@@ -289,6 +289,8 @@ async fn folders() {
             assert_eq!(p.go("MKCOL", at, &[]).await, 405, "{at}");
         }
         assert_eq!(p.go("MKCOL", &format!("{dir}/no/x"), &[]).await, 409);
+        let (s, _, _) = p.req("MKCOL", &format!("{F}{dir}/what"), &[], "<x/>").await;
+        assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE);
 
         // Its ETag is of all that is in it.
         let etag = p.etag(&format!("/{new}")).await;

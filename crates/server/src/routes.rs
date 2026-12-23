@@ -83,7 +83,10 @@ pub fn router(st: AppState) -> Router {
         .route("/auth/logout", post(auth::logout))
         .route("/auth/me", get(auth::me))
         .route("/auth/password", post(auth::change_password))
-        .route("/app-passwords", get(app_passwords::list))
+        .route(
+            "/app-passwords",
+            get(app_passwords::list).post(app_passwords::create),
+        )
         .route(
             "/app-passwords/{id}",
             axum::routing::delete(app_passwords::delete),

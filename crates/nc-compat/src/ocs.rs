@@ -17,6 +17,7 @@ pub enum Version {
 pub enum Status {
     Ok,
     Unauthorized,
+    Forbidden,
     NotFound,
     Error,
 }
@@ -28,6 +29,8 @@ impl Status {
             (Status::Ok, Version::V1) => (200, 100),
             (Status::Ok, Version::V2) => (200, 200),
             (Status::Unauthorized, _) => (401, 997),
+            (Status::Forbidden, Version::V1) => (200, 403),
+            (Status::Forbidden, Version::V2) => (403, 403),
             (Status::NotFound, Version::V1) => (200, 998),
             (Status::NotFound, Version::V2) => (404, 404),
             (Status::Error, Version::V1) => (200, 996),

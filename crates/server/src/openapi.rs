@@ -20,7 +20,7 @@ use utoipa::openapi::security::{
 use utoipa::openapi::{ContentBuilder, OpenApi as Doc, RefOr, ResponseBuilder};
 use utoipa::{Modify, OpenApi, ToSchema};
 
-use crate::app_passwords::{AllowReq, AppPassword};
+use crate::app_passwords::{AllowReq, AppCode, AppPassword};
 use crate::auth::{ChangePasswordReq, CreateUserReq, LoginReq, SetPasswordReq, User};
 use crate::connections::{ConnectionView, TestReq, UpsertReq};
 use crate::error::Existing;
@@ -290,7 +290,11 @@ fn change_password() {}
 
 #[utoipa::path(get, path = "/api/app-passwords", tag = "auth", responses((status = 200, body = Vec<AppPassword>)))]
 fn list_app_passwords() {}
-#[utoipa::path(delete, path = "/api/app-passwords/{id}", tag = "auth", params(("id" = i64, Path)), responses(
+#[utoipa::path(post, path = "/api/app-passwords", tag = "auth", responses(
+    (status = 200, description = "A password for a phone app, to show as a QR code", body = AppCode)))]
+fn create_app_password() {}
+#[utoipa::path(delete, path = "/api/app-passwords/{id}", tag = "auth", params(("id" = i64, Path),
+    ("unused" = Option<bool>, Query, description = "Only if it is a QR code no app has used")), responses(
     (status = 200, description = "That app is signed out", body = EmptyBody)))]
 fn delete_app_password() {}
 #[utoipa::path(get, path = "/api/connect/{flow}", tag = "auth", params(("flow" = String, Path)), responses(
@@ -629,7 +633,7 @@ fn links(id: &str, op: &mut Operation) {
     info(title = "Strata API", description = "The HTTP API of Strata, a self-hosted file cloud.", license(name = "AGPL-3.0-or-later")),
     paths(
         healthz, health, openapi_json,
-        login, logout, me, change_password, list_app_passwords, delete_app_password, connect_info, connect_allow,
+        login, logout, me, change_password, list_app_passwords, create_app_password, delete_app_password, connect_info, connect_allow,
         list_users, create_user, delete_user, set_user_password,
         list_connections, create_connection, test_connection, get_connection, update_connection, delete_connection, probe_connection,
         list_mounts, create_mount, delete_mount, scan_mount,
