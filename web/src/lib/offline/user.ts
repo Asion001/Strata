@@ -7,7 +7,23 @@
 const DB = 'strata-user';
 const STORE = 'user';
 
-async function run<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest<T>): Promise<T> {
+/** Fails after this long: a database that never answers must not hold up a
+ *  sign-out or a listing. */
+const TIMEOUT = 2000;
+
+function run<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest<T>): Promise<T> {
+  let late = false;
+  let timer: ReturnType<typeof setTimeout>;
+  const limit = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      late = true;
+      reject(new Error('no answer from the database'));
+    }, TIMEOUT);
+  });
+  return Promise.race([work(mode, fn, () => late), limit]).finally(() => clearTimeout(timer));
+}
+
+async function work<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest<T>, late: () => boolean): Promise<T> {
   const d = await new Promise<IDBDatabase>((resolve, reject) => {
     const req = indexedDB.open(DB, 1);
     req.onupgradeneeded = () => void req.result.createObjectStore(STORE);
@@ -15,6 +31,8 @@ async function run<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRe
     req.onerror = () => reject(req.error);
   });
   try {
+    // (Never write long after: someone else may have signed in or out since.)
+    if (late()) throw new Error('too late');
     return await new Promise<T>((resolve, reject) => {
       const t = d.transaction(STORE, mode);
       const req = fn(t.objectStore(STORE));

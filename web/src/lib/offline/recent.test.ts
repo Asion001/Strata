@@ -4,7 +4,7 @@ import { MemoryCacheStorage } from '../testing/caches';
 import * as recent from './recent';
 import { MB } from './lru';
 import { tx } from './idb';
-import { LAST_USER } from './keys';
+import { LAST_USER, META, USER_KEY } from './keys';
 import { forgetUser, recordUser } from './user';
 
 /** Who signed in on this device (as the app records it). */
@@ -37,6 +37,7 @@ beforeEach(async () => {
     removeItem: (k: string) => void ls.delete(k)
   });
   ls.clear();
+  await forgetUser();
   served = {};
   fetchMock.mockClear();
   await recent.clearAll();
@@ -353,5 +354,32 @@ describe('who is signed in here', () => {
     expect(await recent.signedInHere()).toBe(3);
     await forgetUser();
     expect(await recent.signedInHere()).toBeNull();
+  });
+
+  it('the service worker reads the older record of someone who signed in before', async () => {
+    vi.stubGlobal('localStorage', undefined);
+    await (await caches.open(META)).put(USER_KEY, new Response('4'));
+    expect(await recent.signedInHere()).toBe(4);
+    await recordUser(5);
+    expect(await recent.signedInHere()).toBe(5);
+  });
+
+  it('a record that cannot be read is an error, not "no one"', async () => {
+    await signIn(3);
+    vi.stubGlobal('localStorage', undefined);
+    const open = vi.spyOn(indexedDB, 'open').mockImplementation(() => {
+      throw new Error('broken');
+    });
+    await expect(recent.signedInHere()).rejects.toThrow('broken');
+    // Never answers: gives up, and does not act later.
+    vi.useFakeTimers();
+    const req = {} as IDBOpenDBRequest;
+    open.mockImplementation(() => req);
+    const gone = expect(forgetUser()).rejects.toThrow('no answer');
+    await vi.advanceTimersByTimeAsync(2000);
+    await gone;
+    vi.useRealTimers();
+    open.mockRestore();
+    expect(await recent.signedInHere()).toBe(3);
   });
 });

@@ -40,7 +40,7 @@ export async function api<T = any>(method: string, url: string, body?: unknown, 
       code = b.code ?? null;
       details = b.details ?? null;
     } catch {}
-    if (r.status === 401 && !url.startsWith('/api/public/')) forgetOfflineUser();
+    if (r.status === 401 && !url.startsWith('/api/public/')) await forgetOfflineUser();
     if (r.status === 401 && !url.startsWith('/api/auth/') && !url.startsWith('/api/public/')) {
       location.href = '/login?next=' + encodeURIComponent(location.pathname + location.search);
     }
@@ -123,10 +123,10 @@ export function thumbUrl(path: string, etag: string | null, tier: 's' | 'm' = 's
 
 /** The session is gone (401): this device no longer opens offline as that
  *  user (their cached data stays until a sign-out or another sign-in). */
-export function forgetOfflineUser() {
+export async function forgetOfflineUser() {
   try {
     localStorage.removeItem('strata-last-user');
   } catch {}
-  void forgetUser().catch(() => {});
-  if (typeof caches !== 'undefined') void caches.delete('strata-meta').catch(() => false);
+  // (Waited for: leaving the page would cut it short.)
+  await Promise.all([forgetUser().catch(() => {}), typeof caches !== 'undefined' && caches.delete('strata-meta').catch(() => false)]);
 }
