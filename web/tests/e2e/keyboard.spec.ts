@@ -100,3 +100,20 @@ test('right-click: an item, a selection and empty space', async ({ browser }) =>
   await expect(page.getByText('2 selected')).toBeVisible();
   await ctx.close();
 });
+
+test('grid: focus stays on its card when the columns change', async ({ browser }) => {
+  const { ctx, page } = await newSession(browser);
+  const dir = `grid-keys-${Date.now()}`;
+  for (let i = 1; i <= 12; i++) await putFile(page, `${dir}/f${String(i).padStart(2, '0')}.txt`, 'x');
+  await page.setViewportSize({ width: 1400, height: 900 });
+  await page.goto(`/?p=${encodeURIComponent(dir)}`);
+  await page.getByRole('button', { name: 'Grid view' }).click();
+  const card = (n: string) => page.locator(`[data-entry="${n}"]`);
+  await expect(card('f12.txt')).toBeVisible();
+  await card('f06.txt').focus();
+  await page.setViewportSize({ width: 900, height: 900 });
+  await expect(card('f06.txt')).toBeFocused();
+  await page.keyboard.press('ArrowRight');
+  await expect(card('f07.txt')).toBeFocused();
+  await ctx.close();
+});

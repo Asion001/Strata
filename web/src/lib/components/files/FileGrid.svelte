@@ -34,7 +34,8 @@
   const menuAt = (e: Entry | null, ev: MouseEvent) => c.onContextMenu(e, ev);
   $effect.pre(() => {
     void c.sorted;
-    void c.cols;
+    // (This view's own columns: c.cols follows them only after the re-render.)
+    void cols;
     c.noteFocus();
   });
   $effect(() => c.keepFocus());
