@@ -271,8 +271,9 @@ pub async fn restore(
 ) -> ApiResult<Response> {
     let f = file(&st, u.id, &q.path).await?;
     vfs::ensure_writable(&st, &f.m).await?;
+    // (`If-Match: *` asks only that the file be there, as without one.)
     let if_match = match headers.get(header::IF_MATCH) {
-        Some(v) => Some(files::single_etag(v)?),
+        Some(v) => Some(files::single_etag(v)?).filter(|t| t != "*"),
         None => None,
     };
     let node = match Id::parse(&id)? {

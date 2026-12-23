@@ -4419,7 +4419,7 @@ export interface operations {
                 path: string;
             };
             header?: {
-                /** @description Only if the file is still at this version. On storage whose dates can miss a change, refused (412) unless X-Strata-Base-Hash is sent too */
+                /** @description Only if the file is still at this version (`*`: as long as it is there). On storage whose dates can miss a change, refused (412) unless X-Strata-Base-Hash is sent too */
                 "If-Match"?: string | null;
                 /** @description BLAKE3 of the bytes being replaced (raw folders) */
                 "X-Strata-Base-Hash"?: string | null;

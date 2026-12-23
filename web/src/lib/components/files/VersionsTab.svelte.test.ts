@@ -16,10 +16,16 @@ let supported = true;
 let keeper: string | null = "strata";
 let sure = true;
 let fail: string | null = null;
+/** Restores with only an If-Match fail (the storage can't tell). */
 let stale = false;
+/** The file's ETag, as the list gives it. */
+let etagNow = '"now"';
+/** The file's content, as GET /api/files/content serves it. */
+let content = new TextEncoder().encode("abc");
 const calls: string[] = [];
-/** Each restore's If-Match. */
+/** Each restore's If-Match and X-Strata-Base-Hash. */
 const matches: (string | undefined)[] = [];
+const hashes: (string | undefined)[] = [];
 vi.mock("$lib/api", () => {
   class ApiError extends Error {
     constructor(
@@ -42,10 +48,15 @@ vi.mock("$lib/api", () => {
         calls.push(`${method} ${url}`);
         if (fail && url.includes(fail)) throw new Error("no server");
         if (method === "GET")
-          return { versions, supported, keeper, etag: '"now"' };
+          return { versions, supported, keeper, etag: etagNow };
         if (method === "POST") {
-          matches.push(meta?.headers?.["if-match"]);
-          if (stale && meta?.headers?.["if-match"])
+          const h = meta?.headers ?? {};
+          matches.push(h["if-match"]);
+          hashes.push(h["x-strata-base-hash"]);
+          if (
+            h["if-match"] &&
+            (h["if-match"] !== etagNow || (stale && !h["x-strata-base-hash"]))
+          )
             throw new ApiError(412, "the file was changed by someone else");
         }
         const id = decodeURIComponent(url.split("/")[4].split("?")[0]);
@@ -74,6 +85,7 @@ vi.mock("$lib/dialogs.svelte", () => ({
 vi.mock("$lib/components/ui/Toaster.svelte", () => ({ default: () => {} }));
 
 import VersionsTab from "./VersionsTab.svelte";
+import { confirmDialog } from "$lib/dialogs.svelte";
 import { toasts } from "$lib/toast.svelte";
 
 let target: HTMLElement;
@@ -99,7 +111,17 @@ beforeEach(() => {
   target = document.body.appendChild(document.createElement("div"));
   calls.length = 0;
   matches.length = 0;
+  hashes.length = 0;
   stale = false;
+  etagNow = '"now"';
+  content = new TextEncoder().encode("abc");
+  vi.stubGlobal(
+    "fetch",
+    async () =>
+      new Response(content, {
+        headers: { etag: etagNow, "content-length": String(content.length) },
+      }),
+  );
   vi.clearAllMocks();
   toasts.list.splice(0);
   sure = true;
@@ -160,22 +182,63 @@ it("restores after asking, and the list shows the replaced content", async () =>
   expect(toasts.list.at(-1)?.text).toBe("Version restored.");
 });
 
-it("asks again when the file may have changed, then restores over it", async () => {
+it("compares by content where the storage can't tell, without asking", async () => {
   await show();
   stale = true;
+  btn(items()[1], "Restore this version").click();
+  await vi.waitFor(() =>
+    expect(toasts.list.at(-1)?.text).toBe("Version restored."),
+  );
+  expect(matches).toEqual(['"now"', '"now"']);
+  // BLAKE3 of "abc".
+  expect(hashes).toEqual([
+    undefined,
+    "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
+  ]);
+  expect(vi.mocked(confirmDialog)).toHaveBeenCalledTimes(1);
+});
+
+it("asks before restoring over a file that changed since the list loaded", async () => {
+  await show();
+  etagNow = '"newer"';
   sure = false;
-  // (The first question is answered yes below, the second no.)
-  const { confirmDialog } = await import("$lib/dialogs.svelte");
   vi.mocked(confirmDialog).mockResolvedValueOnce(true);
   btn(items()[1], "Restore this version").click();
   await vi.waitFor(() =>
     expect(vi.mocked(confirmDialog)).toHaveBeenCalledTimes(2),
   );
   await settle();
-  expect(matches).toEqual(['"now"']);
   expect(vi.mocked(confirmDialog).mock.calls[1][0].title).toBe(
-    "The file may have changed",
+    "The file changed",
   );
+  expect(matches).toEqual(['"now"']);
+  // Yes this time: over its new content, still checked.
+  vi.mocked(confirmDialog).mockResolvedValueOnce(true);
+  vi.mocked(confirmDialog).mockResolvedValueOnce(true);
+  etagNow = '"newest"';
+  btn(items()[1], "Restore this version").click();
+  await vi.waitFor(() =>
+    expect(toasts.list.at(-1)?.text).toBe("Version restored."),
+  );
+  expect(matches).toEqual(['"now"', '"newer"', '"newest"']);
+  expect(hashes.at(-1)).toMatch(/^[0-9a-f]{64}$/);
+});
+
+it("restores a big file the storage can't check only when told to", async () => {
+  await show();
+  stale = true;
+  content = new Uint8Array(5 * 1024 * 1024 + 1);
+  sure = false;
+  vi.mocked(confirmDialog).mockResolvedValueOnce(true);
+  btn(items()[1], "Restore this version").click();
+  await vi.waitFor(() =>
+    expect(vi.mocked(confirmDialog)).toHaveBeenCalledTimes(2),
+  );
+  await settle();
+  expect(vi.mocked(confirmDialog).mock.calls[1][0].title).toBe(
+    "Restore without checking?",
+  );
+  expect(matches).toEqual(['"now"']);
   sure = true;
   btn(items()[1], "Restore this version").click();
   await vi.waitFor(() =>

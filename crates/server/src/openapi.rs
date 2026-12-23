@@ -451,7 +451,7 @@ fn list_versions() {}
 fn get_version_content() {}
 #[utoipa::path(post, path = "/api/files/versions/{id}/restore", tag = "versions",
     params(("id" = String, Path, description = "A number (Strata's), snap:<set>:<name> or s3:<version id>"), ("path" = String, Query),
-        ("If-Match" = Option<String>, Header, description = "Only if the file is still at this version. On storage whose dates can miss a change, refused (412) unless X-Strata-Base-Hash is sent too"),
+        ("If-Match" = Option<String>, Header, description = "Only if the file is still at this version (`*`: as long as it is there). On storage whose dates can miss a change, refused (412) unless X-Strata-Base-Hash is sent too"),
         ("X-Strata-Base-Hash" = Option<String>, Header, description = "BLAKE3 of the bytes being replaced (raw folders)")),
     responses((status = 200, description = "The file's new version. Strata's own versions and versioned buckets keep the content it replaced; a snapshot restore doesn't", body = SavedBody),
         (status = 400, body = ErrorBody),

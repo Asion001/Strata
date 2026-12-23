@@ -35,8 +35,8 @@ pub enum Source {
 /// An earlier version that the storage keeps.
 #[derive(Debug, Clone)]
 pub struct NativeVersion {
-    /// `snap:<set>:<snapshot name>` (`set` counts the snapshot folders
-    /// that cover the file, nearest first) or `s3:<version id>`.
+    /// `snap:<set>:<snapshot name>` (`set` names the snapshot folder: a
+    /// hash of its path) or `s3:<version id>`.
     pub id: String,
     pub source: Source,
     /// The snapshot's name (none for S3 versions).
@@ -69,9 +69,11 @@ enum Place {
 /// At most this many snapshots (the newest) are looked at per snapshot
 /// folder, of at most `MAX_ENTRIES` entries in it; at most this many
 /// versions listed, newest first.
-const MAX_SNAPSHOTS: usize = 1000;
+const MAX_SNAPSHOTS: usize = 200;
 const MAX_ENTRIES: usize = 20_000;
 const MAX_VERSIONS: usize = 500;
+/// At most this many object versions of a key are looked at.
+const MAX_OBJECT_VERSIONS: usize = 2000;
 
 impl NativeVersion {
     /// The version as a node, for serving (its own etag: never the current
@@ -233,15 +235,13 @@ pub async fn find(st: &AppState, m: &Mount, rel: &str, id: &str) -> ApiResult<Na
     }
     match (m.connection_kind.as_str(), id.split_once(':')) {
         ("local", Some(("snap", rest))) => {
-            let Some((n, name)) = rest
-                .split_once(':')
-                .and_then(|(n, name)| Some((n.parse::<usize>().ok()?, name.to_string())))
-            else {
+            let Some((key, name)) = rest.split_once(':') else {
                 return Err(ApiError::NotFound);
             };
+            let (key, name) = (key.to_string(), name.to_string());
             let (file, scope) = (local_file(st, m, rel).await?, local_file(st, m, "").await?);
             tokio::task::spawn_blocking(move || {
-                let set = sets(&file, &scope).into_iter().nth(n)?;
+                let set = sets(&file, &scope).into_iter().find(|s| s.key == key)?;
                 snapshot_version(&set, &name)
             })
             .await
@@ -271,12 +271,27 @@ async fn local_file(st: &AppState, m: &Mount, rel: &str) -> ApiResult<PathBuf> {
 /// A folder holding one folder per snapshot of `base`, and the file's path
 /// inside each.
 struct Set {
-    /// Its place in `sets`' list (the id's `<set>`).
-    n: usize,
+    /// Names it in ids (`set_key`): the same folder keeps it, whichever
+    /// others come and go.
+    key: String,
+    /// A `.snapshots` folder, which may hold snapper's layout (`.zfs`
+    /// doesn't).
+    snapper: bool,
     dir: PathBuf,
     inner: PathBuf,
     /// The mount's own folder inside each snapshot: a copy must be in it.
     within: PathBuf,
+}
+
+/// A short, stable name for a snapshot folder (its path isn't shown).
+fn set_key(dir: &Path) -> String {
+    blake3::hash(dir.as_os_str().as_encoded_bytes()).to_hex()[..12].to_string()
+}
+
+/// When a snapshot was taken: its folder's creation time where the
+/// filesystem keeps one (a btrfs subvolume's otime), else its date.
+fn made_at(md: &std::fs::Metadata) -> Option<std::time::SystemTime> {
+    md.created().or_else(|_| md.modified()).ok()
 }
 
 /// A folder itself, not a link to one.
@@ -309,10 +324,14 @@ fn sets(file: &Path, scope: &Path) -> Vec<Set> {
             break;
         };
         let within = scope.strip_prefix(d).unwrap_or(Path::new("")).to_path_buf();
-        for s in [d.join(".zfs/snapshot"), d.join(".snapshots")] {
+        for (s, snapper) in [
+            (d.join(".zfs/snapshot"), false),
+            (d.join(".snapshots"), true),
+        ] {
             if s.parent().is_some_and(real_dir) && real_dir(&s) {
                 found.push(Set {
-                    n: found.len(),
+                    key: set_key(&s),
+                    snapper,
                     dir: s,
                     inner: inner.to_path_buf(),
                     within: within.clone(),
@@ -340,7 +359,7 @@ fn local_versions(file: &Path, scope: &Path) -> Option<Vec<NativeVersion>> {
             .flatten()
             .take(MAX_ENTRIES)
             .filter_map(|e| {
-                let at = e.metadata().ok()?.modified().ok()?;
+                let at = made_at(&e.metadata().ok()?)?;
                 Some((at, e.file_name().to_str()?.to_string()))
             })
             .collect();
@@ -370,10 +389,15 @@ fn snapshot_version(set: &Set, name: &str) -> Option<NativeVersion> {
     if !real_dir(&entry) {
         return None;
     }
-    // snapper keeps the tree in `<n>/snapshot`, next to `<n>/info.xml`.
+    // snapper keeps the tree in `<n>/snapshot`, next to `<n>/info.xml`
+    // (only in `.snapshots`, and only with both: a snapshot of a folder
+    // that has a `snapshot` folder of its own is read as it is).
     let snapper = entry.join("snapshot");
-    let (root, taken) = if real_dir(&snapper) {
-        let taken = snapper_date(&entry.join("info.xml"));
+    let info = entry.join("info.xml");
+    let is_snapper =
+        set.snapper && real_dir(&snapper) && info.symlink_metadata().is_ok_and(|m| m.is_file());
+    let (root, taken) = if is_snapper {
+        let taken = snapper_date(&info);
         (snapper, taken)
     } else {
         (entry, None)
@@ -392,11 +416,11 @@ fn snapshot_version(set: &Set, name: &str) -> Option<NativeVersion> {
     }
     let mtime = DateTime::from_timestamp(md.mtime(), md.mtime_nsec() as u32)?;
     let taken = taken.or_else(|| {
-        let t = std::fs::metadata(&root).ok()?.modified().ok()?;
+        let t = made_at(&std::fs::metadata(&root).ok()?)?;
         Some(DateTime::<Utc>::from(t))
     })?;
     Some(NativeVersion {
-        id: format!("snap:{}:{name}", set.n),
+        id: format!("snap:{}:{name}", set.key),
         source: Source::Snapshot,
         label: Some(name.to_string()),
         size: md.len() as i64,
@@ -435,20 +459,21 @@ async fn s3_versions(st: &AppState, m: &Mount, rel: &str) -> ApiResult<Option<Ve
     let mut out = Vec::new();
     let mut versioned = false;
     let (mut seen, mut others) = (0, 0);
-    let mut current_at = None;
+    // When each version of the key was written, delete markers included.
+    let mut written = Vec::new();
     while let Some(e) = l.next().await {
         let e = e?;
         // The listing is by prefix (`a.txt` also finds `a.txt.bak`), in key
         // order: the key's own versions come first, then longer keys.
         if e.path() != key {
             others += 1;
-            if seen > 0 || others > MAX_SNAPSHOTS {
+            if seen > 0 || others > MAX_OBJECT_VERSIONS {
                 break;
             }
             continue;
         }
         seen += 1;
-        if seen > MAX_SNAPSHOTS {
+        if seen > MAX_OBJECT_VERSIONS {
             break;
         }
         let md = e.metadata();
@@ -458,20 +483,19 @@ async fn s3_versions(st: &AppState, m: &Mount, rel: &str) -> ApiResult<Option<Ve
         if version != "null" {
             versioned = true;
         }
-        if md.is_current() == Some(true) {
-            current_at = Some(vfs::meta_mtime(md));
-        }
-        if md.is_deleted() || md.is_current() == Some(true) || version == "null" {
+        written.push(vfs::meta_mtime(md));
+        // (`null` is what the key held before versioning was turned on.)
+        if md.is_deleted() || md.is_current() == Some(true) {
             continue;
         }
         out.push(object_version(&key, version, md));
     }
-    // A version was replaced when the next newer one was written.
-    out.sort_by_key(|v| std::cmp::Reverse(v.mtime));
-    let mut newer = current_at;
+    // A version was replaced when the next newer one (or a delete) was
+    // written.
+    written.sort_unstable();
     for v in &mut out {
-        v.taken = newer.unwrap_or(v.mtime);
-        newer = Some(v.mtime);
+        let next = written.partition_point(|t| *t <= v.mtime);
+        v.taken = written.get(next).copied().unwrap_or(v.mtime);
     }
     Ok(versioned.then_some(out))
 }
@@ -503,7 +527,6 @@ async fn s3_version(
     // (Version ids are short and URL-safe; anything else isn't one.)
     let plausible = !version.is_empty()
         && version.len() <= 1024
-        && version != "null"
         && version
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-+=/".contains(&b));
@@ -602,7 +625,8 @@ mod tests {
     fn odd_snapshot_names_are_refused() {
         let d = tempfile::tempdir().unwrap();
         let set = Set {
-            n: 0,
+            key: String::new(),
+            snapper: true,
             dir: d.path().to_path_buf(),
             inner: PathBuf::from("a.txt"),
             within: PathBuf::new(),

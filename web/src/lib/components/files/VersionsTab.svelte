@@ -33,19 +33,39 @@
   let busy = $state(false);
   let seq = 0;
 
-  async function load() {
+  /** Loads the list; false if that failed (or a newer load took over). */
+  async function load(): Promise<boolean> {
     const my = ++seq;
     try {
       const v: Schemas['VersionsBody'] = await api('GET', `/api/files/versions?path=${enc(path)}`);
-      if (my !== seq) return;
+      if (my !== seq) return false;
       versions = v.versions;
       supported = v.supported;
       keeper = v.keeper;
       current = v.etag;
+      return true;
     } catch (e) {
       if (my === seq) versions = [];
       toastError(e);
+      return false;
     }
+  }
+
+  /** BLAKE3 (hex) of what the file holds now, if it is still at `tag` and
+   * small enough for the server to compare (5 MB); else null. */
+  async function hashNow(tag: string): Promise<string | null> {
+    const r = await fetch(`/api/files/content?path=${enc(path)}`, { headers: { 'x-strata': '1' }, credentials: 'same-origin' });
+    const size = Number(r.headers.get('content-length') ?? Infinity);
+    if (!r.ok || r.headers.get('etag') !== tag || !(size <= 5 * 1024 * 1024)) {
+      r.body?.cancel().catch(() => {});
+      return null;
+    }
+    const bytes = new Uint8Array(await r.arrayBuffer());
+    const { createBLAKE3 } = await import('hash-wasm');
+    const h = await createBLAKE3();
+    h.init();
+    h.update(bytes);
+    return h.digest('hex');
   }
   $effect(() => {
     void path;
@@ -74,19 +94,24 @@
     const url = `/api/files/versions/${id(v)}/restore?path=${enc(path)}`;
     try {
       // Only over the content this list was loaded with.
+      const seen = current;
       try {
-        await api('POST', url, undefined, current ? { headers: { 'if-match': current } } : undefined);
+        await api('POST', url, undefined, seen ? { headers: { 'if-match': seen } } : undefined);
       } catch (e) {
-        if (!(e instanceof ApiError && e.status === 412)) throw e;
-        await load();
-        const again = await confirmDialog({
-          title: 'The file may have changed',
-          body: 'It changed since this list loaded, or this storage can’t tell whether it did. Restoring replaces what it holds now.',
-          confirm: 'Restore anyway',
-          danger: true
-        });
-        if (!again) return;
-        await api('POST', url);
+        if (!(e instanceof ApiError && e.status === 412) || !seen) throw e;
+        // It changed since the list loaded, or this storage's dates can't
+        // tell whether it did: look again, and compare by content.
+        if (!(await load()) || !current) throw e;
+        const now = current;
+        const sure = (title: string, body: string) => confirmDialog({ title, body, confirm: 'Restore anyway', danger: true });
+        if (now !== seen && !(await sure('The file changed', 'It changed since this list loaded. Restoring replaces what it holds now.'))) return;
+        const hash = await hashNow(now);
+        if (hash) {
+          await api('POST', url, undefined, { headers: { 'if-match': now, 'x-strata-base-hash': hash } });
+        } else {
+          if (!(await sure('Restore without checking?', 'This storage can’t tell whether the file changes meanwhile, and it is too big to compare. Restoring replaces what it holds now.'))) return;
+          await api('POST', url);
+        }
       }
       toast('Version restored.', 'success');
     } catch (e) {

@@ -27,6 +27,12 @@ fn set_mtime(path: &Path, secs: u64) {
 }
 
 /// A local connection `name` mounted raw at `at` (its folder inside it:
+/// The id of snapshot `name` in the snapshot folder `set`.
+fn sid(set: &Path, name: &str) -> String {
+    let key = blake3::hash(set.canonicalize().unwrap().as_os_str().as_encoded_bytes()).to_hex();
+    format!("snap:{}:{name}", &key[..12])
+}
+
 /// `base`). Returns the connection's folder.
 async fn raw_mount(t: &TestApp, name: &str, at: &str, base: &str) -> PathBuf {
     let dir = t.dir.path().join("local").join(name);
@@ -112,6 +118,7 @@ async fn snapshot_folders_list_serve_and_restore() {
     let dir = raw_mount(&t, "snap", "S", "").await;
     put(&dir.join("docs/a.txt"), b"current", 3000);
     let snaps = dir.join(".snapshots");
+    let id = |n: &str| sid(&snaps, n);
     put(&snaps.join("day-1/docs/a.txt"), b"first draft", 1000);
     put(&snaps.join("day-2/docs/a.txt"), b"second draft!", 2000);
     // The same size and date as the file now: not an earlier version.
@@ -127,17 +134,19 @@ async fn snapshot_folders_list_serve_and_restore() {
     assert_eq!(v["keeper"], "snapshot");
     let list = v["versions"].as_array().unwrap();
     let ids: Vec<&str> = list.iter().map(|v| v["id"].as_str().unwrap()).collect();
-    assert_eq!(ids, ["snap:0:day-2", "snap:0:day-1"], "{v}");
+    assert_eq!(ids, [&*id("day-2"), &*id("day-1")], "{v}");
     assert_eq!(list[0]["source"], "snapshot");
     assert_eq!(list[0]["label"], "day-2");
     assert_eq!(list[0]["size"], 13);
-    assert_eq!(list[0]["created_at"], "1970-01-01T02:50:00Z");
+    // Taken when the snapshot's folder was made (its creation time, where
+    // the filesystem keeps one; else its date).
+    assert!(list[0]["created_at"].as_str() >= list[1]["created_at"].as_str());
     assert_eq!(list[1]["mtime"], "1970-01-01T00:16:40Z");
 
     // Served like the file's own content: whole or a range.
-    let (s, b) = bytes_of(&t, "S/docs/a.txt", "snap:0:day-1", None).await;
+    let (s, b) = bytes_of(&t, "S/docs/a.txt", &id("day-1"), None).await;
     assert_eq!((s, b.as_slice()), (StatusCode::OK, &b"first draft"[..]));
-    let (s, b) = bytes_of(&t, "S/docs/a.txt", "snap:0:day-1", Some("bytes=6-10")).await;
+    let (s, b) = bytes_of(&t, "S/docs/a.txt", &id("day-1"), Some("bytes=6-10")).await;
     assert_eq!(
         (s, b.as_slice()),
         (StatusCode::PARTIAL_CONTENT, &b"draft"[..])
@@ -145,12 +154,12 @@ async fn snapshot_folders_list_serve_and_restore() {
     // Only snapshots that hold the file; not names that aren't snapshots
     // of it, nor other folders' ids.
     for id in [
-        "snap:0:day-0",
-        "snap:0:nope",
-        "snap:0:..",
-        "snap:0:../x",
-        "snap:0:day-1/docs",
-        "snap:1:day-1",
+        &*id("day-0"),
+        &*id("nope"),
+        &*id(".."),
+        &*id("../x"),
+        &*id("day-1/docs"),
+        "snap:000000000000:day-1",
         "snap:x:day-1",
         "snap:day-1",
         "s3:abc",
@@ -165,7 +174,7 @@ async fn snapshot_folders_list_serve_and_restore() {
 
     // Never removed from here.
     assert_eq!(
-        call(&t, "DELETE", "S/docs/a.txt", "snap:0:day-1", None).await,
+        call(&t, "DELETE", "S/docs/a.txt", &id("day-1"), None).await,
         StatusCode::BAD_REQUEST
     );
     assert!(snaps.join("day-1/docs/a.txt").exists());
@@ -177,7 +186,7 @@ async fn snapshot_folders_list_serve_and_restore() {
             &t,
             "POST",
             "S/docs/a.txt",
-            "snap:0:day-1",
+            &id("day-1"),
             Some("\"r3-stale\"")
         )
         .await,
@@ -192,12 +201,12 @@ async fn snapshot_folders_list_serve_and_restore() {
         .unwrap()
         .to_string();
     assert_eq!(
-        call(&t, "POST", "S/docs/a.txt", "snap:0:day-2", Some(&tag)).await,
+        call(&t, "POST", "S/docs/a.txt", &id("day-2"), Some(&tag)).await,
         StatusCode::PRECONDITION_FAILED
     );
     let url = format!(
         "/api/files/versions/{}/restore?path={}",
-        enc("snap:0:day-2"),
+        enc(&id("day-2")),
         enc("S/docs/a.txt")
     );
     let wrong = blake3::hash(b"something else").to_hex().to_string();
@@ -212,9 +221,13 @@ async fn snapshot_folders_list_serve_and_restore() {
         assert_eq!(s, want, "{tag} {}", String::from_utf8_lossy(&b));
     }
     assert_eq!(current(&t, "S/docs/a.txt").await, b"second draft!");
-    // Without If-Match, as long as the file is there.
+    // Without If-Match (or with `*`), as long as the file is there.
     assert_eq!(
-        call(&t, "POST", "S/docs/a.txt", "snap:0:day-1", None).await,
+        call(&t, "POST", "S/docs/a.txt", &id("day-1"), Some("*")).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&t, "POST", "S/docs/a.txt", &id("day-1"), None).await,
         StatusCode::OK
     );
     assert_eq!(current(&t, "S/docs/a.txt").await, b"first draft");
@@ -230,7 +243,7 @@ async fn snapshot_folders_list_serve_and_restore() {
         .iter()
         .map(|v| v["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, ["snap:0:day-3", "snap:0:day-2", "snap:0:day-1"], "{v}");
+    assert_eq!(ids, [&*id("day-3"), &*id("day-2"), &*id("day-1")], "{v}");
 }
 
 #[tokio::test]
@@ -254,16 +267,23 @@ async fn snapper_and_zfs_layouts_and_mounts_of_a_subfolder() {
     );
     set_mtime(&dir.join(".zfs/snapshot/auto-hourly"), 1_000_000);
 
+    let zfs = |n: &str| sid(&dir.join(".zfs/snapshot"), n);
+    let snapper = |n: &str| sid(&dir.join(".snapshots"), n);
     let v = versions(&t, "V/p.jpg").await;
     let list = v["versions"].as_array().unwrap();
     assert_eq!(list.len(), 2, "{v}");
-    // (`.zfs/snapshot` is the folder's first set, `.snapshots` its second.)
-    assert_eq!(list[0]["id"], "snap:1:12");
-    assert_eq!(list[0]["created_at"], "2026-11-30T22:15:00Z");
-    assert_eq!(list[1]["id"], "snap:0:auto-hourly");
-    assert_eq!(bytes_of(&t, "V/p.jpg", "snap:1:12", None).await.1, b"then");
+    let ids: Vec<&str> = list.iter().map(|v| v["id"].as_str().unwrap()).collect();
+    assert!(ids.contains(&&*snapper("12")), "{v}");
+    assert!(ids.contains(&&*zfs("auto-hourly")), "{v}");
+    // snapper's own date for when it was taken.
+    let twelve = list.iter().find(|v| v["label"] == "12").unwrap();
+    assert_eq!(twelve["created_at"], "2026-11-30T22:15:00Z");
     assert_eq!(
-        bytes_of(&t, "V/p.jpg", "snap:0:auto-hourly", None).await.1,
+        bytes_of(&t, "V/p.jpg", &snapper("12"), None).await.1,
+        b"then"
+    );
+    assert_eq!(
+        bytes_of(&t, "V/p.jpg", &zfs("auto-hourly"), None).await.1,
         b"earlier"
     );
 }
@@ -284,6 +304,7 @@ async fn links_out_of_a_snapshot_and_folders_are_not_versions() {
     put(&dir.join(".snapshots/s3/real.txt"), b"inside", 1500);
     std::os::unix::fs::symlink("real.txt", dir.join(".snapshots/s3/a.txt")).unwrap();
 
+    let id = |n: &str| sid(&dir.join(".snapshots"), n);
     let v = versions(&t, "E/a.txt").await;
     let ids: Vec<&str> = v["versions"]
         .as_array()
@@ -291,8 +312,8 @@ async fn links_out_of_a_snapshot_and_folders_are_not_versions() {
         .iter()
         .map(|v| v["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, ["snap:0:s3"], "{v}");
-    for id in ["snap:0:s1", "snap:0:s2"] {
+    assert_eq!(ids, [&*id("s3")], "{v}");
+    for id in [&*id("s1"), &*id("s2")] {
         assert_eq!(
             bytes_of(&t, "E/a.txt", id, None).await.0,
             StatusCode::NOT_FOUND
@@ -367,9 +388,10 @@ async fn s3_object_versions() {
         )
         .await;
     }
-    for content in [&b"one"[..], b"two", b"three"] {
-        t.upload("versioned/f.txt", content).await;
-        t.upload("plain/f.txt", content).await;
+    for (i, content) in [&b"one"[..], b"two", b"three"].into_iter().enumerate() {
+        let mode = if i == 0 { "fail" } else { "replace" };
+        t.upload_as("versioned/f.txt", content, mode).await;
+        t.upload_as("plain/f.txt", content, mode).await;
     }
     // (A neighbour sharing the prefix isn't a version of it.)
     t.upload("versioned/f.txt.bak", b"other").await;
@@ -421,7 +443,12 @@ async fn s3_object_versions() {
         "{v}"
     );
     // Not a version of this key, nor one at all.
-    for id in ["s3:null", "s3:no such version", "s3:", "snap:0:x"] {
+    for id in [
+        "s3:null",
+        "s3:no such version",
+        "s3:",
+        "snap:000000000000:x",
+    ] {
         assert_eq!(
             bytes_of(&t, "versioned/f.txt", id, None).await.0,
             StatusCode::NOT_FOUND,
@@ -447,13 +474,33 @@ async fn snapshots_above_a_mount_show_only_its_own_folder() {
     std::fs::create_dir_all(dir.join(".snapshots/s2")).unwrap();
     std::os::unix::fs::symlink("bob", dir.join(".snapshots/s2/alice")).unwrap();
     put(&dir.join(".snapshots/s2/bob/g.txt"), b"bob's g", 1000);
+    // A plain snapshot of a folder that has a `snapshot` folder of its own
+    // (and even an `info.xml`): read as it is, not as snapper's layout.
+    put(&dir.join(".snapshots/s4/alice/g.txt"), b"g in s4", 900);
+    put(
+        &dir.join(".snapshots/s4/snapshot/alice/g.txt"),
+        b"someone's",
+        800,
+    );
+    put(&dir.join(".zfs/snapshot/z1/alice/g.txt"), b"g in z1", 700);
+    put(
+        &dir.join(".zfs/snapshot/z1/snapshot/alice/g.txt"),
+        b"someone's",
+        600,
+    );
+    put(
+        &dir.join(".zfs/snapshot/z1/info.xml"),
+        b"<date>2026-01-01 00:00:00</date>",
+        600,
+    );
     // A snapshot that is a link to another folder.
     std::os::unix::fs::symlink(dir.join(".snapshots/s1"), dir.join(".snapshots/s3")).unwrap();
 
+    let id = |n: &str| sid(&dir.join(".snapshots"), n);
     let v = versions(&t, "A/f.txt").await;
     assert_eq!(v["versions"], json!([]), "{v}");
     assert_eq!(
-        bytes_of(&t, "A/f.txt", "snap:0:s1", None).await.0,
+        bytes_of(&t, "A/f.txt", &id("s1"), None).await.0,
         StatusCode::NOT_FOUND
     );
     let v = versions(&t, "A/g.txt").await;
@@ -463,8 +510,18 @@ async fn snapshots_above_a_mount_show_only_its_own_folder() {
         .iter()
         .map(|v| v["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, ["snap:0:s1"], "{v}");
-    for id in ["snap:0:s2", "snap:0:s3"] {
+    let zfs = |n: &str| sid(&dir.join(".zfs/snapshot"), n);
+    let mut ids = ids;
+    ids.sort();
+    let mut want = [id("s1"), id("s4"), zfs("z1")];
+    want.sort();
+    assert_eq!(ids, want, "{v}");
+    assert_eq!(bytes_of(&t, "A/g.txt", &id("s4"), None).await.1, b"g in s4");
+    assert_eq!(
+        bytes_of(&t, "A/g.txt", &zfs("z1"), None).await.1,
+        b"g in z1"
+    );
+    for id in [&*id("s2"), &*id("s3")] {
         assert_eq!(
             bytes_of(&t, "A/g.txt", id, None).await.0,
             StatusCode::NOT_FOUND,
@@ -482,6 +539,7 @@ async fn a_copy_that_changes_after_listing_is_not_served() {
     put(&copy, b"then, longer", 1000);
     let secret = t.dir.path().join("secret.txt");
     put(&secret, b"secret stuff", 1000);
+    let id = |n: &str| sid(&dir.join(".snapshots"), n);
     let v = versions(&t, "M/a.txt").await;
     assert_eq!(v["versions"].as_array().unwrap().len(), 1, "{v}");
 
@@ -489,14 +547,14 @@ async fn a_copy_that_changes_after_listing_is_not_served() {
     let f = std::fs::OpenOptions::new().write(true).open(&copy).unwrap();
     f.set_len(4).unwrap();
     drop(f);
-    let (s, _) = bytes_of(&t, "M/a.txt", "snap:0:s1", None).await;
+    let (s, _) = bytes_of(&t, "M/a.txt", &id("s1"), None).await;
     assert_eq!(s, StatusCode::OK, "a fresh lookup sees the new size");
-    assert_eq!(bytes_of(&t, "M/a.txt", "snap:0:s1", None).await.1, b"then");
+    assert_eq!(bytes_of(&t, "M/a.txt", &id("s1"), None).await.1, b"then");
     // Swapped for a link out: never followed.
     std::fs::remove_file(&copy).unwrap();
     std::os::unix::fs::symlink(&secret, &copy).unwrap();
     assert_eq!(
-        bytes_of(&t, "M/a.txt", "snap:0:s1", None).await.0,
+        bytes_of(&t, "M/a.txt", &id("s1"), None).await.0,
         StatusCode::NOT_FOUND
     );
 }
