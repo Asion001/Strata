@@ -111,7 +111,8 @@
   // fetched ahead; any other is let go.
   const preload = new Preloader();
   $effect(() => {
-    const around = ready ? [index, index + 1, index + 2, index - 1] : [index];
+    // (Not an image, nothing to wait for.)
+    const around = ready || !shownImage ? [index, index + 1, index + 2, index - 1] : [index];
     preload.keep(around.map((j) => (items[j] ? imageSrc(items[j]) : null)));
   });
 

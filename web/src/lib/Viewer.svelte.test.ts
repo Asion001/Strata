@@ -143,6 +143,10 @@ describe('Viewer', () => {
       unmount(comp!);
       comp = null;
       expect(live()).toEqual([]);
+      // Opened on something that isn't an image: nothing to wait for.
+      made.length = 0;
+      open([img('a.jpg'), { ...img('notes.zip'), thumb: undefined }, img('c.jpg')], 1);
+      expect(live()).toEqual(['/full/a.jpg', '/full/c.jpg']);
     } finally {
       globalThis.Image = Real;
     }
