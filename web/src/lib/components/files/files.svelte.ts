@@ -416,9 +416,17 @@ export class FilesController {
     this.#expect = from === null ? null : { from, to };
   }
   onListFocusOut = (ev: FocusEvent) => {
-    // (Focus to nowhere is what a removed element does; leave it on.)
     const to = ev.relatedTarget as Node | null;
-    if (to && !(ev.currentTarget as HTMLElement).contains(to)) this.listFocused = false;
+    if (to) {
+      if (!(ev.currentTarget as HTMLElement).contains(to)) this.listFocused = false;
+      return;
+    }
+    // Focus to nowhere: a click on the page (the element is still there), or
+    // the element went with a refresh (then focus comes back to the list).
+    const from = ev.target as Node;
+    setTimeout(() => {
+      if (from.isConnected) this.listFocused = false;
+    });
   };
   /** Keep keyboard focus on an item as the list changes under it. Run in an
    *  effect: it follows `sorted` and `focus`. */

@@ -398,8 +398,18 @@ describe('keyboard', () => {
     const list = document.createElement('div');
     document.body.append(list);
     list.addEventListener('focusout', c.onListFocusOut);
-    list.dispatchEvent(new FocusEvent('focusout', { relatedTarget: null }));
+    // (Its element went: still in the list.)
+    const gone = document.createElement('div');
+    list.append(gone);
+    gone.dispatchEvent(new FocusEvent('focusout', { relatedTarget: null, bubbles: true }));
+    gone.remove();
+    await new Promise((r) => setTimeout(r));
     expect(c.listFocused).toBe(true);
+    // (A click on the page: out.)
+    list.dispatchEvent(new FocusEvent('focusout', { relatedTarget: null }));
+    await new Promise((r) => setTimeout(r));
+    expect(c.listFocused).toBe(false);
+    c.listFocused = true;
     list.dispatchEvent(new FocusEvent('focusout', { relatedTarget: out }));
     expect(c.listFocused).toBe(false);
     list.remove();
