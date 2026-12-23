@@ -1465,7 +1465,7 @@
             "type": "string"
           },
           "id": {
-            "description": "Kept by Strata: a number. Kept by the storage: `snap:<name>` or\n`s3:<version id>`.",
+            "description": "Kept by Strata: a number. Kept by the storage: `snap:<set>:<name>` or\n`s3:<version id>`.",
             "type": "string"
           },
           "label": {
@@ -1503,6 +1503,10 @@
       "VersionsBody": {
         "description": "A file's earlier versions.",
         "properties": {
+          "etag": {
+            "description": "The file's version now (as its content's ETag): a restore's If-Match.",
+            "type": "string"
+          },
           "keeper": {
             "oneOf": [
               {
@@ -1529,6 +1533,7 @@
         "required": [
           "versions",
           "supported",
+          "etag",
           "keeper"
         ],
         "type": "object"
@@ -5280,7 +5285,7 @@
         "operationId": "delete_version",
         "parameters": [
           {
-            "description": "A number (Strata's), snap:<name> or s3:<version id>",
+            "description": "A number (Strata's), snap:<set>:<name> or s3:<version id>",
             "in": "path",
             "name": "id",
             "required": true,
@@ -5397,7 +5402,7 @@
         "operationId": "get_version_content",
         "parameters": [
           {
-            "description": "A number (Strata's), snap:<name> or s3:<version id>",
+            "description": "A number (Strata's), snap:<set>:<name> or s3:<version id>",
             "in": "path",
             "name": "id",
             "required": true,
@@ -5573,7 +5578,7 @@
         "operationId": "restore_version",
         "parameters": [
           {
-            "description": "A number (Strata's), snap:<name> or s3:<version id>",
+            "description": "A number (Strata's), snap:<set>:<name> or s3:<version id>",
             "in": "path",
             "name": "id",
             "required": true,
@@ -5590,9 +5595,21 @@
             }
           },
           {
-            "description": "Only if the file is still at this version",
+            "description": "Only if the file is still at this version. On storage whose dates can miss a change, refused (412) unless X-Strata-Base-Hash is sent too",
             "in": "header",
             "name": "If-Match",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "BLAKE3 of the bytes being replaced (raw folders)",
+            "in": "header",
+            "name": "X-Strata-Base-Hash",
             "required": false,
             "schema": {
               "type": [
@@ -5611,7 +5628,7 @@
                 }
               }
             },
-            "description": "The file's new version (the old content is now a version)"
+            "description": "The file's new version. Strata's own versions and versioned buckets keep the content it replaced; a snapshot restore doesn't"
           },
           "400": {
             "content": {
@@ -5621,7 +5638,7 @@
                 }
               }
             },
-            "description": "Bad request (a parameter or the body)"
+            "description": ""
           },
           "401": {
             "content": {

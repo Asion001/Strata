@@ -16,31 +16,58 @@ let supported = true;
 let keeper: string | null = "strata";
 let sure = true;
 let fail: string | null = null;
+let stale = false;
 const calls: string[] = [];
-vi.mock("$lib/api", () => ({
-  enc: encodeURIComponent,
-  api: vi.fn(async (method: string, url: string) => {
-    calls.push(`${method} ${url}`);
-    if (fail && url.includes(fail)) throw new Error("no server");
-    if (method === "GET") return { versions, supported, keeper };
-    const id = decodeURIComponent(url.split("/")[4].split("?")[0]);
-    if (method === "DELETE") versions = versions.filter((v) => v.id !== id);
-    if (method === "POST")
-      versions = [
-        {
-          id: "9",
-          source: "strata",
-          label: null,
-          size: 1,
-          mtime: "2026-12-23T08:00:00Z",
-          created_at: "2026-12-23T09:00:00Z",
-          etag: '"n"',
-        },
-        ...versions,
-      ];
-    return {};
-  }),
-}));
+/** Each restore's If-Match. */
+const matches: (string | undefined)[] = [];
+vi.mock("$lib/api", () => {
+  class ApiError extends Error {
+    constructor(
+      public status: number,
+      message: string,
+    ) {
+      super(message);
+    }
+  }
+  return {
+    ApiError,
+    enc: encodeURIComponent,
+    api: vi.fn(
+      async (
+        method: string,
+        url: string,
+        _body?: unknown,
+        meta?: { headers?: Record<string, string> },
+      ) => {
+        calls.push(`${method} ${url}`);
+        if (fail && url.includes(fail)) throw new Error("no server");
+        if (method === "GET")
+          return { versions, supported, keeper, etag: '"now"' };
+        if (method === "POST") {
+          matches.push(meta?.headers?.["if-match"]);
+          if (stale && meta?.headers?.["if-match"])
+            throw new ApiError(412, "the file was changed by someone else");
+        }
+        const id = decodeURIComponent(url.split("/")[4].split("?")[0]);
+        if (method === "DELETE") versions = versions.filter((v) => v.id !== id);
+        if (method === "POST")
+          versions = [
+            {
+              id: "9",
+              source: "strata",
+              label: null,
+              size: 1,
+              mtime: "2026-12-23T08:00:00Z",
+              created_at: "2026-12-23T09:00:00Z",
+              etag: '"n"',
+            },
+            ...versions,
+          ];
+        return {};
+      },
+    ),
+  };
+});
 vi.mock("$lib/dialogs.svelte", () => ({
   confirmDialog: vi.fn(async () => sure),
 }));
@@ -71,6 +98,9 @@ const btn = (li: Element, label: string) =>
 beforeEach(() => {
   target = document.body.appendChild(document.createElement("div"));
   calls.length = 0;
+  matches.length = 0;
+  stale = false;
+  vi.clearAllMocks();
   toasts.list.splice(0);
   sure = true;
   supported = true;
@@ -125,7 +155,33 @@ it("restores after asking, and the list shows the replaced content", async () =>
   expect(calls).toContain(
     "POST /api/files/versions/1/restore?path=Docs%2Fa%20b.txt",
   );
+  // Only over the version the list was loaded with.
+  expect(matches).toEqual(['"now"']);
   expect(toasts.list.at(-1)?.text).toBe("Version restored.");
+});
+
+it("asks again when the file may have changed, then restores over it", async () => {
+  await show();
+  stale = true;
+  sure = false;
+  // (The first question is answered yes below, the second no.)
+  const { confirmDialog } = await import("$lib/dialogs.svelte");
+  vi.mocked(confirmDialog).mockResolvedValueOnce(true);
+  btn(items()[1], "Restore this version").click();
+  await vi.waitFor(() =>
+    expect(vi.mocked(confirmDialog)).toHaveBeenCalledTimes(2),
+  );
+  await settle();
+  expect(matches).toEqual(['"now"']);
+  expect(vi.mocked(confirmDialog).mock.calls[1][0].title).toBe(
+    "The file may have changed",
+  );
+  sure = true;
+  btn(items()[1], "Restore this version").click();
+  await vi.waitFor(() =>
+    expect(toasts.list.at(-1)?.text).toBe("Version restored."),
+  );
+  expect(matches).toEqual(['"now"', '"now"', undefined]);
 });
 
 it("deletes after asking", async () => {

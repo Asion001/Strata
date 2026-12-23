@@ -1313,7 +1313,7 @@ export interface components {
             /** @description The version's ETag, as its content route gives it. */
             etag: string;
             /**
-             * @description Kept by Strata: a number. Kept by the storage: `snap:<name>` or
+             * @description Kept by Strata: a number. Kept by the storage: `snap:<set>:<name>` or
              *     `s3:<version id>`.
              */
             id: string;
@@ -1331,6 +1331,8 @@ export interface components {
         };
         /** @description A file's earlier versions. */
         VersionsBody: {
+            /** @description The file's version now (as its content's ETag): a restore's If-Match. */
+            etag: string;
             keeper: null | components["schemas"]["Source"];
             /**
              * @description False where neither Strata nor the storage keeps versions (a raw
@@ -4217,7 +4219,7 @@ export interface operations {
             };
             header?: never;
             path: {
-                /** @description A number (Strata's), snap:<name> or s3:<version id> */
+                /** @description A number (Strata's), snap:<set>:<name> or s3:<version id> */
                 id: string;
             };
             cookie?: never;
@@ -4309,7 +4311,7 @@ export interface operations {
                 "If-None-Match"?: string | null;
             };
             path: {
-                /** @description A number (Strata's), snap:<name> or s3:<version id> */
+                /** @description A number (Strata's), snap:<set>:<name> or s3:<version id> */
                 id: string;
             };
             cookie?: never;
@@ -4417,18 +4419,20 @@ export interface operations {
                 path: string;
             };
             header?: {
-                /** @description Only if the file is still at this version */
+                /** @description Only if the file is still at this version. On storage whose dates can miss a change, refused (412) unless X-Strata-Base-Hash is sent too */
                 "If-Match"?: string | null;
+                /** @description BLAKE3 of the bytes being replaced (raw folders) */
+                "X-Strata-Base-Hash"?: string | null;
             };
             path: {
-                /** @description A number (Strata's), snap:<name> or s3:<version id> */
+                /** @description A number (Strata's), snap:<set>:<name> or s3:<version id> */
                 id: string;
             };
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            /** @description The file's new version (the old content is now a version) */
+            /** @description The file's new version. Strata's own versions and versioned buckets keep the content it replaced; a snapshot restore doesn't */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -4437,7 +4441,6 @@ export interface operations {
                     "application/json": components["schemas"]["SavedBody"];
                 };
             };
-            /** @description Bad request (a parameter or the body) */
             400: {
                 headers: {
                     [name: string]: unknown;

@@ -35,7 +35,8 @@ pub enum Source {
 /// An earlier version that the storage keeps.
 #[derive(Debug, Clone)]
 pub struct NativeVersion {
-    /// `snap:<snapshot name>` or `s3:<version id>`.
+    /// `snap:<set>:<snapshot name>` (`set` counts the snapshot folders
+    /// that cover the file, nearest first) or `s3:<version id>`.
     pub id: String,
     pub source: Source,
     /// The snapshot's name (none for S3 versions).
@@ -52,13 +53,24 @@ pub struct NativeVersion {
 /// Where a version's bytes are.
 #[derive(Debug, Clone)]
 enum Place {
-    File(PathBuf),
-    S3 { key: String, version: String },
+    /// The copy in a snapshot, as checked when listed: it must still be that
+    /// same file (device and inode) when opened.
+    File {
+        path: PathBuf,
+        dev: u64,
+        ino: u64,
+    },
+    S3 {
+        key: String,
+        version: String,
+    },
 }
 
-/// At most this many snapshots are looked at per snapshot folder, and this
-/// many versions listed, newest first.
+/// At most this many snapshots (the newest) are looked at per snapshot
+/// folder, of at most `MAX_ENTRIES` entries in it; at most this many
+/// versions listed, newest first.
 const MAX_SNAPSHOTS: usize = 1000;
+const MAX_ENTRIES: usize = 20_000;
 const MAX_VERSIONS: usize = 500;
 
 impl NativeVersion {
@@ -91,15 +103,8 @@ impl NativeVersion {
         end: u64,
     ) -> ApiResult<ByteStream> {
         match &self.at {
-            Place::File(p) => {
-                let mut f = tokio::fs::File::open(p)
-                    .await
-                    .map_err(crate::error::read_error)?;
-                f.seek(io::SeekFrom::Start(start))
-                    .await
-                    .map_err(crate::error::read_error)?;
-                let s = tokio_util::io::ReaderStream::new(f.take(end.saturating_sub(start)));
-                Ok(Box::pin(s))
+            Place::File { path, dev, ino } => {
+                read_file(path, (*dev, *ino), self.size, start, end).await
             }
             Place::S3 { key, version } => {
                 let op = st.operator(m.connection_id).await?;
@@ -111,10 +116,70 @@ impl NativeVersion {
     }
 }
 
+/// Bytes `start..end` of the snapshot copy at `path`, if it is still the
+/// file (`id`: device and inode) that was checked, at `size`.
+async fn read_file(
+    path: &Path,
+    id: (u64, u64),
+    size: i64,
+    start: u64,
+    end: u64,
+) -> ApiResult<ByteStream> {
+    let mut f = tokio::fs::File::open(path)
+        .await
+        .map_err(crate::error::read_error)?;
+    // Not something put at its path since (a link out, say).
+    let md = f.metadata().await.map_err(crate::error::read_error)?;
+    if (md.dev(), md.ino()) != id || md.len() as i64 != size {
+        return Err(changed());
+    }
+    f.seek(io::SeekFrom::Start(start))
+        .await
+        .map_err(crate::error::read_error)?;
+    let want = end.saturating_sub(start);
+    let s = tokio_util::io::ReaderStream::new(f.take(want));
+    Ok(Box::pin(exactly(s, want)))
+}
+
+fn changed() -> ApiError {
+    ApiError::Conflict("this version changed on the storage; reload the list".into())
+}
+
+/// `s`, which must give exactly `want` bytes: fewer ends it with an error
+/// (the copy shrank while being read), so a restore never writes a cut one.
+fn exactly(
+    s: impl futures::Stream<Item = io::Result<bytes::Bytes>> + Send + 'static,
+    want: u64,
+) -> impl futures::Stream<Item = io::Result<bytes::Bytes>> + Send + 'static {
+    futures::stream::unfold(
+        (Box::pin(s), 0u64, false),
+        move |(mut s, got, done)| async move {
+            if done {
+                return None;
+            }
+            match s.next().await {
+                Some(Ok(b)) => {
+                    let got = got + b.len() as u64;
+                    Some((Ok(b), (s, got, false)))
+                }
+                Some(Err(e)) => Some((Err(e), (s, got, true))),
+                None if got < want => Some((
+                    Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "the version changed while being read",
+                    )),
+                    (s, got, true),
+                )),
+                None => None,
+            }
+        },
+    )
+}
+
 /// The earlier versions the storage keeps of the file at `rel` (a raw
-/// mount), newest first, without those whose size and date match the
-/// current file or a newer version, and who keeps them. `None`: this
-/// storage keeps none.
+/// mount), newest first, without those that look like the current file or
+/// a newer version (same size and date, or the same S3 ETag), and who
+/// keeps them. `None`: this storage keeps none.
 pub async fn list(
     st: &AppState,
     m: &Mount,
@@ -126,8 +191,8 @@ pub async fn list(
     }
     let (source, all) = match m.connection_kind.as_str() {
         "local" => {
-            let file = local_file(st, m, rel).await?;
-            let all = tokio::task::spawn_blocking(move || local_versions(&file))
+            let (file, scope) = (local_file(st, m, rel).await?, local_file(st, m, "").await?);
+            let all = tokio::task::spawn_blocking(move || local_versions(&file, &scope))
                 .await
                 .map_err(|e| ApiError::Internal(e.into()))?;
             (Source::Snapshot, all)
@@ -141,31 +206,51 @@ pub async fn list(
     all.sort_by(|a, b| b.taken.cmp(&a.taken).then_with(|| b.id.cmp(&a.id)));
     let mut seen = std::collections::HashSet::new();
     seen.insert((current.size, current.mtime.timestamp()));
-    let mut ids = std::collections::HashSet::new();
+    let mut tags = std::collections::HashSet::new();
+    tags.extend(current.etag.as_deref().map(bare_etag));
     let kept = all
         .into_iter()
-        // (One per id: the same snapshot name in two folders counts once.)
-        .filter(|v| ids.insert(v.id.clone()))
-        .filter(|v| v.source == Source::S3 || seen.insert((v.size, v.mtime.timestamp())))
+        .filter(|v| match (v.source, v.etag.as_deref()) {
+            (Source::S3, Some(t)) => tags.insert(bare_etag(t)),
+            (Source::S3, None) => true,
+            _ => seen.insert((v.size, v.mtime.timestamp())),
+        })
         .take(MAX_VERSIONS)
         .collect();
     Ok(Some((source, kept)))
 }
 
-/// One of `list`'s versions, by id (404 if it isn't one of them).
-pub async fn find(
-    st: &AppState,
-    m: &Mount,
-    rel: &str,
-    current: &Node,
-    id: &str,
-) -> ApiResult<NativeVersion> {
-    list(st, m, rel, current)
-        .await?
-        .into_iter()
-        .flat_map(|(_, v)| v)
-        .find(|v| v.id == id)
-        .ok_or(ApiError::NotFound)
+fn bare_etag(t: &str) -> String {
+    t.trim_start_matches("W/").trim_matches('"').to_string()
+}
+
+/// One version, by its id, looked up directly (not by listing them all,
+/// which a ranged read would do again for every range). 404 if the storage
+/// doesn't keep it.
+pub async fn find(st: &AppState, m: &Mount, rel: &str, id: &str) -> ApiResult<NativeVersion> {
+    if m.is_hashed() {
+        return Err(ApiError::NotFound);
+    }
+    match (m.connection_kind.as_str(), id.split_once(':')) {
+        ("local", Some(("snap", rest))) => {
+            let Some((n, name)) = rest
+                .split_once(':')
+                .and_then(|(n, name)| Some((n.parse::<usize>().ok()?, name.to_string())))
+            else {
+                return Err(ApiError::NotFound);
+            };
+            let (file, scope) = (local_file(st, m, rel).await?, local_file(st, m, "").await?);
+            tokio::task::spawn_blocking(move || {
+                let set = sets(&file, &scope).into_iter().nth(n)?;
+                snapshot_version(&set, &name)
+            })
+            .await
+            .map_err(|e| ApiError::Internal(e.into()))?
+            .ok_or(ApiError::NotFound)
+        }
+        ("s3", Some(("s3", version))) => s3_version(st, m, rel, version).await,
+        _ => Err(ApiError::NotFound),
+    }
 }
 
 // ---------------------------------------------------------------- local
@@ -186,17 +271,31 @@ async fn local_file(st: &AppState, m: &Mount, rel: &str) -> ApiResult<PathBuf> {
 /// A folder holding one folder per snapshot of `base`, and the file's path
 /// inside each.
 struct Set {
+    /// Its place in `sets`' list (the id's `<set>`).
+    n: usize,
     dir: PathBuf,
     inner: PathBuf,
+    /// The mount's own folder inside each snapshot: a copy must be in it.
+    within: PathBuf,
+}
+
+/// A folder itself, not a link to one.
+fn real_dir(p: &Path) -> bool {
+    p.symlink_metadata().is_ok_and(|m| m.is_dir())
 }
 
 /// Snapshot folders that cover `file`: `.zfs/snapshot` or `.snapshots` in
 /// the file's folder or one above it, on the same filesystem (a btrfs
-/// subvolume or ZFS dataset ends where the device changes).
-fn sets(file: &Path) -> Vec<Set> {
-    let Ok(file) = file.canonicalize() else {
+/// subvolume or ZFS dataset ends where the device changes). `scope` is the
+/// mount's folder: a snapshot taken above it holds other folders too, and
+/// only its copy of `scope` counts.
+fn sets(file: &Path, scope: &Path) -> Vec<Set> {
+    let (Ok(file), Ok(scope)) = (file.canonicalize(), scope.canonicalize()) else {
         return Vec::new();
     };
+    if !file.starts_with(&scope) {
+        return Vec::new();
+    }
     let Ok(dev) = std::fs::metadata(&file).map(|m| m.dev()) else {
         return Vec::new();
     };
@@ -209,12 +308,14 @@ fn sets(file: &Path) -> Vec<Set> {
         let Ok(inner) = file.strip_prefix(d) else {
             break;
         };
-        for sub in [".zfs/snapshot", ".snapshots"] {
-            let s = d.join(sub);
-            if s.is_dir() {
+        let within = scope.strip_prefix(d).unwrap_or(Path::new("")).to_path_buf();
+        for s in [d.join(".zfs/snapshot"), d.join(".snapshots")] {
+            if s.parent().is_some_and(real_dir) && real_dir(&s) {
                 found.push(Set {
+                    n: found.len(),
                     dir: s,
                     inner: inner.to_path_buf(),
+                    within: within.clone(),
                 });
             }
         }
@@ -223,8 +324,8 @@ fn sets(file: &Path) -> Vec<Set> {
     found
 }
 
-fn local_versions(file: &Path) -> Option<Vec<NativeVersion>> {
-    let sets = sets(file);
+fn local_versions(file: &Path, scope: &Path) -> Option<Vec<NativeVersion>> {
+    let sets = sets(file, scope);
     if sets.is_empty() {
         return None;
     }
@@ -233,10 +334,18 @@ fn local_versions(file: &Path) -> Option<Vec<NativeVersion>> {
         let Ok(rd) = std::fs::read_dir(&set.dir) else {
             continue;
         };
-        for e in rd.flatten().take(MAX_SNAPSHOTS) {
-            let Some(name) = e.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
+        // The newest snapshots first (by their folder's date), so a long
+        // history keeps its recent end.
+        let mut names: Vec<(std::time::SystemTime, String)> = rd
+            .flatten()
+            .take(MAX_ENTRIES)
+            .filter_map(|e| {
+                let at = e.metadata().ok()?.modified().ok()?;
+                Some((at, e.file_name().to_str()?.to_string()))
+            })
+            .collect();
+        names.sort_by(|a, b| b.cmp(a));
+        for (_, name) in names.into_iter().take(MAX_SNAPSHOTS) {
             if let Some(v) = snapshot_version(&set, &name) {
                 out.push(v);
             }
@@ -246,7 +355,8 @@ fn local_versions(file: &Path) -> Option<Vec<NativeVersion>> {
 }
 
 /// The file in snapshot `name` of `set`, if it is there as a regular file
-/// inside that snapshot (a link that leads out of it counts as none).
+/// inside that snapshot's copy of the mount's folder (a link that leads out
+/// of it counts as none, as does a snapshot that is itself a link).
 fn snapshot_version(set: &Set, name: &str) -> Option<NativeVersion> {
     if Path::new(name).components().count() != 1
         || !matches!(
@@ -257,17 +367,23 @@ fn snapshot_version(set: &Set, name: &str) -> Option<NativeVersion> {
         return None;
     }
     let entry = set.dir.join(name);
+    if !real_dir(&entry) {
+        return None;
+    }
     // snapper keeps the tree in `<n>/snapshot`, next to `<n>/info.xml`.
     let snapper = entry.join("snapshot");
-    let (root, taken) = if snapper.is_dir() {
+    let (root, taken) = if real_dir(&snapper) {
         let taken = snapper_date(&entry.join("info.xml"));
         (snapper, taken)
     } else {
         (entry, None)
     };
     let root = root.canonicalize().ok()?;
+    // The snapshot's copy of the mount's folder, reached without links
+    // (one there could lead to another folder of the snapshot).
+    let limit = root.join(&set.within);
     let file = root.join(&set.inner).canonicalize().ok()?;
-    if !file.starts_with(&root) {
+    if limit.canonicalize().ok()? != limit || !file.starts_with(&limit) {
         return None;
     }
     let md = std::fs::metadata(&file).ok()?;
@@ -280,14 +396,18 @@ fn snapshot_version(set: &Set, name: &str) -> Option<NativeVersion> {
         Some(DateTime::<Utc>::from(t))
     })?;
     Some(NativeVersion {
-        id: format!("snap:{name}"),
+        id: format!("snap:{}:{name}", set.n),
         source: Source::Snapshot,
         label: Some(name.to_string()),
         size: md.len() as i64,
         mtime,
         taken,
         etag: None,
-        at: Place::File(file),
+        at: Place::File {
+            path: file,
+            dev: md.dev(),
+            ino: md.ino(),
+        },
     })
 }
 
@@ -314,11 +434,17 @@ async fn s3_versions(st: &AppState, m: &Mount, rel: &str) -> ApiResult<Option<Ve
     let mut l = op.lister_with(&key).versions(true).await?;
     let mut out = Vec::new();
     let mut versioned = false;
-    let mut seen = 0;
+    let (mut seen, mut others) = (0, 0);
+    let mut current_at = None;
     while let Some(e) = l.next().await {
         let e = e?;
-        // (The listing is by prefix: `a.txt` also finds `a.txt.bak`.)
+        // The listing is by prefix (`a.txt` also finds `a.txt.bak`), in key
+        // order: the key's own versions come first, then longer keys.
         if e.path() != key {
+            others += 1;
+            if seen > 0 || others > MAX_SNAPSHOTS {
+                break;
+            }
             continue;
         }
         seen += 1;
@@ -332,25 +458,70 @@ async fn s3_versions(st: &AppState, m: &Mount, rel: &str) -> ApiResult<Option<Ve
         if version != "null" {
             versioned = true;
         }
+        if md.is_current() == Some(true) {
+            current_at = Some(vfs::meta_mtime(md));
+        }
         if md.is_deleted() || md.is_current() == Some(true) || version == "null" {
             continue;
         }
-        let taken = vfs::meta_mtime(md);
-        out.push(NativeVersion {
-            id: format!("s3:{version}"),
-            source: Source::S3,
-            label: None,
-            size: md.content_length() as i64,
-            mtime: taken,
-            taken,
-            etag: md.etag().map(str::to_string),
-            at: Place::S3 {
-                key: key.clone(),
-                version: version.to_string(),
-            },
-        });
+        out.push(object_version(&key, version, md));
+    }
+    // A version was replaced when the next newer one was written.
+    out.sort_by_key(|v| std::cmp::Reverse(v.mtime));
+    let mut newer = current_at;
+    for v in &mut out {
+        v.taken = newer.unwrap_or(v.mtime);
+        newer = Some(v.mtime);
     }
     Ok(versioned.then_some(out))
+}
+
+fn object_version(key: &str, version: &str, md: &opendal::Metadata) -> NativeVersion {
+    let at = vfs::meta_mtime(md);
+    NativeVersion {
+        id: format!("s3:{version}"),
+        source: Source::S3,
+        label: None,
+        size: md.content_length() as i64,
+        mtime: at,
+        taken: at,
+        etag: md.etag().map(str::to_string),
+        at: Place::S3 {
+            key: key.to_string(),
+            version: version.to_string(),
+        },
+    }
+}
+
+/// One object version of the key, by its id.
+async fn s3_version(
+    st: &AppState,
+    m: &Mount,
+    rel: &str,
+    version: &str,
+) -> ApiResult<NativeVersion> {
+    // (Version ids are short and URL-safe; anything else isn't one.)
+    let plausible = !version.is_empty()
+        && version.len() <= 1024
+        && version != "null"
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-+=/".contains(&b));
+    let op = st.operator(m.connection_id).await?;
+    let cap = op.info().capability();
+    if !plausible || !cap.stat_with_version || !cap.read_with_version {
+        return Err(ApiError::NotFound);
+    }
+    let key = vfs::backend_path(m, rel, false);
+    let md = match op.stat_with(&key).version(version).await {
+        Ok(md) => md,
+        Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Err(ApiError::NotFound),
+        Err(e) => return Err(e.into()),
+    };
+    if md.is_deleted() || md.is_dir() {
+        return Err(ApiError::NotFound);
+    }
+    Ok(object_version(&key, version, &md))
 }
 
 /// The version's whole content, for a restore.
@@ -361,6 +532,53 @@ pub async fn read_all(v: &NativeVersion, st: &AppState, m: &Mount) -> ApiResult<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn drain(mut s: ByteStream) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        while let Some(b) = s.next().await {
+            out.extend_from_slice(&b?);
+        }
+        Ok(out)
+    }
+
+    #[tokio::test]
+    async fn a_copy_swapped_or_shrunk_after_the_check_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a.txt");
+        std::fs::write(&p, b"0123456789").unwrap();
+        let md = std::fs::metadata(&p).unwrap();
+        let id = (md.dev(), md.ino());
+        let s = read_file(&p, id, 10, 2, 6).await.unwrap();
+        assert_eq!(drain(s).await.unwrap(), b"2345");
+        // Another size than listed, or another file at the path.
+        assert!(matches!(
+            read_file(&p, id, 11, 0, 11).await,
+            Err(ApiError::Conflict(_))
+        ));
+        let other = d.path().join("b.txt");
+        std::fs::write(&other, b"secret!!!!").unwrap();
+        std::fs::remove_file(&p).unwrap();
+        std::os::unix::fs::symlink(&other, &p).unwrap();
+        assert!(matches!(
+            read_file(&p, id, 10, 0, 10).await,
+            Err(ApiError::Conflict(_))
+        ));
+        // Shrunk while being read: an error, never a short copy.
+        std::fs::remove_file(&p).unwrap();
+        std::fs::write(&p, b"0123456789").unwrap();
+        let md = std::fs::metadata(&p).unwrap();
+        let s = read_file(&p, (md.dev(), md.ino()), 10, 0, 10)
+            .await
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_len(3)
+            .unwrap();
+        let e = drain(s).await.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
+    }
 
     #[test]
     fn snapper_dates_read_as_utc() {
@@ -384,8 +602,10 @@ mod tests {
     fn odd_snapshot_names_are_refused() {
         let d = tempfile::tempdir().unwrap();
         let set = Set {
+            n: 0,
             dir: d.path().to_path_buf(),
             inner: PathBuf::from("a.txt"),
+            within: PathBuf::new(),
         };
         for name in ["..", ".", "a/b", ""] {
             assert!(snapshot_version(&set, name).is_none(), "{name}");

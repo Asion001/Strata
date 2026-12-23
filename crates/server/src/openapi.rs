@@ -208,6 +208,8 @@ pub struct VersionsBody {
     pub supported: bool,
     /// Who keeps this file's versions (none where `supported` is false).
     pub keeper: Option<crate::snapshots::Source>,
+    /// The file's version now (as its content's ETag): a restore's If-Match.
+    pub etag: String,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -437,7 +439,7 @@ fn empty_trash() {}
         (status = 404, body = ErrorBody), (status = 503, body = ErrorBody)))]
 fn list_versions() {}
 #[utoipa::path(get, path = "/api/files/versions/{id}/content", tag = "versions",
-    params(("id" = String, Path, description = "A number (Strata's), snap:<name> or s3:<version id>"), ("path" = String, Query), ("download" = Option<String>, Query, description = "1: as an attachment"),
+    params(("id" = String, Path, description = "A number (Strata's), snap:<set>:<name> or s3:<version id>"), ("path" = String, Query), ("download" = Option<String>, Query, description = "1: as an attachment"),
         ("Range" = Option<String>, Header, description = "One byte range (bytes=a-b, a-, -n)"),
         ("If-Range" = Option<String>, Header), ("If-None-Match" = Option<String>, Header)),
     responses((status = 200, description = "The version's bytes, as their sniffed type", content_type = "*/*", body = Binary),
@@ -448,14 +450,16 @@ fn list_versions() {}
         (status = 503, body = ErrorBody)))]
 fn get_version_content() {}
 #[utoipa::path(post, path = "/api/files/versions/{id}/restore", tag = "versions",
-    params(("id" = String, Path, description = "A number (Strata's), snap:<name> or s3:<version id>"), ("path" = String, Query),
-        ("If-Match" = Option<String>, Header, description = "Only if the file is still at this version")),
-    responses((status = 200, description = "The file's new version (the old content is now a version)", body = SavedBody),
+    params(("id" = String, Path, description = "A number (Strata's), snap:<set>:<name> or s3:<version id>"), ("path" = String, Query),
+        ("If-Match" = Option<String>, Header, description = "Only if the file is still at this version. On storage whose dates can miss a change, refused (412) unless X-Strata-Base-Hash is sent too"),
+        ("X-Strata-Base-Hash" = Option<String>, Header, description = "BLAKE3 of the bytes being replaced (raw folders)")),
+    responses((status = 200, description = "The file's new version. Strata's own versions and versioned buckets keep the content it replaced; a snapshot restore doesn't", body = SavedBody),
+        (status = 400, body = ErrorBody),
         (status = 403, description = "Read-only storage", body = ErrorBody), (status = 404, body = ErrorBody),
         (status = 409, body = ErrorBody), (status = 412, body = ErrorBody), (status = 503, body = ErrorBody)))]
 fn restore_version() {}
 #[utoipa::path(delete, path = "/api/files/versions/{id}", tag = "versions",
-    params(("id" = String, Path, description = "A number (Strata's), snap:<name> or s3:<version id>"), ("path" = String, Query)),
+    params(("id" = String, Path, description = "A number (Strata's), snap:<set>:<name> or s3:<version id>"), ("path" = String, Query)),
     responses((status = 200, body = EmptyBody),
         (status = 400, description = "A version the storage keeps (only Strata's own can be removed)", body = ErrorBody),
         (status = 403, description = "Read-only storage", body = ErrorBody),

@@ -3,7 +3,7 @@
   // (every save; download, restore, delete) and those the storage keeps
   // itself on raw folders (snapshots, S3 object versions; download and
   // restore only).
-  import { api, enc, type Schemas } from '$lib/api';
+  import { api, ApiError, enc, type Schemas } from '$lib/api';
   import { bytes, when } from '$lib/format';
   import { confirmDialog } from '$lib/dialogs.svelte';
   import { toast, toastError } from '$lib/toast.svelte';
@@ -28,6 +28,8 @@
   let versions = $state<Version[] | null>(null);
   let supported = $state(true);
   let keeper = $state<Schemas['VersionsBody']['keeper']>(null);
+  /** The file's version when the list loaded: a restore's If-Match. */
+  let current = $state<string | null>(null);
   let busy = $state(false);
   let seq = 0;
 
@@ -39,6 +41,7 @@
       versions = v.versions;
       supported = v.supported;
       keeper = v.keeper;
+      current = v.etag;
     } catch (e) {
       if (my === seq) versions = [];
       toastError(e);
@@ -68,8 +71,23 @@
     });
     if (!ok) return;
     busy = true;
+    const url = `/api/files/versions/${id(v)}/restore?path=${enc(path)}`;
     try {
-      await api('POST', `/api/files/versions/${id(v)}/restore?path=${enc(path)}`);
+      // Only over the content this list was loaded with.
+      try {
+        await api('POST', url, undefined, current ? { headers: { 'if-match': current } } : undefined);
+      } catch (e) {
+        if (!(e instanceof ApiError && e.status === 412)) throw e;
+        await load();
+        const again = await confirmDialog({
+          title: 'The file may have changed',
+          body: 'It changed since this list loaded, or this storage can’t tell whether it did. Restoring replaces what it holds now.',
+          confirm: 'Restore anyway',
+          danger: true
+        });
+        if (!again) return;
+        await api('POST', url);
+      }
       toast('Version restored.', 'success');
     } catch (e) {
       toastError(e);

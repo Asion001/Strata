@@ -30,7 +30,7 @@ use crate::vfs::{self, Node};
 /// One earlier version of a file.
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct Version {
-    /// Kept by Strata: a number. Kept by the storage: `snap:<name>` or
+    /// Kept by Strata: a number. Kept by the storage: `snap:<set>:<name>` or
     /// `s3:<version id>`.
     pub id: String,
     /// Who keeps it. Only Strata's own versions can be deleted.
@@ -122,7 +122,7 @@ impl File {
         if self.m.is_hashed() {
             return Err(ApiError::NotFound);
         }
-        snapshots::find(st, &self.m, &self.rel, &self.node, id).await
+        snapshots::find(st, &self.m, &self.rel, id).await
     }
 }
 
@@ -175,7 +175,8 @@ async fn row(st: &AppState, m: &Mount, node_id: Option<i64>, id: i64) -> ApiResu
 }
 
 /// `GET /api/files/versions?path=`: the file's earlier versions, newest
-/// first. `supported` is false on storage that keeps none.
+/// first. `supported` is false on storage that keeps none; `etag` is the
+/// file's version now, for a restore's If-Match.
 pub async fn list(
     State(st): State<AppState>,
     AuthUser(u): AuthUser,
@@ -192,8 +193,10 @@ pub async fn list(
             .collect();
         return Ok(Json(json!({
             "versions": versions, "supported": keeper.is_some(), "keeper": keeper,
+            "etag": vfs::etag_for(&f.node),
         })));
     };
+    let etag = vfs::etag_for(&f.node);
     let m = f.m;
     let rows: Vec<ListRow> = sqlx::query_as(
         "SELECT id, size, mtime, created_at, coalesce(etag, substr(encode(content_hash, 'hex'), 1, 32)) FROM file_versions
@@ -224,7 +227,7 @@ pub async fn list(
         })
         .collect();
     Ok(Json(
-        json!({ "versions": versions, "supported": true, "keeper": Source::Strata }),
+        json!({ "versions": versions, "supported": true, "keeper": Source::Strata, "etag": etag }),
     ))
 }
 
@@ -278,10 +281,16 @@ pub async fn restore(
             let v = f.native(&st, &id).await?;
             // Through the normal raw write (journal, conflicts), into the
             // file where it is: with If-Match only if it is still at that
-            // version, else as long as it is there at all.
-            let expect = match if_match {
-                Some(etag) => vfs::Expect::Etag { etag, base: None },
-                None => vfs::Expect::Present,
+            // version (never one whose metadata can miss a change, unless
+            // X-Strata-Base-Hash says what it holds), else as long as it is
+            // there at all.
+            let expect = match (if_match, files::base_hash(&headers)?) {
+                (Some(etag), Some(base)) => vfs::Expect::Etag {
+                    etag,
+                    base: Some(base),
+                },
+                (Some(etag), None) => vfs::Expect::Version(etag),
+                (None, _) => vfs::Expect::Present,
             };
             let bytes = snapshots::read_all(&v, &st, &f.m).await?;
             let how = vfs::How {

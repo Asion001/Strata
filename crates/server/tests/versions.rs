@@ -51,6 +51,12 @@ async fn count(t: &TestApp, sql: &str) -> i64 {
     sqlx::query_scalar(sql).fetch_one(&t.st.db).await.unwrap()
 }
 
+/// `v` without its `etag` (the file's own, checked to be there).
+fn no_etag(mut v: Value) -> Value {
+    let tag = v.as_object_mut().unwrap().remove("etag").unwrap();
+    assert!(tag.as_str().unwrap().starts_with("\"r3-"), "{tag}");
+    v
+}
 #[tokio::test]
 async fn a_save_keeps_what_it_replaced_and_the_same_bytes_keep_nothing() {
     let Some(t) = app().await else { return };
@@ -343,7 +349,7 @@ async fn raw_folders_say_they_keep_no_versions() {
     let (s, v) = t.get("/api/files/versions?path=Plain/x.txt").await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(
-        v,
+        no_etag(v),
         json!({"versions": [], "supported": false, "keeper": null})
     );
     assert_eq!(
