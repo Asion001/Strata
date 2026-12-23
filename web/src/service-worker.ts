@@ -19,6 +19,7 @@ import { drain } from '$lib/offline/queue';
 import { chunkFile } from '$lib/offline/chunks';
 import { OFFLINE_AT, SYNC_TAG, NETWORK_ONLY } from '$lib/offline/keys';
 import { ranged } from '$lib/offline/range';
+import { forgetUser } from '$lib/offline/user';
 
 const sw = self as unknown as ServiceWorkerGlobalScope;
 const SHELL = `strata-shell-${version}`;
@@ -47,6 +48,11 @@ sw.addEventListener('activate', (event) => {
       .then(() => sw.clients.claim())
   );
 });
+
+/** The server said the session is gone (401): this device no longer opens
+ *  offline as that user. Pages do this too, but a tab still on an older app
+ *  version can't clear the record that this version reads. */
+const sessionGone = (r: Response) => (r.status === 401 ? forgetUser().catch(() => {}) : undefined);
 
 /** A listing: the network, else the last answer for this user and folder. */
 async function listing(req: Request, user: string): Promise<Response> {
@@ -82,6 +88,7 @@ async function listing(req: Request, user: string): Promise<Response> {
     } else if (r.status === 401 || r.status === 403) {
       // Not this user's (any more): nothing of it stays.
       await cache.delete(key);
+      await sessionGone(r);
     }
   } catch {}
   return r;
@@ -94,6 +101,7 @@ async function content(req: Request): Promise<Response> {
   const own = req.headers.has(NETWORK_ONLY);
   try {
     const r = await fetch(req);
+    await sessionGone(r);
     // (A gateway answering for an unreachable server: as good as offline.)
     if (r.status >= 502 && !own && !(r.headers.get('content-type') ?? '').includes('application/json')) return (await offlineCopy(req)) ?? r;
     return r;
