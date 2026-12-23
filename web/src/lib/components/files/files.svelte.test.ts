@@ -333,6 +333,14 @@ describe('keyboard', () => {
     expect(goto).toHaveBeenCalledWith('/?p=');
     c.onKeys(key('ArrowUp', { altKey: true }));
     expect(goto).toHaveBeenCalledTimes(2);
+    // (Nor while a dialog is up.)
+    const dlg = document.createElement('dialog');
+    dlg.setAttribute('open', '');
+    document.body.append(dlg);
+    c.onKeys(key('Backspace'));
+    c.onListKeys(key('ArrowDown'));
+    expect(goto).toHaveBeenCalledTimes(2);
+    dlg.remove();
     // (Not from a button elsewhere on the page, like the details panel's.)
     const button = document.createElement('button');
     document.body.append(button);

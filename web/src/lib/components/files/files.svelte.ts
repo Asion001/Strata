@@ -49,6 +49,9 @@ export type Menu = ({ kind: 'entry'; e: Entry } | { kind: 'selection' } | { kind
 
 /** The element showing an entry (a row or a card), when rendered. */
 const entryEl = (name: string) => document.querySelector<HTMLElement>(`[data-entry="${CSS.escape(name)}"]`);
+/** A dialog is up (confirm, rename, picker, shortcuts): keys are its, even
+ *  when focus fell to the page from a click on its text. */
+const modalOpen = () => !!document.querySelector('dialog[open]');
 /** The page itself or the file list (not a button or panel elsewhere). */
 const inList = (t: HTMLElement | null) =>
   t === null || t === document.body || !!t.closest('[data-entry]') || (!!t.closest('[role=grid]') && !t.closest('input, button, a, select, textarea'));
@@ -276,7 +279,7 @@ export class FilesController {
     // (The menu handles its own keys; this is for one that hasn't shown
     // yet, or couldn't load.)
     if (this.menu && ev.key === 'Escape') return void (this.menu = null);
-    if (this.viewerIndex >= 0 || this.editing || this.menu || this.hits) return;
+    if (this.viewerIndex >= 0 || this.editing || this.menu || this.hits || modalOpen()) return;
     if (ev.key === 'Escape' && !this.selection.size && this.details !== null) return void (this.details = null);
     const t = ev.target as HTMLElement | null;
     if (t?.closest('input:not([type=checkbox]), textarea, select, [contenteditable]')) return;
@@ -314,7 +317,7 @@ export class FilesController {
 
   /** Keys on the list or grid: move, select, open, act on the focused item. */
   onListKeys = (ev: KeyboardEvent) => {
-    if (this.menu || ev.defaultPrevented || this.viewerIndex >= 0 || this.editing || this.hits) return;
+    if (this.menu || ev.defaultPrevented || this.viewerIndex >= 0 || this.editing || this.hits || modalOpen()) return;
     const t = ev.target as HTMLElement | null;
     // (Not from a field, nor a button or link that has focus after a click:
     // Enter and Space are theirs. A row's own checkbox and buttons are out of
