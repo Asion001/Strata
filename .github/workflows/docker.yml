@@ -41,6 +41,7 @@ jobs:
           {
             echo "IMAGE_LC=${REPO,,}"
             echo "BUILT_AT=$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+            echo "TODAY=$(date -u +%F)"
           } >> "$GITHUB_ENV"
 
       - name: Set up Docker Buildx
@@ -59,6 +60,7 @@ jobs:
           context: .
           platforms: linux/amd64
           push: true
+          build-args: APT_REFRESH=${{ env.TODAY }}
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_LC }}:latest
             ${{ env.REGISTRY }}/${{ env.IMAGE_LC }}:${{ github.sha }}
