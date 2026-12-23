@@ -322,7 +322,7 @@ impl Precondition {
             Self::None => true,
             Self::New => now.is_none(),
             Self::There => now.is_some(),
-            Self::Version(v) => now.is_some_and(|n| vfs::version(n) == *v),
+            Self::Version(v) => now.is_some_and(|n| vfs::check_version(n, Some(v)).is_ok()),
         };
         if ok {
             Ok(())

@@ -1079,7 +1079,8 @@ pub enum Expect {
     /// `base` is given, with exactly this content (BLAKE3 of its bytes).
     Etag { etag: String, base: Option<Hash> },
     /// The file must exist with this ETag, which is all the client knows
-    /// (the phone apps). Never one that can miss a change (`is_coarse`).
+    /// (the phone apps). Never one that can miss a change (`is_coarse`):
+    /// such a file is refused each time, rather than an edit lost.
     Version(String),
     /// The file must exist, in whatever version (`If-Match: *`).
     Present,
@@ -1575,9 +1576,15 @@ pub async fn write_stream_if(
         // Plain writes (uploads, copies) lock only around the final close.
         // So is a write into a folder that must be there: opening the file
         // would make it again.
-        // (S3 has no folders to make, and is slow: no lock for that long.)
-        let makes = m.connection_kind != "s3";
-        let early = if *expect != Expect::Any || (!how.make_parent && makes) {
+        //
+        // Except on S3, which is slow: no lock for that long. Nothing shows
+        // there before the close, and what was sent is dropped if it fails
+        // the checks then. (A save with its base content is small.)
+        let late = m.connection_kind == "s3" && !matches!(expect, Expect::Etag { .. });
+        if late {
+            check_expect(expect, current_file(st, m, rel).await?.as_ref())?;
+        }
+        let early = if !late && (*expect != Expect::Any || !how.make_parent) {
             // Metadata checks run before the lock; the (up to 5 MB) content
             // comparison against the base runs once, under the lock.
             let verified = verify_raw_base(st, m, rel, expect).await?;
@@ -1614,7 +1621,7 @@ pub async fn write_stream_if(
         // so the journal entry lands in the same order as the change.
         let lock = match early {
             Some(l) => l,
-            None => match lock_volume(st, m.volume_id).await {
+            None => match lock_overlapping_raw(st, m).await {
                 Ok(l) => l,
                 Err(e) => {
                     let _ = w.abort().await;
@@ -1625,8 +1632,14 @@ pub async fn write_stream_if(
         // Again under the lock: a file may have appeared above since, or the
         // folder gone.
         let mut place = check_no_file_above(m, &op, rel).await;
-        if place.is_ok() && !how.make_parent && !makes {
-            place = parent_in(st, m, rel).await;
+        if place.is_ok() && late {
+            place = async {
+                if !how.make_parent {
+                    parent_in(st, m, rel).await?;
+                }
+                check_expect(expect, current_file(st, m, rel).await?.as_ref())
+            }
+            .await;
         }
         if let Err(e) = place {
             let _ = w.abort().await;

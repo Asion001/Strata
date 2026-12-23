@@ -7,6 +7,7 @@ use axum::body::Body;
 use axum::http::{HeaderMap, StatusCode};
 use bytes::Bytes;
 use common::{TestApp, app, app_with, pseudo};
+use futures::StreamExt;
 use phone::{Phone, find, mount};
 use serde_json::{Value, json};
 use strata_nc_compat::dav::{DAV, OC};
@@ -627,4 +628,92 @@ async fn storage_that_takes_no_changes() {
     assert_eq!(one[0].get(OC, "permissions"), "G");
     mode(0o755);
     assert_eq!(t.download("r/f").await, b"g");
+}
+
+/// S3 raw storage: checked before and after the bytes are sent. Needs
+/// `STRATA_TEST_S3_ENDPOINT` (see docs/DEVELOPMENT.md).
+#[tokio::test]
+async fn on_s3() {
+    let Some(t) = app().await else { return };
+    let Ok(endpoint) = std::env::var("STRATA_TEST_S3_ENDPOINT") else {
+        eprintln!("skipping: STRATA_TEST_S3_ENDPOINT not set");
+        return;
+    };
+    let bucket = std::env::var("STRATA_TEST_S3_BUCKET").unwrap_or("strata-test".into());
+    let c = t
+        .ok(
+            "POST",
+            "/api/connections",
+            json!({ "name": "s3", "config": {
+                "kind": "s3",
+                "bucket": bucket,
+                "root": format!("/nc-{}", rand::random::<u32>()),
+                "endpoint": endpoint,
+                "region": "us-east-1",
+                "access_key_id": "minioadmin",
+                "secret_access_key": "minioadmin",
+            } }),
+        )
+        .await;
+    t.ok(
+        "POST",
+        "/api/mounts",
+        json!({ "path": "s", "connection_id": c["id"], "base_path": "", "mode": "raw" }),
+    )
+    .await;
+    let p = Phone::new(&t).await;
+    p.go("MKCOL", "s/d", &[]).await;
+    let big = pseudo(20 << 20, 9);
+    let (s, h) = p.put("s/d/v", &big, &[("x-oc-mtime", "1500000000")]).await;
+    assert_eq!(s, StatusCode::CREATED);
+    // (It can't be told the date.)
+    assert!(!h.contains_key("x-oc-mtime"));
+    let one = h["etag"].to_str().unwrap();
+    assert!(t.download("s/d/v").await == big);
+    assert_eq!(p.put("s/no/v", b"x", &[]).await.0, 409);
+    assert_eq!(p.put("s/d/v", b"two", &[("if-match", one)]).await.0, 204);
+    assert_eq!(p.put("s/d/v", b"x", &[("if-match", one)]).await.0, 412);
+    assert_eq!(p.put("s/d/v", b"three", &[]).await.0, 204);
+
+    // What changes while the bytes are sent is seen at the end.
+    let (m, rel) = strata_server::mounts::resolve(&t.st, 1, "s/d/v")
+        .await
+        .unwrap();
+    let n = vfs::stat(&t.st, &m, &rel).await.unwrap();
+    for (expect, other) in [
+        (vfs::Expect::Version(vfs::etag_for(&n)), "s/d/v"),
+        (vfs::Expect::Absent, "s/d/w"),
+    ] {
+        let rel = strata_server::mounts::resolve(&t.st, 1, other)
+            .await
+            .unwrap()
+            .1;
+        let (p, big) = (&p, big.clone());
+        let slow: vfs::ByteStream = Box::pin(
+            futures::stream::iter(
+                big.chunks(5 << 20)
+                    .map(Bytes::copy_from_slice)
+                    .collect::<Vec<_>>(),
+            )
+            .map(Ok),
+        );
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let last = futures::stream::once(async move {
+            rx.await.unwrap();
+            Ok(Bytes::from_static(b"end"))
+        });
+        let how = vfs::How::dated(None);
+        let data: vfs::ByteStream = Box::pin(slow.chain(last));
+        let write = vfs::write_stream_if(&t.st, &m, &rel, data, how, &expect);
+        let meanwhile = async {
+            // (Not held up: no lock is held.)
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let s = p.put(other, b"meanwhile", &[]).await.0;
+            assert!(s.is_success());
+            tx.send(()).unwrap();
+        };
+        let (r, ()) = tokio::join!(write, meanwhile);
+        assert!(matches!(r, Err(ApiError::PreconditionFailed(_))));
+        assert_eq!(t.download(other).await, b"meanwhile");
+    }
 }
