@@ -41,6 +41,8 @@
   $effect(() => c.keepFocus());
 </script>
 
+<svelte:document onpointerdown={c.onPointerDown} />
+
 <div class="flex h-9 shrink-0 items-center gap-3 border-b border-border px-4 text-xs font-medium text-muted-foreground">
   <SelectAll {c} />
   <span class="mr-auto">{c.sorted.length} items</span>

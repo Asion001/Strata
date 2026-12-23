@@ -35,6 +35,8 @@
   $effect(() => c.keepFocus());
 </script>
 
+<svelte:document onpointerdown={c.onPointerDown} />
+
 {#snippet sortHead(key: SortKey, label: string, cls: string)}
   <div role="columnheader" class={cls} aria-sort={c.sort.key === key ? (c.sort.desc ? 'descending' : 'ascending') : 'none'}>
     <button type="button" class="inline-flex items-center gap-1 rounded-sm hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring" onclick={() => c.sortBy(key)}>

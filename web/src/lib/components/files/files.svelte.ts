@@ -221,7 +221,8 @@ export class FilesController {
         // it, it goes to the folder we came out of, or the first item.)
         const from = this.#cameFrom;
         this.#cameFrom = null;
-        this.focus = this.listFocused ? (from !== null && this.byName.has(from) ? from : (this.sorted[0]?.name ?? null)) : null;
+        const was = this.focus !== null || from !== null;
+        this.focus = this.listFocused && was ? (from !== null && this.byName.has(from) ? from : (this.sorted[0]?.name ?? null)) : null;
         this.#run = null;
       }
       this.listedPath = p;
@@ -313,7 +314,8 @@ export class FilesController {
     }
     // Focus is nowhere (the page itself): arrows and letters start in the list.
     // (Only those: Enter, Space or F2 would act on an item that shows no focus.)
-    else if ((t === document.body || t === null) && (isTypeAhead(ev) || step(ev.key, -1, 1) !== null)) this.onListKeys(ev);
+    // (Not after a click elsewhere: there the keys scroll the page or a panel.)
+    else if ((t === document.body || t === null) && this.listFocused && (isTypeAhead(ev) || step(ev.key, -1, 1) !== null)) this.onListKeys(ev);
   };
 
   /** The focused item, if a key from `t` may delete it (not a mount). */
@@ -351,7 +353,8 @@ export class FilesController {
         // while each Shift move starts where the last one ended, and covers
         // just the items from its start to focus: backing off unselects.)
         let run = this.#run;
-        if (!run || run.at !== at || this.selection.anchor !== run.anchor) {
+        // (A run whose start has gone from the folder starts over.)
+        if (!run || run.at !== at || this.selection.anchor !== run.anchor || !this.byName.has(run.anchor)) {
           run = e ? { at, anchor: e.name, to: at, before: new Set(this.selection.names) } : null;
         }
         if (run) {
@@ -422,7 +425,11 @@ export class FilesController {
   /** Whether keyboard focus is in the list: when a refresh takes away the
    *  focused element (the item went, or moved to another row of the grid),
    *  focus goes back to the list, not to the page. */
-  listFocused = false;
+  listFocused = true;
+  /** A press anywhere: the list is where keys go only if it was on the list. */
+  onPointerDown = (ev: PointerEvent) => {
+    this.listFocused = !!(ev.target as Element | null)?.closest?.('[role=grid]');
+  };
   #lastIndex = 0;
   /** The folder Backspace left, to focus in its parent. */
   #cameFrom: string | null = null;

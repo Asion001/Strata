@@ -28,12 +28,16 @@ export async function rename(c: FilesController, e: Entry) {
     const to = await transfer(c, e, join(dir, e.name), join(dir, name), false, 'Renamed', true).finally(() => had && c.expectFocus(null));
     const now = to?.slice(to.lastIndexOf('/') + 1);
     if (!had || !to || !now || to !== join(dir, now) || c.listedPath !== dir) return;
-    // (It got another name, as "name (2)": the refresh may have been first.)
+    // (It got another name, as "name (2)", and the refresh was first: focus
+    // went to the name asked for. Only if focus is still there, in the list.)
     if (c.byName.has(now) && !c.byName.has(e.name)) {
-      c.focus = now;
-      c.returnFocus();
-    }
-    else c.expectFocus(e.name, now);
+      const a = document.activeElement;
+      const inList = !a || a === document.body || !!a.closest('[data-entry]');
+      if ((c.focus === e.name || c.focus === name) && inList) {
+        c.focus = now;
+        c.returnFocus();
+      }
+    } else if (c.focus === e.name) c.expectFocus(e.name, now);
   });
 }
 

@@ -329,14 +329,22 @@ describe('keyboard', () => {
     const { goto } = await import('$app/navigation');
     const { shortcuts } = await import('$lib/shortcuts.svelte');
     const { c, stop } = await ready();
-    // (Backspace from a row; from the page itself, only Alt+Up.)
+    // (Backspace from a row; from the page itself after a click elsewhere,
+    // only Alt+Up.)
     const row = document.createElement('div');
     row.dataset.entry = 'a';
     document.body.append(row);
     row.addEventListener('keydown', c.onKeys);
     row.dispatchEvent(key('Backspace', { bubbles: true }));
     row.remove();
-    expect(goto).toHaveBeenCalledWith('/?p=', { keepFocus: false });
+    expect(goto).toHaveBeenCalledWith('/?p=', { keepFocus: true });
+    const elsewhere = document.createElement('p');
+    document.body.append(elsewhere);
+    document.addEventListener('pointerdown', c.onPointerDown);
+    elsewhere.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+    document.removeEventListener('pointerdown', c.onPointerDown);
+    elsewhere.remove();
+    expect(c.listFocused).toBe(false);
     document.body.addEventListener('keydown', c.onKeys);
     document.body.dispatchEvent(key('Backspace', { bubbles: true }));
     expect(goto).toHaveBeenCalledTimes(1);
@@ -378,6 +386,12 @@ describe('keyboard', () => {
     window.removeEventListener('keydown', c.onKeys);
     expect(c.viewerIndex).toBe(-1);
     c.focus = null;
+    // (After a click elsewhere, arrows from the page aren't the list's.)
+    window.addEventListener('keydown', c.onKeys);
+    document.body.dispatchEvent(key('ArrowDown', { bubbles: true }));
+    window.removeEventListener('keydown', c.onKeys);
+    expect(c.focus).toBeNull();
+    c.listFocused = true;
     // (Focus on the page itself: arrows start in the list.)
     document.body.dispatchEvent(key('ArrowDown', { bubbles: true }));
     window.addEventListener('keydown', c.onKeys);
