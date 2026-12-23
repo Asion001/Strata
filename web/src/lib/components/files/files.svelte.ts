@@ -325,7 +325,10 @@ export class FilesController {
       if (!inRow || ev.key === 'Enter' || ev.key === ' ') return;
     }
     const at = this.focusIndex;
-    const e = at >= 0 ? this.sorted[at] : undefined;
+    // (From the grid's own blank space or the page, no item shows focus:
+    // keys move, but don't act on one.)
+    const away = t !== null && !t.closest('[data-entry]');
+    const e = at >= 0 && !away ? this.sorted[at] : undefined;
     const to = ev.altKey || ev.ctrlKey || ev.metaKey ? null : step(ev.key, at, this.sorted.length, this.cols);
     // (Any other key ends a Shift run; a held Shift repeats its own keydown.)
     if ((to === null || !ev.shiftKey) && ev.key !== 'Shift') this.#run = null;
@@ -431,6 +434,8 @@ export class FilesController {
   /** Keep keyboard focus on an item as the list changes under it. Run in an
    *  effect: it follows `sorted` and `focus`. */
   keepFocus() {
+    // (The grid's columns change: cards move to other rows, as new elements.)
+    void this.cols;
     const i = this.focusIndex;
     if (i >= 0) this.#lastIndex = i;
     // The focused item went: focus it under its new name, or the one now in

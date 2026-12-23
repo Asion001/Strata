@@ -418,6 +418,43 @@ describe('keyboard', () => {
     stop();
   });
 
+  it("from the grid's blank space keys move but don't act on an item", async () => {
+    const { c, stop } = await ready();
+    const grid = document.createElement('div');
+    document.body.append(grid);
+    grid.addEventListener('keydown', c.onListKeys);
+    c.focus = 'b';
+    grid.dispatchEvent(key('Enter', { bubbles: true }));
+    grid.dispatchEvent(key('F2', { bubbles: true }));
+    expect(c.viewerIndex).toBe(-1);
+    grid.dispatchEvent(key('F10', { bubbles: true, shiftKey: true }));
+    expect(c.menu).toMatchObject({ kind: 'empty' });
+    c.menu = null;
+    grid.dispatchEvent(key('ArrowDown', { bubbles: true }));
+    expect(c.focus).toBe('c');
+    grid.remove();
+    stop();
+  });
+
+  it('puts focus back on its card when the grid changes columns', async () => {
+    const { c, stop } = await ready();
+    const card = document.createElement('div');
+    card.dataset.entry = 'b';
+    card.tabIndex = -1;
+    document.body.append(card);
+    c.focus = 'b';
+    c.listFocused = true;
+    const off = $effect.root(() => {
+      $effect(() => c.keepFocus());
+    });
+    (document.activeElement as HTMLElement | null)?.blur();
+    c.cols = 4;
+    await vi.waitFor(() => expect(document.activeElement).toBe(card));
+    off();
+    card.remove();
+    stop();
+  });
+
   it('Delete takes the selection, or with none the focused item', async () => {
     const { c, stop } = await ready();
     const row = document.createElement('div');
