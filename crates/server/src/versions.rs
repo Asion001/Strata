@@ -92,7 +92,7 @@ async fn file(st: &AppState, user_id: i64, path: &str) -> ApiResult<(Mount, Stri
 async fn row(st: &AppState, m: &Mount, node_id: Option<i64>, id: i64) -> ApiResult<Row> {
     let node_id = node_id.ok_or(ApiError::NotFound)?;
     sqlx::query_as(
-        "SELECT size, mtime, etag, chunks, chunk_sizes FROM file_versions
+        "SELECT size, mtime, coalesce(etag, substr(encode(content_hash, 'hex'), 1, 32)) AS etag, chunks, chunk_sizes FROM file_versions
          WHERE id = $1 AND volume_id = $2 AND node_id = $3",
     )
     .bind(id)
@@ -115,7 +115,7 @@ pub async fn list(
         return Ok(Json(json!({ "versions": [], "supported": false })));
     };
     let rows: Vec<ListRow> = sqlx::query_as(
-        "SELECT id, size, mtime, created_at, etag FROM file_versions
+        "SELECT id, size, mtime, created_at, coalesce(etag, substr(encode(content_hash, 'hex'), 1, 32)) FROM file_versions
          WHERE volume_id = $1 AND node_id = $2 ORDER BY created_at DESC, id DESC",
     )
     .bind(m.volume_id)
@@ -176,12 +176,14 @@ pub async fn restore(
     let (m, rel, node_id) = file(&st, u.id, &q.path).await?;
     vfs::ensure_writable(&st, &m).await?;
     let row = row(&st, &m, node_id, id).await?;
-    let expect = match headers.get(header::IF_MATCH) {
-        Some(v) => vfs::Expect::Etag {
-            etag: files::single_etag(v)?,
-            base: None,
+    // Only into this same file (not another one moved to its path since),
+    // and with If-Match only if it is still at that version.
+    let expect = vfs::Expect::Node {
+        id: node_id.ok_or(ApiError::NotFound)?,
+        etag: match headers.get(header::IF_MATCH) {
+            Some(v) => Some(files::single_etag(v)?),
+            None => None,
         },
-        None => vfs::Expect::Any,
     };
     // Refresh the blobs first: GC never takes a blob refreshed within its
     // grace period, so they stay until the file references them again.

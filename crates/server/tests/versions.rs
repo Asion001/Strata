@@ -370,3 +370,81 @@ async fn the_prune_job_thins_old_versions() {
     assert_eq!(versions::prune(&t.st).await.unwrap(), 2);
     assert_eq!(list(&t, "n.txt").await.len(), 3);
 }
+
+#[tokio::test]
+async fn a_restore_goes_only_into_the_same_file() {
+    let Some(t) = app().await else { return };
+    t.upload("a.txt", b"a").await;
+    t.upload("b.txt", b"b").await;
+    let (m, rel) = strata_server::mounts::resolve(&t.st, 1, "a.txt")
+        .await
+        .unwrap();
+    let ids: Vec<(String, i64)> =
+        sqlx::query_as("SELECT name, id FROM nodes WHERE NOT is_dir ORDER BY name")
+            .fetch_all(&t.st.db)
+            .await
+            .unwrap();
+    let (a, b) = (ids[0].1, ids[1].1);
+    let chunks: Vec<Vec<u8>> = sqlx::query_scalar("SELECT unnest(chunks) FROM nodes WHERE id = $1")
+        .bind(b)
+        .fetch_all(&t.st.db)
+        .await
+        .unwrap();
+    let hashes: Vec<strata_storage::Hash> = chunks
+        .iter()
+        .map(|c| strata_storage::Hash::from_slice(c).unwrap())
+        .collect();
+    let write = |id: i64, etag: Option<String>| {
+        let (st, m, rel, hashes) = (t.st.clone(), m.clone(), rel.clone(), hashes.clone());
+        async move {
+            strata_server::vfs::put_hashed_file_if(
+                &st,
+                &m,
+                &rel,
+                &hashes,
+                &[1],
+                None,
+                &strata_server::vfs::Expect::Node { id, etag },
+            )
+            .await
+        }
+    };
+    // Another file's id (as if it had been moved here): refused, unchanged.
+    let e = write(b, None).await.unwrap_err();
+    assert_eq!(e.status(), StatusCode::CONFLICT);
+    assert_eq!(t.download("a.txt").await, b"a");
+    // A stale ETag: 412.
+    let e = write(a, Some("\"x\"".into())).await.unwrap_err();
+    assert_eq!(e.status(), StatusCode::PRECONDITION_FAILED);
+    // The file itself: written.
+    write(a, None).await.unwrap();
+    assert_eq!(t.download("a.txt").await, b"b");
+    // A file that is gone: refused, and not made again.
+    t.ok(
+        "POST",
+        "/api/files/delete",
+        json!({"paths": ["a.txt"], "permanent": true}),
+    )
+    .await;
+    assert!(write(a, None).await.is_err());
+    assert!(!t.names("").await.contains(&"a.txt".to_string()));
+}
+
+#[tokio::test]
+async fn versions_without_a_stored_etag_get_one_from_their_content() {
+    let Some(t) = app().await else { return };
+    t.upload("e.txt", b"one").await;
+    t.upload_replacing("e.txt", b"two").await;
+    t.upload_replacing("e.txt", b"six").await;
+    let before: Vec<Value> = list(&t, "e.txt").await;
+    sqlx::query("UPDATE file_versions SET etag = NULL")
+        .execute(&t.st.db)
+        .await
+        .unwrap();
+    let after = list(&t, "e.txt").await;
+    assert_eq!(after[0]["etag"], before[0]["etag"]);
+    assert_ne!(
+        after[0]["etag"], after[1]["etag"],
+        "same size, different content"
+    );
+}

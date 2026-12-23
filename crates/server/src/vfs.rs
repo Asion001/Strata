@@ -1021,6 +1021,9 @@ pub enum Expect {
     Etag { etag: String, base: Option<Hash> },
     /// The file must not exist (`If-None-Match: *`).
     Absent,
+    /// Hashed only: the file must still be this one (`nodes.id`; not another
+    /// file moved or created at its path since), and at `etag` if given.
+    Node { id: i64, etag: Option<String> },
 }
 
 /// Check a precondition against the current state (call under the volume
@@ -1035,6 +1038,13 @@ pub fn check_expect(expect: &Expect, current: Option<&Node>) -> ApiResult<()> {
     match (expect, current) {
         (Expect::Any, _) | (Expect::Absent, None) => Ok(()),
         (Expect::Etag { etag, .. }, Some(n)) if *etag == etag_for(n) => Ok(()),
+        (Expect::Node { etag: None, .. }, Some(_)) => Ok(()),
+        (
+            Expect::Node {
+                etag: Some(etag), ..
+            },
+            Some(n),
+        ) if *etag == etag_for(n) => Ok(()),
         (_, cur) => Err(ApiError::PreconditionFailed(cur.map(etag_for))),
     }
 }
@@ -1309,12 +1319,27 @@ pub async fn put_hashed_file_if(
     // Saving over an existing file needs no parent folders: if the file is
     // still there, so is its folder. Only plain writes and creations make
     // missing parents, and never for a write that is going to be refused.
-    if !parent.is_empty() && !matches!(expect, Expect::Etag { .. }) {
+    if !parent.is_empty() && !matches!(expect, Expect::Etag { .. } | Expect::Node { .. }) {
         mkdir_in(st, m, parent).await?;
     }
     let lock = lock_volume(st, m.volume_id).await?;
     if *expect != Expect::Any {
         check_expect(expect, get_node(st, m.volume_id, rel).await?.as_ref())?;
+    }
+    if let Expect::Node { id, .. } = expect {
+        let now: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM nodes WHERE volume_id = $1 AND parent = $2 AND name = $3",
+        )
+        .bind(m.volume_id)
+        .bind(parent)
+        .bind(name)
+        .fetch_optional(&st.db)
+        .await?;
+        if now != Some(*id) {
+            return Err(conflict(
+                "another file is at this path now; reload and try again",
+            ));
+        }
     }
     // Again under the lock (GC or another writer may have run since).
     check_chunks_stored(st, m.volume_id, chunks, sizes).await?;
