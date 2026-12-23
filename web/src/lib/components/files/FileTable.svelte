@@ -13,9 +13,33 @@
   import MoreButton from './MoreButton.svelte';
   import type { SortKey } from './listing';
   import type { FilesController } from './files.svelte';
+  import { longPress } from './press';
 
   let { c }: { c: FilesController } = $props();
+  let list = $state<VirtualList<Entry>>();
+  let first = $state(0);
+  let last = $state(0);
+  let shown = $state(0);
+  let perScreen = $state(1);
+  $effect(() => {
+    c.pageRows = perScreen;
+  });
+  const rendered = $derived(c.order.slice(first, last));
+  $effect(() => {
+    c.cols = 1;
+    c.scrollTo = (i) => list?.scrollToIndex(i);
+    return () => (c.scrollTo = null);
+  });
+  const menuAt = (e: Entry | null, ev: MouseEvent) => c.onContextMenu(e, ev);
+  $effect.pre(() => {
+    void c.sorted;
+    void c.cols;
+    c.noteFocus();
+  });
+  $effect(() => c.keepFocus());
 </script>
+
+<svelte:document onpointerdown={c.onPointerDown} />
 
 {#snippet sortHead(key: SortKey, label: string, cls: string)}
   <div role="columnheader" class={cls} aria-sort={c.sort.key === key ? (c.sort.desc ? 'descending' : 'ascending') : 'none'}>
@@ -28,7 +52,9 @@
   </div>
 {/snippet}
 
-<div class="flex min-h-0 flex-1 flex-col" role="table" aria-label="Files" aria-rowcount={c.sorted.length + 1}>
+<!-- One tab stop: the focused row (arrows move, Space selects, Enter opens,
+     Shift+F10 or a right-click for its menu; see `?`). -->
+<div class="flex min-h-0 flex-1 flex-col" role="grid" aria-label="Files" aria-multiselectable="true" aria-rowcount={c.sorted.length + 1}>
   <div role="row" aria-rowindex={1} class="flex h-9 shrink-0 items-center gap-3 border-b border-border px-4 text-xs font-medium text-muted-foreground">
     <div role="columnheader" class="flex w-4 justify-center"><SelectAll {c} /></div>
     <div class="w-7" aria-hidden="true"></div>
@@ -38,18 +64,23 @@
     <SortMenu {c} class="sm:hidden" />
     <div class="w-8 max-sm:hidden" aria-hidden="true"></div>
   </div>
-  <div class="relative min-h-0 flex-1">
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <!-- (Focusable, as the grid is: a click on blank space keeps the keys here.) -->
+  <div class="relative min-h-0 flex-1 outline-none" tabindex="-1" onkeydown={c.onListKeys} oncontextmenu={(ev) => menuAt(null, ev)} onfocusin={() => (c.listFocused = true)} onfocusout={c.onListFocusOut}>
     {#if !c.loading && c.entries.length === 0}
       <p class="absolute inset-x-0 top-10 text-center text-muted-foreground">This folder is empty. Drop files here or press Upload.</p>
     {/if}
-    <VirtualList items={c.sorted} rowHeight={52}>
+    <VirtualList bind:this={list} bind:first bind:last bind:shown bind:perScreen items={c.sorted} key={(e) => e.name} rowHeight={52}>
       {#snippet row(e: Entry, i: number)}
         {@const on = c.selection.has(e.name)}
-        <!-- Mouse convenience; keyboard users have the checkbox and name button. -->
+        <!-- Keys are on the list (onListKeys); this is the mouse's way in. -->
         <!-- svelte-ignore a11y_click_events_have_key_events -->
-        <div role="row" tabindex="-1" aria-rowindex={i + 2} aria-selected={on}
-          class={cn('group flex h-[52px] cursor-default items-center gap-3 border-b border-border px-4 select-none hover:bg-accent/70', on && 'bg-primary/10 hover:bg-primary/15', e.offline && 'opacity-50')}
-          onclick={(ev) => c.activate(e, ev)}>
+        <div role="row" data-entry={e.name} tabindex={c.isTabStop(e.name, rendered, c.order[shown]) ? 0 : -1} aria-rowindex={i + 2} aria-selected={on}
+          class={cn('group flex h-[52px] cursor-default items-center gap-3 border-b border-border px-4 outline-none select-none [-webkit-touch-callout:none] hover:bg-accent/70 focus-visible:bg-accent/70 focus-visible:shadow-[inset_0_0_0_2px_var(--ring)]', on && 'bg-primary/10 hover:bg-primary/15 focus-visible:bg-primary/15', e.offline && 'opacity-50', c.menu?.kind === 'entry' && c.menu.e.name === e.name && 'bg-accent')}
+          onfocusin={() => (c.focus = e.name)}
+          onclick={(ev) => c.activate(e, ev)}
+          oncontextmenu={(ev) => menuAt(e, ev)}
+          use:longPress={(x, y) => c.openMenuAt(e, { x, y })}>
           <div role="cell" class="flex w-4 justify-center"><EntryCheck {c} {e} /></div>
           <div role="cell" class="grid size-7 place-items-center">
             {#if !e.is_dir && isImage(e.name)}
@@ -57,7 +88,7 @@
             {:else}<FileIcon entry={e} class="size-6" />{/if}
           </div>
           <div role="cell" class="flex min-w-0 flex-1 flex-col">
-            <button type="button" class="truncate rounded-sm text-left text-foreground hover:underline focus-visible:outline-2 focus-visible:outline-ring"
+            <button type="button" tabindex="-1" class="truncate rounded-sm text-left text-foreground hover:underline"
               onclick={(ev) => { ev.stopPropagation(); c.activate(e, ev); }}>{e.name}</button>
             <span class="truncate text-xs text-muted-foreground sm:hidden">
               {e.mount_id ? (e.offline ? 'Mount · offline' : 'Mount') : e.is_dir ? 'Folder' : bytes(e.size)} · {when(e.mtime)}

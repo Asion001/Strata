@@ -1031,6 +1031,30 @@ pub struct ListQuery {
     pub before: Option<i64>,
 }
 
+/// All of a user's items, newest first.
+pub async fn items(st: &AppState, user_id: i64) -> ApiResult<Vec<Item>> {
+    Ok(sqlx::query_as(
+        "SELECT id, name, original_path, is_dir, size, deleted_at, purge_after FROM trash
+         WHERE owner_id = $1 AND ready ORDER BY id DESC",
+    )
+    .bind(user_id)
+    .fetch_all(&st.db)
+    .await?)
+}
+
+/// One of a user's items.
+pub async fn item(st: &AppState, user_id: i64, id: i64) -> ApiResult<Item> {
+    sqlx::query_as(
+        "SELECT id, name, original_path, is_dir, size, deleted_at, purge_after FROM trash
+         WHERE owner_id = $1 AND id = $2 AND ready",
+    )
+    .bind(user_id)
+    .bind(id)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or(ApiError::NotFound)
+}
+
 /// `GET /api/trash`: newest first, in pages.
 pub async fn list(
     State(st): State<AppState>,
@@ -1084,15 +1108,22 @@ pub async fn empty(
     State(st): State<AppState>,
     AuthUser(u): AuthUser,
 ) -> ApiResult<Json<serde_json::Value>> {
+    let (purged, failed) = empty_all(&st, u.id).await?;
+    // Some may fail (storage offline): they stay, and the answer says so.
+    Ok(Json(json!({ "purged": purged, "failed": failed })))
+}
+
+/// Purge all of a user's items: how many went, and how many failed.
+pub async fn empty_all(st: &AppState, user_id: i64) -> ApiResult<(usize, usize)> {
     let ids: Vec<i64> =
         sqlx::query_scalar("SELECT id FROM trash WHERE owner_id = $1 AND ready ORDER BY id")
-            .bind(u.id)
+            .bind(user_id)
             .fetch_all(&st.db)
             .await?;
     let mut purged = 0;
     let mut failed = 0;
     for id in ids {
-        match purge(&st, id).await {
+        match purge(st, id).await {
             Ok(()) => purged += 1,
             Err(ApiError::NotFound) => {}
             Err(e) => {
@@ -1101,8 +1132,7 @@ pub async fn empty(
             }
         }
     }
-    // Some may fail (storage offline): they stay, and the answer says so.
-    Ok(Json(json!({ "purged": purged, "failed": failed })))
+    Ok((purged, failed))
 }
 
 #[cfg(test)]
