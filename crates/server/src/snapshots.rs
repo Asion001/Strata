@@ -205,7 +205,11 @@ pub async fn list(
     let Some(mut all) = all else {
         return Ok(None);
     };
-    all.sort_by(|a, b| b.taken.cmp(&a.taken).then_with(|| b.id.cmp(&a.id)));
+    // (S3 lists a key's versions newest first already, which dates of
+    // whole seconds can't always tell.)
+    if source != Source::S3 {
+        all.sort_by(|a, b| b.taken.cmp(&a.taken).then_with(|| b.id.cmp(&a.id)));
+    }
     let mut seen = std::collections::HashSet::new();
     seen.insert((current.size, current.mtime.timestamp()));
     let mut tags = std::collections::HashSet::new();
@@ -463,8 +467,9 @@ async fn s3_versions(st: &AppState, m: &Mount, rel: &str) -> ApiResult<Option<Ve
     let mut out = Vec::new();
     let mut versioned = false;
     let (mut seen, mut others) = (0, 0);
-    // When the next newer version of the key (a delete included) was
-    // written: the listing gives a key's versions newest first.
+    // When the next newer version of the key was written: the listing
+    // gives a key's versions newest first. (Delete markers aren't listed,
+    // so a version deleted and written again dates from the new one.)
     let mut newer: Option<DateTime<Utc>> = None;
     while let Some(e) = l.next().await {
         let e = e?;
@@ -542,8 +547,17 @@ async fn s3_version(
         Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Err(ApiError::NotFound),
         Err(e) => return Err(e.into()),
     };
-    // (Not the object now: on a bucket without versioning, `null` is it.)
-    if md.is_deleted() || md.is_dir() || md.is_current() == Some(true) {
+    if md.is_deleted() || md.is_dir() {
+        return Err(ApiError::NotFound);
+    }
+    // Not the object now (a stat by version doesn't say whether it is; on a
+    // bucket without versioning, `null` is it).
+    let now = match op.stat(&key).await {
+        Ok(now) => now.version().unwrap_or("null").to_string(),
+        Err(e) if e.kind() == opendal::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    if now == version {
         return Err(ApiError::NotFound);
     }
     Ok(object_version(&key, version, &md))

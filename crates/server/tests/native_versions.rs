@@ -142,8 +142,6 @@ async fn snapshot_folders_list_serve_and_restore() {
     assert_eq!(list[0]["source"], "snapshot");
     assert_eq!(list[0]["label"], "day-2");
     assert_eq!(list[0]["size"], 13);
-    // Taken no earlier than its folder's date (or creation time, if later).
-    assert!(date(&list[0]["created_at"]).timestamp() >= 10_200, "{v}");
     assert_eq!(list[1]["mtime"], "1970-01-01T00:16:40Z");
 
     // Served like the file's own content: whole or a range.
@@ -268,7 +266,9 @@ async fn snapper_and_zfs_layouts_and_mounts_of_a_subfolder() {
         b"earlier",
         3000,
     );
-    set_mtime(&dir.join(".zfs/snapshot/auto-hourly"), 1_000_000);
+    // A snapshot's date is the later of its folder's creation time and
+    // date (here its date, set ahead of now).
+    set_mtime(&dir.join(".zfs/snapshot/auto-hourly"), 4_000_000_000);
 
     let zfs = |n: &str| sid(&dir.join(".zfs/snapshot"), n);
     let snapper = |n: &str| sid(&dir.join(".snapshots"), n);
@@ -281,6 +281,8 @@ async fn snapper_and_zfs_layouts_and_mounts_of_a_subfolder() {
     // snapper's own date for when it was taken.
     let twelve = list.iter().find(|v| v["label"] == "12").unwrap();
     assert_eq!(twelve["created_at"], "2026-11-30T22:15:00Z");
+    let hourly = list.iter().find(|v| v["label"] == "auto-hourly").unwrap();
+    assert_eq!(date(&hourly["created_at"]).timestamp(), 4_000_000_000);
     assert_eq!(
         bytes_of(&t, "V/p.jpg", &snapper("12"), None).await.1,
         b"then"
@@ -445,6 +447,11 @@ async fn s3_object_versions() {
         assert!(date(&v["created_at"]) >= date(&v["mtime"]), "{v}");
     }
     // Not a version of this key, nor one at all.
+    // On a bucket without versioning, `null` is the object itself.
+    assert_eq!(
+        bytes_of(&t, "plain/f.txt", "s3:null", None).await.0,
+        StatusCode::NOT_FOUND
+    );
     for id in [
         "s3:null",
         "s3:no such version",

@@ -109,7 +109,8 @@
         const sure = (title: string, body: string) => confirmDialog({ title, body, confirm: 'Restore anyway', danger: true });
         if (now !== seen && !(await sure('The file changed', 'It changed since this list loaded. Restoring replaces what it holds now.'))) return;
         const hash = await hashNow(now);
-        if (hash === 'moved') throw new ApiError(412, 'the file keeps changing; look at it and try again');
+        const moving = new ApiError(412, 'the file keeps changing; look at it and try again');
+        if (hash === 'moved') throw moving;
         if (hash !== 'big') {
           await api('POST', url, undefined, { headers: { 'if-match': now, 'x-strata-base-hash': hash } });
         } else {
@@ -119,6 +120,9 @@
             await api('POST', url, undefined, { headers: { 'if-match': now } });
           } catch (e) {
             if (!(e instanceof ApiError && e.status === 412)) throw e;
+            // Refused by version: changed again, or this storage can't tell.
+            if (!(await load())) throw e;
+            if (current !== now) throw moving;
             if (!(await sure('Restore without checking?', 'This storage can’t tell whether the file changes meanwhile, and it is too big to compare. Restoring replaces what it holds now.'))) return;
             await api('POST', url);
           }

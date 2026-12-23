@@ -261,6 +261,29 @@ it("restores a big file by version where the storage can tell", async () => {
   expect(hashes).toEqual([undefined, undefined]);
 });
 
+it("doesn't restore a big file unchecked once it changed again", async () => {
+  await show();
+  stale = true;
+  content = new Uint8Array(5 * 1024 * 1024 + 1);
+  const { api } = await import("$lib/api");
+  // The retry by version is refused because it changed meanwhile.
+  const real = vi.mocked(api).getMockImplementation()!;
+  let posts = 0;
+  vi.mocked(api).mockImplementation(async (method, url, body, meta) => {
+    if (method === "POST" && ++posts === 2) etagNow = '"edited"';
+    return real(method, url, body, meta);
+  });
+  btn(items()[1], "Restore this version").click();
+  await vi.waitFor(() =>
+    expect(toasts.list.at(-1)?.text).toBe(
+      "the file keeps changing; look at it and try again",
+    ),
+  );
+  expect(matches).toEqual(['"now"', '"now"']);
+  expect(vi.mocked(confirmDialog)).toHaveBeenCalledTimes(1);
+  vi.mocked(api).mockImplementation(real);
+});
+
 it("doesn't restore when the file keeps changing or can't be read", async () => {
   await show();
   stale = true;
