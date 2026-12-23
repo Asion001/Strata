@@ -1039,3 +1039,53 @@ async fn a_delete_if_empty_keeps_a_folder_that_has_something_in_it() {
     .await;
     assert!(!disk.join("d").exists());
 }
+
+/// The routes answer first for the root, mount points and destinations
+/// that exist, so vfs never sees those from them. It still refuses them
+/// itself, for any other caller, and changes nothing.
+#[tokio::test]
+async fn vfs_itself_refuses_what_the_routes_catch_first() {
+    use strata_server::{error::ApiError, vfs};
+    let Some(t) = app().await else { return };
+    let c = t
+        .ok(
+            "POST",
+            "/api/connections",
+            json!({"name": "Disk", "config": {"kind": "local", "path": "disk"}}),
+        )
+        .await;
+    std::fs::create_dir_all(t.dir.path().join("local/disk")).unwrap();
+    t.ok("POST", "/api/files/mkdir", json!({"path": "box"}))
+        .await;
+    t.ok(
+        "POST",
+        "/api/mounts",
+        json!({"path": "box/Disk", "connection_id": c["id"], "mode": "raw"}),
+    )
+    .await;
+    t.upload("a.txt", b"a").await;
+    t.upload("b.txt", b"b").await;
+    let st = &t.st;
+    let is_bad = |r: Result<(), ApiError>| matches!(r, Err(ApiError::BadRequest(_)));
+    let is_conflict = |r: Result<(), ApiError>| matches!(r, Err(ApiError::Conflict(_)));
+
+    // A delete only if empty: never the root or a mount point, and never a
+    // folder with a mount point inside.
+    assert!(is_bad(vfs::delete_empty_dir(st, 1, "").await));
+    assert!(is_bad(vfs::delete_empty_dir(st, 1, "box/Disk").await));
+    assert!(is_conflict(vfs::delete_empty_dir(st, 1, "box").await));
+    // Moves and copies: not the root, not onto itself, a mount point or
+    // something that is there.
+    assert!(is_bad(vfs::move_path(st, 1, "", "x").await));
+    assert!(is_bad(vfs::move_path(st, 1, "a.txt", "a.txt").await));
+    assert!(is_conflict(
+        vfs::move_path(st, 1, "a.txt", "box/Disk").await
+    ));
+    assert!(is_conflict(vfs::move_path(st, 1, "a.txt", "b.txt").await));
+    assert!(is_conflict(vfs::copy_path(st, 1, "a.txt", "b.txt").await));
+
+    assert_eq!(t.download("a.txt").await, b"a");
+    assert_eq!(t.download("b.txt").await, b"b");
+    assert!(t.names("").await.contains(&"box".to_string()));
+    assert_eq!(t.names("box").await, vec!["Disk".to_string()]);
+}
