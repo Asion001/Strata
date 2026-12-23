@@ -266,12 +266,11 @@ pub async fn stat(st: &AppState, m: &Mount, rel: &str) -> ApiResult<Node> {
             match op.stat(&dir).await {
                 // Or, on S3, there only through what is in it (put there
                 // by other programs).
-                Err(e)
-                    if e.kind() == ErrorKind::NotFound
-                        && m.connection_kind == "s3"
-                        && op.lister_with(&dir).limit(1).await?.next().await.is_some() =>
-                {
-                    opendal::MetadataBuilder::dir().build()
+                Err(e) if e.kind() == ErrorKind::NotFound && m.connection_kind == "s3" => {
+                    match op.lister_with(&dir).limit(1).await?.next().await {
+                        Some(inside) => inside.map(|_| opendal::MetadataBuilder::dir().build())?,
+                        None => return Err(e.into()),
+                    }
                 }
                 r => r?,
             }
@@ -1586,18 +1585,20 @@ pub async fn write_stream_if(
         // until the atomic close: a refused save writes nothing at all (no
         // temp files on backends that can't abort, no parent folders).
         // Plain writes (uploads, copies) lock only around the final close.
-        // So is a write into a folder that must be there: opening the file
-        // would make it again.
+        // So is a write into a local folder that must be there: opening the
+        // file would make it again.
         //
-        // Except on remote storage, which is slow: no lock for that long.
-        // Nothing shows there before the close, and what was sent is dropped
-        // if it fails the checks then. (A save with its base content is
-        // small. A folder deleted while bytes go to FTP is made again.)
-        let late = m.connection_kind != "local" && !matches!(expect, Expect::Etag { .. });
+        // Except on S3, which is slow: no lock for that long. Nothing shows
+        // there before the close, and what was sent is dropped if it fails
+        // the checks then. (A save with its base content is small.) FTP is
+        // slow too, but can't drop what was sent: a new file there takes the
+        // lock before, and one replaced checks nothing, as ever.
+        let late = m.connection_kind == "s3" && !matches!(expect, Expect::Etag { .. });
+        let must_stay = !how.make_parent && m.connection_kind == "local";
         if late {
             check_expect(expect, current_file(st, m, rel).await?.as_ref())?;
         }
-        let early = if !late && (*expect != Expect::Any || !how.make_parent) {
+        let early = if !late && (*expect != Expect::Any || must_stay) {
             // Metadata checks run before the lock; the (up to 5 MB) content
             // comparison against the base runs once, under the lock.
             let verified = verify_raw_base(st, m, rel, expect).await?;
