@@ -116,7 +116,7 @@ describe('Viewer', () => {
     expect(p.index).toBe(0);
   });
 
-  it('preloads only the neighbours, and lets go of the rest', () => {
+  it('preloads the neighbours once the current image is in, and lets go of the rest', () => {
     const made: HTMLImageElement[] = [];
     const Real = globalThis.Image;
     globalThis.Image = class extends Real {
@@ -126,14 +126,27 @@ describe('Viewer', () => {
       }
     } as typeof Image;
     try {
-      open([img('a.jpg'), img('b.jpg'), img('c.jpg'), img('d.jpg')], 1);
+      open([img('a.jpg'), img('b.jpg'), img('c.jpg'), img('d.jpg'), img('e.jpg')], 1);
       const live = () => made.filter((i) => i.hasAttribute('src')).map((i) => i.getAttribute('src')).sort();
-      expect(live()).toEqual(['/full/a.jpg', '/full/c.jpg']);
+      const loaded = () => {
+        target.querySelector('[data-testid="viewer-image"]')!.dispatchEvent(new Event('load'));
+        flushSync();
+      };
+      // Nothing ahead until the image on show has loaded.
+      expect(live()).toEqual(['/full/b.jpg']);
+      loaded();
+      expect(live()).toEqual(['/full/a.jpg', '/full/b.jpg', '/full/c.jpg', '/full/d.jpg']);
       press('ArrowRight');
-      expect(live()).toEqual(['/full/b.jpg', '/full/d.jpg']);
+      expect(live()).toEqual(['/full/c.jpg']);
+      loaded();
+      expect(live()).toEqual(['/full/b.jpg', '/full/c.jpg', '/full/d.jpg', '/full/e.jpg']);
       unmount(comp!);
       comp = null;
       expect(live()).toEqual([]);
+      // Opened on something that isn't an image: nothing to wait for.
+      made.length = 0;
+      open([img('a.jpg'), { ...img('notes.zip'), thumb: undefined }, img('c.jpg')], 1);
+      expect(live()).toEqual(['/full/a.jpg', '/full/c.jpg']);
     } finally {
       globalThis.Image = Real;
     }
@@ -193,6 +206,17 @@ describe('Viewer', () => {
     for (const b of target.querySelectorAll('button')) {
       expect(b.getAttribute('aria-label') || b.textContent?.trim(), b.outerHTML).toBeTruthy();
     }
+  });
+
+  it('big photos show their large preview, and RAW files open through theirs', () => {
+    open([{ ...img('big.jpg'), size: 12_000_000, poster: '/m/big.jpg' }, { ...img('IMG_1.CR3'), size: 40_000_000, poster: '/m/IMG_1.CR3' }]);
+    const shown = () => target.querySelector('[data-testid="viewer-image"]')?.getAttribute('src');
+    expect(shown()).toBe('/m/big.jpg');
+    expect(target.querySelector('[data-testid="viewer-original"]')).toBeNull();
+    expect(target.textContent).not.toContain("can't be shown in full");
+    press('ArrowRight');
+    expect(shown()).toBe('/m/IMG_1.CR3');
+    expect(target.textContent).toContain("can't be shown in full");
   });
 
   it('a format the browser cannot show gets its thumbnail, or a download link', () => {
