@@ -418,6 +418,18 @@ async fn dates_on_raw_storage() {
     assert_eq!(p.go("DELETE", "r/f", &h).await, 412);
     assert_eq!(p.put("r/f", b"new", &[("if-match", "*")]).await.0, 204);
 
+    // "If it is there", checked where it counts.
+    for path in ["r/gone", "h/gone"] {
+        let (m, rel) = strata_server::mounts::resolve(&t.st, 1, path)
+            .await
+            .unwrap();
+        let data: vfs::ByteStream = Box::pin(futures::stream::iter([Ok(Bytes::from_static(b"x"))]));
+        let (how, there) = (vfs::How::dated(None), vfs::Expect::Present);
+        let r = vfs::write_stream_if(&t.st, &m, &rel, data, how, &there).await;
+        assert!(matches!(r, Err(ApiError::PreconditionFailed(_))));
+        assert_eq!(p.go("PROPFIND", path, &[]).await, 404);
+    }
+
     // The folder must be there, checked where it counts.
     for path in ["r/no/f", "h/no/f"] {
         let (m, rel) = strata_server::mounts::resolve(&t.st, 1, path)
@@ -473,6 +485,20 @@ async fn moves_it_refuses() {
     p.put("r/x", b"x", &[]).await;
     assert_eq!(p.to("MOVE", "r", "h/disk", "F").await, 201);
     assert_eq!(t.download("h/disk/x").await, b"x");
+    // So does a hashed one: its files are only in the database.
+    mount(&t, "blobs", "b", "hashed").await;
+    p.go("MKCOL", "b/dir", &[]).await;
+    p.put("b/y", b"y", &[]).await;
+    let to = format!("{F}c");
+    let h = [("destination", to.as_str())];
+    let (s, _, h) = p.req("MOVE", &format!("{F}b"), &h, "").await;
+    assert_eq!(s, StatusCode::CREATED);
+    let one = p.propfind("/c", "0").await;
+    assert_eq!(one[0].get(OC, "id"), h["oc-fileid"].to_str().unwrap());
+    assert_eq!(t.names("c").await, ["dir", "y"]);
+    let (m, _) = strata_server::mounts::resolve(&t.st, 1, "c").await.unwrap();
+    vfs::scan_dir(&t.st, &m, "").await.unwrap();
+    assert_eq!(t.names("c").await, ["dir", "y"]);
     // The folder it is in now can't be deleted under it.
     assert_ne!(p.go("DELETE", "h", &[]).await, 204);
     assert_eq!(t.download("h/disk/x").await, b"x");

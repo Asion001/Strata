@@ -357,15 +357,15 @@ pub struct Saved {
 }
 
 /// Make an arrival the file at `to` (or, by `mode`, beside it). With
-/// `replacing`, only over the version with that ETag (as from
-/// `vfs::etag_for`; `mode` is then `Replace`). To be run `detached`.
+/// `replacing`, only over the file it expects (`mode` is then `Replace`). To
+/// be run `detached`.
 pub async fn save(
     st: &AppState,
     uid: i64,
     to: &str,
     mode: OnConflict,
     new: Arrival,
-    replacing: Option<String>,
+    replacing: Option<vfs::Expect>,
 ) -> ApiResult<Saved> {
     let saved = std::sync::Mutex::new(None);
     let path = conflicts::write_at(st, uid, to, false, mode, Source::Upload, |at, in_place| {
@@ -376,7 +376,7 @@ pub async fn save(
             // written meanwhile outside these claims is never overwritten,
             // even under "replace" (that would skip the trash).
             let expect = match replacing {
-                Some(etag) => vfs::Expect::Version(etag.clone()),
+                Some(e) => e.clone(),
                 None if in_place => vfs::Expect::Any,
                 None => vfs::Expect::Absent,
             };

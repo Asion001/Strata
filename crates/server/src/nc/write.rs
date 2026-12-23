@@ -25,7 +25,7 @@ use crate::error::{ApiError, ApiResult, bad, conflict, io_error};
 use crate::mounts::{self, Mount};
 use crate::state::AppState;
 use crate::uploads::{self, Arrival, Content};
-use crate::vfs;
+use crate::vfs::{self, Expect};
 
 /// `PUT`: a whole file, new or over the one that is there.
 pub async fn put(
@@ -68,9 +68,10 @@ pub async fn put(
         how: vfs::How { mtime, make_parent },
     };
     let (mode, replacing) = match when {
-        Precondition::None | Precondition::There => (OnConflict::Replace, None),
+        Precondition::None => (OnConflict::Replace, None),
+        Precondition::There => (OnConflict::Replace, Some(Expect::Present)),
         Precondition::New => (OnConflict::Fail, None),
-        Precondition::Version(v) => (OnConflict::Replace, Some(vfs::etag_of(&v))),
+        Precondition::Version(v) => (OnConflict::Replace, Some(Expect::Version(vfs::etag_of(&v)))),
     };
     let (user, to, state) = (u.id, path.to_string(), st.clone());
     // (To the end, even if the app goes away; what was staged goes after.)

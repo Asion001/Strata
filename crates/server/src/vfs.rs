@@ -420,6 +420,11 @@ async fn scan_dir_inner(
     rel: &str,
     only_if_stale: bool,
 ) -> ApiResult<Vec<String>> {
+    // (Its tree is only in the database: the storage holds blobs, and by it
+    // every file would seem to be gone.)
+    if m.is_hashed() {
+        return Ok(Vec::new());
+    }
     // DB clock, the same one that stamps raw_scans.
     let asked_at: DateTime<Utc> = sqlx::query_scalar("SELECT now()").fetch_one(&st.db).await?;
     // Hold the volume lock from listing to reconciling, so no write or delete
@@ -1076,6 +1081,8 @@ pub enum Expect {
     /// The file must exist with this ETag, which is all the client knows
     /// (the phone apps). Never one that can miss a change (`is_coarse`).
     Version(String),
+    /// The file must exist, in whatever version (`If-Match: *`).
+    Present,
     /// The file must not exist (`If-None-Match: *`).
     Absent,
 }
@@ -1109,7 +1116,7 @@ pub fn check_expect(expect: &Expect, current: Option<&Node>) -> ApiResult<()> {
         return Err(conflict("a folder with that name already exists"));
     }
     match (expect, current) {
-        (Expect::Any, _) | (Expect::Absent, None) => Ok(()),
+        (Expect::Any, _) | (Expect::Absent, None) | (Expect::Present, Some(_)) => Ok(()),
         (Expect::Etag { etag, .. }, Some(n)) if *etag == etag_for(n) => Ok(()),
         (Expect::Version(etag), Some(n)) if *etag == etag_for(n) && !is_coarse(n) => Ok(()),
         (_, cur) => Err(ApiError::PreconditionFailed(cur.map(etag_for))),
@@ -1191,7 +1198,7 @@ async fn recheck_raw_base(
 ) -> ApiResult<()> {
     let now = current_file(st, m, rel).await?;
     check_expect(expect, now.as_ref())?;
-    if *expect == Expect::Any {
+    if matches!(expect, Expect::Any | Expect::Present) {
         return Ok(()); // over whatever is there
     }
     if let (Some(a), Some(b)) = (verified, &now) {
@@ -1391,7 +1398,10 @@ pub async fn put_hashed_file_if(
     // missing parents, and never for a write that is going to be refused.
     if how.make_parent
         && !parent.is_empty()
-        && !matches!(expect, Expect::Etag { .. } | Expect::Version(_))
+        && !matches!(
+            expect,
+            Expect::Etag { .. } | Expect::Version(_) | Expect::Present
+        )
     {
         mkdir_in(st, m, parent).await?;
     }
@@ -1563,10 +1573,11 @@ pub async fn write_stream_if(
         // until the atomic close: a refused save writes nothing at all (no
         // temp files on backends that can't abort, no parent folders).
         // Plain writes (uploads, copies) lock only around the final close.
-        // So is a write into a local folder that must be there: opening the
-        // file would make it again.
-        let local = m.connection_kind == "local";
-        let early = if *expect != Expect::Any || (!how.make_parent && local) {
+        // So is a write into a folder that must be there: opening the file
+        // would make it again.
+        // (S3 has no folders to make, and is slow: no lock for that long.)
+        let makes = m.connection_kind != "s3";
+        let early = if *expect != Expect::Any || (!how.make_parent && makes) {
             // Metadata checks run before the lock; the (up to 5 MB) content
             // comparison against the base runs once, under the lock.
             let verified = verify_raw_base(st, m, rel, expect).await?;
@@ -1614,7 +1625,7 @@ pub async fn write_stream_if(
         // Again under the lock: a file may have appeared above since, or the
         // folder gone.
         let mut place = check_no_file_above(m, &op, rel).await;
-        if place.is_ok() && !how.make_parent && !local {
+        if place.is_ok() && !how.make_parent && !makes {
             place = parent_in(st, m, rel).await;
         }
         if let Err(e) = place {

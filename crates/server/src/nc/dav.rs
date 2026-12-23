@@ -239,8 +239,7 @@ async fn propfind(
         },
         id: match (mount_point, path.is_empty()) {
             (true, true) => ROOT_IDS + u.id,
-            (true, false) => MOUNT_IDS + m.id,
-            (false, _) => id_of(st, &m, &rel).await?,
+            _ => id_of(st, &m, &rel).await?,
         },
         mounted: mount_point && !path.is_empty(),
         writable: writable.contains(&m.connection_id),
@@ -324,6 +323,9 @@ impl Answer {
 /// The id of a file or folder that is there. (One put there outside Strata
 /// is found by looking at its folder, which tells everyone else of it too.)
 pub(super) async fn id_of(st: &AppState, m: &Mount, rel: &str) -> ApiResult<i64> {
+    if rel.is_empty() {
+        return Ok(MOUNT_IDS + m.id);
+    }
     if let Some(id) = vfs::node_id(st, m.volume_id, rel).await? {
         return Ok(id);
     }
