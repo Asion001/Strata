@@ -376,6 +376,13 @@ describe('keyboard', () => {
     c.keepFocus();
     // (b goes: focus moves to what is now in its place, and onto it on screen.)
     c.listFocused = true;
+    const rowB = document.createElement('div');
+    rowB.dataset.entry = 'b';
+    rowB.tabIndex = -1;
+    document.body.append(rowB);
+    rowB.focus();
+    c.noteFocus();
+    rowB.remove();
     c.entries = c.entries.filter((e) => e.name !== 'b');
     c.keepFocus();
     expect(c.focus).toBe('c');
@@ -447,9 +454,28 @@ describe('keyboard', () => {
     const off = $effect.root(() => {
       $effect(() => c.keepFocus());
     });
-    (document.activeElement as HTMLElement | null)?.blur();
+    card.focus();
+    c.noteFocus();
+    card.blur();
     c.cols = 4;
     await vi.waitFor(() => expect(document.activeElement).toBe(card));
+    // (Scrolled out of view before the change: focus isn't pulled back.)
+    card.blur();
+    c.noteFocus();
+    c.cols = 3;
+    await new Promise((r) => setTimeout(r, 20));
+    expect(document.activeElement).not.toBe(card);
+    // (Moved out of the rendered rows: scrolled to, then focused.)
+    const scrolled = vi.fn();
+    c.scrollTo = scrolled;
+    card.dataset.entry = 'x';
+    const hidden = card;
+    hidden.focus();
+    c.noteFocus();
+    hidden.blur();
+    c.cols = 2;
+    await vi.waitFor(() => expect(scrolled).toHaveBeenCalledWith(1));
+    c.scrollTo = null;
     off();
     card.remove();
     stop();

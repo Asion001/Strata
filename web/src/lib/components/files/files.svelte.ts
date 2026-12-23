@@ -432,6 +432,15 @@ export class FilesController {
       if (from.isConnected) this.listFocused = false;
     });
   };
+  #hadRow = false;
+  /** Note, before the list changes on screen, whether a row has focus: only
+   *  then is focus put back (a row scrolled out of view loses focus too, and
+   *  a refresh then mustn't scroll back to it). Run in a pre-effect on
+   *  `sorted` and `cols`. */
+  noteFocus() {
+    const a = document.activeElement as HTMLElement | null;
+    this.#hadRow = !!a?.closest?.('[data-entry]');
+  }
   /** Keep keyboard focus on an item as the list changes under it. Run in an
    *  effect: it follows `sorted` and `focus`. */
   keepFocus() {
@@ -448,10 +457,14 @@ export class FilesController {
       this.#run = null;
     }
     const name = this.focus;
-    if (name === null || !this.listFocused) return;
+    if (name === null || !this.listFocused || !this.#hadRow) return;
     void tick().then(() => {
       const a = document.activeElement;
-      if (this.focus === name && (a === null || a === document.body)) entryEl(name)?.focus({ preventScroll: true });
+      if (this.focus !== name || (a !== null && a !== document.body)) return;
+      // (Moved out of the rendered rows: scroll to it first.)
+      const el = entryEl(name);
+      if (el) el.focus({ preventScroll: true });
+      else if (this.focusIndex >= 0) this.focusAt(this.focusIndex);
     });
   }
 

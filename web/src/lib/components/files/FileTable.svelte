@@ -27,6 +27,11 @@
     return () => (c.scrollTo = null);
   });
   const menuAt = (e: Entry | null, ev: MouseEvent) => c.onContextMenu(e, ev);
+  $effect.pre(() => {
+    void c.sorted;
+    void c.cols;
+    c.noteFocus();
+  });
   $effect(() => c.keepFocus());
 </script>
 

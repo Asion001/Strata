@@ -3,8 +3,9 @@
 
 const HOLD = 500;
 const SLOP = 10;
-// (How long after the finger lifts its click may still come.)
-const AFTER = 400;
+// (How long after the finger lifts its click may still come: it comes at
+// once, so a later tap is the user's own.)
+const AFTER = 100;
 
 /** Svelte action: `cb` at the press point after holding still `HOLD` ms. The
  *  click that ends the press is swallowed. */
