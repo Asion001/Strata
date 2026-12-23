@@ -862,12 +862,23 @@ async fn check_no_file_above(m: &Mount, op: &opendal::Operator, rel: &str) -> Ap
 }
 
 pub async fn mkdir_in(st: &AppState, m: &Mount, rel: &str) -> ApiResult<()> {
+    mkdir_if(st, m, rel, true).await.map(drop)
+}
+
+/// `mkdir_in`, saying which folders this call made (nearest the root
+/// first): not those that were there, or that another writer made first.
+pub async fn mkdir_made(st: &AppState, m: &Mount, rel: &str) -> ApiResult<Vec<String>> {
     mkdir_if(st, m, rel, true).await
 }
 
 /// `mkdir_in`; without `make_parent`, the folder it goes in must be there
 /// (409, checked under the volume lock).
-pub async fn mkdir_if(st: &AppState, m: &Mount, rel: &str, make_parent: bool) -> ApiResult<()> {
+pub async fn mkdir_if(
+    st: &AppState,
+    m: &Mount,
+    rel: &str,
+    make_parent: bool,
+) -> ApiResult<Vec<String>> {
     // Offline storage refuses even walking (read-only storage may be walked,
     // see below).
     st.ensure_online(m.connection_id)?;
@@ -919,12 +930,11 @@ pub async fn mkdir_if(st: &AppState, m: &Mount, rel: &str, make_parent: bool) ->
     .bind(&names)
     .fetch_all(&st.db)
     .await?;
-    let changes = created
-        .iter()
-        .map(|(p, n)| Change::create(&paths::join(p, n), true))
-        .collect();
+    let made: Vec<String> = created.iter().map(|(p, n)| paths::join(p, n)).collect();
+    let changes = made.iter().map(|p| Change::create(p, true)).collect();
     journal::record_volume(st, m.volume_id, changes).await?;
-    lock.release().await
+    lock.release().await?;
+    Ok(made)
 }
 
 // ---------------------------------------------------------------- reading

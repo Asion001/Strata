@@ -521,13 +521,10 @@ pub async fn restore(st: &AppState, user_id: i64, id: i64) -> ApiResult<String> 
             .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
         None => false,
     };
-    // Folders a restore makes on the way: removed again (while empty) if it
-    // then fails, a racing purge for one.
-    let made = if missing {
-        Vec::new()
-    } else {
-        missing_folders(st, &m, parent).await
-    };
+    // Folders this restore makes on the way: removed again (while empty) if
+    // it then fails, a racing purge for one. (Only those it made: a folder
+    // another writer made meanwhile stays.)
+    let mut made: Vec<String> = Vec::new();
     let restored = async {
         let mut tries = 0;
         let lock = loop {
@@ -535,7 +532,7 @@ pub async fn restore(st: &AppState, user_id: i64, id: i64) -> ApiResult<String> 
                 break vfs::lock_volume(st, m.volume_id).await?;
             }
             if !parent.is_empty() {
-                vfs::mkdir_in(st, &m, parent).await?;
+                made.extend(vfs::mkdir_made(st, &m, parent).await?);
             }
             let lock = vfs::lock_volume(st, m.volume_id).await?;
             if parent.is_empty() || vfs::stat(st, &m, parent).await.is_ok_and(|n| n.is_dir) {
@@ -671,19 +668,6 @@ pub async fn restore(st: &AppState, user_id: i64, id: i64) -> ApiResult<String> 
         }
     }
     restored
-}
-
-/// The folders on the way to `rel` (itself included) that aren't there,
-/// nearest the root first.
-async fn missing_folders(st: &AppState, m: &Mount, rel: &str) -> Vec<String> {
-    let mut missing = Vec::new();
-    let mut at = rel.to_string();
-    while !at.is_empty() && vfs::stat(st, m, &at).await.is_err() {
-        missing.push(at.clone());
-        at = paths::split(&at).map_or(String::new(), |(p, _)| p.to_string());
-    }
-    missing.reverse();
-    missing
 }
 
 /// After a raw item was moved back: cache it, point its share links back

@@ -1496,3 +1496,21 @@ async fn keep_going_reports_each_path_of_a_batch_delete() {
     assert_eq!(status, 404);
     assert_eq!(t.download("B/d.txt").await, b"d");
 }
+
+/// A restore removes, when it fails, only the folders it made itself: so
+/// `mkdir_made` names those, never one that was there or another writer made.
+#[tokio::test]
+async fn mkdir_made_names_only_the_folders_it_made() {
+    let Some(t) = app().await else { return };
+    let mounts = strata_server::mounts::user_mounts(&t.st, 1).await.unwrap();
+    let m = &mounts[0];
+    t.ok("POST", "/api/files/mkdir", json!({"path": "A"})).await;
+    let made = strata_server::vfs::mkdir_made(&t.st, m, "A/B/C")
+        .await
+        .unwrap();
+    assert_eq!(made, vec!["A/B".to_string(), "A/B/C".to_string()]);
+    let again = strata_server::vfs::mkdir_made(&t.st, m, "A/B/C")
+        .await
+        .unwrap();
+    assert!(again.is_empty());
+}
