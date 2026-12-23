@@ -42,6 +42,10 @@ mime_guess = "2"
 async-stream = "0.3"
 cookie = "0.18"
 base64 = "0.22"
+# Checksums the phone apps send with an upload.
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
 
 [dev-dependencies]
 tempfile = "3"
