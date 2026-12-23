@@ -267,11 +267,7 @@ pub async fn render(
         content_type: format.content_type(),
         key: key.clone(),
     };
-    // A coarse version (whole-second mtime, no etag) misses a same-size
-    // rewrite within its second, so a preview counts only if it was made
-    // after that second ended.
-    let not_before =
-        vfs::is_coarse(node).then(|| SystemTime::from(node.mtime) + Duration::from_secs(1));
+    let not_before = coarse_cutoff(node);
     if let Some(b) = read_cached(&path, not_before).await {
         return Ok(done(b));
     }
@@ -292,13 +288,16 @@ pub async fn render(
         .acquire()
         .await
         .map_err(|e| ApiError::Internal(e.into()))?;
+    // (Stamped with when the read started: bytes read before a rewrite
+    // within the second must not count as made after it.)
+    let stamp = not_before.map(|_| SystemTime::now());
     match make(st, m, rel, node, raw, tier, format).await {
         Ok(out) => {
-            write_cached(&path, &out).await;
+            write_cached(&path, &out, stamp).await;
             Ok(done(out))
         }
         Err(e @ ApiError::BadRequest(_)) => {
-            write_cached(&none, b"").await;
+            write_cached(&none, b"", stamp).await;
             Err(e)
         }
         Err(e) => Err(e),
@@ -373,12 +372,35 @@ fn touch(p: &Path, older_than: Duration) {
     }
 }
 
-async fn write_cached(path: &Path, bytes: &[u8]) {
+/// When a coarse version's second ends: a cached preview counts only if
+/// made after it, since a same-size rewrite within that second keeps the
+/// version (and so the key). None when the version isn't coarse, or has no
+/// real mtime (our tag ends in `-0`; the node's mtime is then the time of
+/// the listing, which would make every preview too old).
+fn coarse_cutoff(node: &Node) -> Option<SystemTime> {
+    let no_mtime = node
+        .etag
+        .as_deref()
+        .is_some_and(|t| t.trim_matches('"').ends_with("-0"));
+    (vfs::is_coarse(node) && !no_mtime)
+        .then(|| SystemTime::from(node.mtime) + Duration::from_secs(1))
+}
+
+/// Write a cache file atomically, with `stamp` as its mtime if given.
+async fn write_cached(path: &Path, bytes: &[u8], stamp: Option<SystemTime>) {
     let Some(dir) = path.parent() else { return };
     tokio::fs::create_dir_all(dir).await.ok();
     let tmp = path.with_extension(format!("tmp{}", rand::random::<u32>()));
-    let ok =
-        tokio::fs::write(&tmp, bytes).await.is_ok() && tokio::fs::rename(&tmp, path).await.is_ok();
+    let stamped = |t: SystemTime| {
+        std::fs::File::options()
+            .write(true)
+            .open(&tmp)
+            .and_then(|f| f.set_modified(t))
+            .is_ok()
+    };
+    let ok = tokio::fs::write(&tmp, bytes).await.is_ok()
+        && stamp.is_none_or(stamped)
+        && tokio::fs::rename(&tmp, path).await.is_ok();
     if !ok {
         let _ = tokio::fs::remove_file(&tmp).await;
     }
@@ -810,10 +832,33 @@ mod tests {
         );
         assert!(fresh(&p, day, None).await && fresh(&p, day, before).await);
         assert!(!fresh(&p, day, after).await);
-        // Which nodes are coarse: ours with whole seconds, not hashed ones.
+        // Which nodes wait: ours with whole seconds; not hashed ones, and not
+        // ours without an mtime (whose node mtime is just now).
         let whole = format!("{:x}-{:x}", 16, 1_700_000_000u128 * 1_000_000_000);
-        assert!(vfs::is_coarse(&node("a.jpg", Some(&whole), 16, false)));
-        assert!(!vfs::is_coarse(&node("a.jpg", Some("h1"), 16, true)));
+        let n = node("a.jpg", Some(&whole), 16, false);
+        assert_eq!(
+            coarse_cutoff(&n),
+            Some(SystemTime::from(n.mtime) + Duration::from_secs(1))
+        );
+        assert_eq!(coarse_cutoff(&node("a.jpg", Some("10-0"), 16, false)), None);
+        assert_eq!(coarse_cutoff(&node("a.jpg", Some("h1"), 16, true)), None);
+        // A preview is stamped with when its read started.
+        let q = dir.path().join("ab").join("b.webp");
+        let started = written - Duration::from_secs(5);
+        write_cached(&q, b"y", Some(started)).await;
+        let got = std::fs::metadata(&q).unwrap().modified().unwrap();
+        assert_eq!(got, started);
+        assert!(
+            read_cached(&q, Some(started + Duration::from_secs(1)))
+                .await
+                .is_none()
+        );
+        write_cached(&q, b"z", None).await;
+        assert!(
+            read_cached(&q, Some(started + Duration::from_secs(1)))
+                .await
+                .is_some()
+        );
     }
 
     #[test]
