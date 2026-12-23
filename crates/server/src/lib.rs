@@ -1,6 +1,7 @@
 //! Strata server library: everything except process start-up lives here so
 //! integration tests can build the router directly.
 
+pub mod app_passwords;
 pub mod auth;
 pub mod background;
 pub mod config;
@@ -11,6 +12,7 @@ pub mod files;
 pub mod health;
 pub mod journal;
 pub mod mounts;
+pub mod nc;
 pub mod openapi;
 pub mod range;
 pub mod routes;
