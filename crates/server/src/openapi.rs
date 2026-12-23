@@ -685,7 +685,7 @@ fn links(id: &str, op: &mut Operation) {
         (name = "health"), (name = "auth"), (name = "admin", description = "Administrators only"),
         (name = "connections", description = "Storage connections"), (name = "mounts"), (name = "files"),
         (name = "trash", description = "Deleted items, kept for a while"),
-        (name = "versions", description = "Earlier contents of files on hashed storage"),
+        (name = "versions", description = "Earlier contents of files on hashed storage (kept across renames, moves within the same storage and the trash)"),
         (name = "uploads", description = "Resumable, chunked uploads"), (name = "changes"), (name = "shares"),
         (name = "public", description = "Share links (no session)"),
     )

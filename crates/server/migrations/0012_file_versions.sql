@@ -1,8 +1,10 @@
 -- Earlier contents of files on hashed volumes. A write that replaces a file's
 -- content copies the old row here first (same transaction, under the volume
--- lock). `node_id` is the file's `nodes.id`, which renames, moves and the
--- trash (and its restore) keep, so a file's history follows it. Versions of
--- files that are gone for good are removed by the hourly background job.
+-- lock). `node_id` is the file's `nodes.id`, which renames, moves within the
+-- volume and the trash (and its restore) keep, so a file's history follows
+-- it. A move to another volume is a copy then a delete: the copy starts
+-- without history. Versions of files that are gone for good (also the source
+-- of such a move) are removed by the hourly background job.
 CREATE TABLE file_versions (
     id           BIGSERIAL PRIMARY KEY,
     volume_id    BIGINT NOT NULL REFERENCES volumes ON DELETE CASCADE,

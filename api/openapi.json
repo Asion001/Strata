@@ -8639,7 +8639,7 @@
       "name": "trash"
     },
     {
-      "description": "Earlier contents of files on hashed storage",
+      "description": "Earlier contents of files on hashed storage (kept across renames, moves within the same storage and the trash)",
       "name": "versions"
     },
     {
