@@ -20,6 +20,7 @@ use utoipa::openapi::security::{
 use utoipa::openapi::{ContentBuilder, OpenApi as Doc, RefOr, ResponseBuilder};
 use utoipa::{Modify, OpenApi, ToSchema};
 
+use crate::app_passwords::{AllowReq, AppPassword};
 use crate::auth::{ChangePasswordReq, CreateUserReq, LoginReq, SetPasswordReq, User};
 use crate::connections::{ConnectionView, TestReq, UpsertReq};
 use crate::error::Existing;
@@ -73,6 +74,13 @@ pub struct LoginBody {
     /// A session token for `Authorization: Bearer` (the response also sets
     /// the session cookie).
     pub token: String,
+}
+
+/// An app asking to be connected.
+#[derive(Serialize, ToSchema)]
+pub struct ConnectBody {
+    /// The app, as it named itself.
+    pub client: String,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -283,6 +291,19 @@ fn me() {}
 #[utoipa::path(post, path = "/api/auth/password", tag = "auth", request_body = ChangePasswordReq,
     responses((status = 200, body = EmptyBody)))]
 fn change_password() {}
+
+#[utoipa::path(get, path = "/api/app-passwords", tag = "auth", responses((status = 200, body = Vec<AppPassword>)))]
+fn list_app_passwords() {}
+#[utoipa::path(delete, path = "/api/app-passwords/{id}", tag = "auth", params(("id" = i64, Path)), responses(
+    (status = 200, description = "That app is signed out", body = EmptyBody)))]
+fn delete_app_password() {}
+#[utoipa::path(get, path = "/api/connect/{flow}", tag = "auth", params(("flow" = String, Path)), responses(
+    (status = 200, description = "The app waiting to be allowed", body = ConnectBody)))]
+fn connect_info() {}
+#[utoipa::path(post, path = "/api/connect/{flow}", tag = "auth", params(("flow" = String, Path)), request_body = AllowReq, responses(
+    (status = 200, description = "Allowed: the app gets its own password", body = EmptyBody),
+    (status = 409, description = "Signed in as someone else", body = ErrorBody)))]
+fn connect_allow() {}
 
 #[utoipa::path(get, path = "/api/admin/users", tag = "admin", responses((status = 200, body = Vec<User>)))]
 fn list_users() {}
@@ -608,7 +629,7 @@ fn links(id: &str, op: &mut Operation) {
     info(title = "Strata API", description = "The HTTP API of Strata, a self-hosted file cloud.", license(name = "AGPL-3.0-or-later")),
     paths(
         healthz, health, openapi_json,
-        login, logout, me, change_password,
+        login, logout, me, change_password, list_app_passwords, delete_app_password, connect_info, connect_allow,
         list_users, create_user, delete_user, set_user_password,
         list_connections, create_connection, test_connection, get_connection, update_connection, delete_connection, probe_connection,
         list_mounts, create_mount, delete_mount, scan_mount,

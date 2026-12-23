@@ -1,7 +1,8 @@
 # Strata design (summary)
 
 Strata is a self-hosted file cloud. It borrows ideas from Nextcloud but shares
-no code with it and offers no Nextcloud API compatibility (yet).
+no code with it. A small files-only compatible API lets the official Nextcloud
+phone apps connect (see "Phone apps").
 
 ## Stack
 
@@ -9,7 +10,8 @@ no code with it and offers no Nextcloud API compatibility (yet).
   Apache OpenDAL for storage backends, BLAKE3 hashing, FastCDC chunking.
 * **Web UI**: SvelteKit + TypeScript, built as a static single-page app, served
   by the Rust binary and installable as a PWA.
-* **Workspace**: `crates/server` (HTTP API), `crates/storage` (connections,
+* **Workspace**: `crates/server` (HTTP API), `crates/nc-compat` (wire formats
+  for the phone apps), `crates/storage` (connections,
   hashed store, chunker), `crates/sync` (placeholder for the sync client),
   `web/`, `docs/`.
 
@@ -290,6 +292,32 @@ CI against `web/bundle-baseline.json`).
 * **Viewer features.** Thumbnails render as they scroll into view. Find uses
   pdf.js's find controller. Print renders the pages to images and prints
   those.
+
+## Phone apps
+
+The official Nextcloud apps for iOS and Android connect through a files-only
+compatible API, written from the published client API documentation
+(`crates/server/src/nc`; pure wire formats in `crates/nc-compat`). Full
+compatibility is not a goal: the capabilities list only what works. Signing in
+is there; the apps only finish it once browsing (WebDAV), which comes next, is.
+
+* **App passwords.** Each app gets its own random password, stored hashed and
+  revocable under Settings. The compatible routes accept nothing else: not the
+  account's password and not the web session, so there is nothing to guess and
+  no cross-site request to forge. An admin's password reset revokes them.
+* **Login Flow v2.** The app gets a poll token and a page to open. The page
+  (`/login/v2/flow/<token>`, which leads to `/connect`) is the web app's: the
+  user signs in and allows the app by name. The poll then answers once with a
+  password made at that moment. A started sign-in lasts 20 minutes. Anyone can
+  start one, so nothing is stored until a user allows it: the page token
+  carries the app's name and expiry, signed with a key made at each start.
+* **Addresses.** The app is told to use the address it reached, so a reverse
+  proxy must pass on the `Host` header (or send `X-Forwarded-Host`).
+* **Behind an identity proxy** (one that signs people in before the site is
+  reachable) the apps' own requests need a way past it: `/status.php`,
+  `/index.php/*`, `/login/v2/poll`, `/remote.php/*` and `/ocs/*`. The page the
+  user opens can stay behind it.
+
 ## Security notes
 * Argon2id passwords; sessions are random tokens stored as BLAKE3 hashes.
 * Cookie sessions require an `X-Strata` header on mutating requests (CSRF).
