@@ -1044,6 +1044,37 @@ async fn an_item_in_a_folder_that_cant_be_written_is_not_offered_a_permanent_del
     assert!(items(&t).await.is_empty());
 }
 
+/// Without `keep_going` the first failure is the answer. What went to the
+/// trash before it stays there, and its ids come along for an undo.
+#[tokio::test]
+async fn a_delete_that_fails_part_way_still_gives_the_trash_ids() {
+    let Some(t) = app().await else { return };
+    t.upload("a.txt", b"a").await;
+    let (s, v) = t
+        .json(
+            "POST",
+            "/api/files/delete",
+            json!({"paths": ["a.txt", "missing.txt"]}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    let ids = v["trash_ids"].as_array().unwrap();
+    assert_eq!(ids.len(), 1, "{v}");
+    assert_eq!(restore(&t, ids[0].as_i64().unwrap()).await, "a.txt");
+    assert_eq!(t.download("a.txt").await, b"a");
+    // Nothing done before the failure: the plain error, as before.
+    let (s, v) = t
+        .json(
+            "POST",
+            "/api/files/delete",
+            json!({"paths": ["missing.txt", "a.txt"]}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert!(v.get("trash_ids").is_none(), "{v}");
+    assert_eq!(t.download("a.txt").await, b"a");
+}
+
 #[tokio::test]
 async fn a_shared_trash_folder_is_swept_once_per_sweep() {
     let Some(t) = app().await else { return };
