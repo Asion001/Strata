@@ -87,7 +87,7 @@ export class FilesController {
   chooseFolder: (() => void) | null = null;
   #typeAhead = new TypeAhead();
   /** Where the last Shift move ended, and the anchor it left. */
-  #run: { at: number; anchor: string | null } | null = null;
+  #run: { at: number; anchor: string; to: number; before: Set<string> } | null = null;
   viewerIndex = $state(-1);
   viewerItems = $state<ViewerItem[]>([]);
   // The details panel, by entry name in the listed folder.
@@ -212,7 +212,12 @@ export class FilesController {
       this.offlineAt = meta.offlineAt ?? null;
       void this.loadPins();
       this.entries = r.entries;
-      if (this.listedPath !== p) this.details = null;
+      if (this.listedPath !== p) {
+        this.details = null;
+        // (Keyboard focus was on an item of the old folder.)
+        this.focus = null;
+        this.#run = null;
+      }
       this.listedPath = p;
       const u = this.#url();
       const f = u.searchParams.get('f');
@@ -295,12 +300,13 @@ export class FilesController {
       openShortcuts();
     }
     // Focus is nowhere (the page itself): arrows and letters start in the list.
-    else if (t === document.body || t === null) this.onListKeys(ev);
+    // (Only those: Enter, Space or F2 would act on an item that shows no focus.)
+    else if ((t === document.body || t === null) && (isTypeAhead(ev) || step(ev.key, -1, 1) !== null)) this.onListKeys(ev);
   };
 
   /** Keys on the list or grid: move, select, open, act on the focused item. */
   onListKeys = (ev: KeyboardEvent) => {
-    if (this.menu || ev.defaultPrevented) return;
+    if (this.menu || ev.defaultPrevented || this.viewerIndex >= 0 || this.editing || this.hits) return;
     const t = ev.target as HTMLElement | null;
     // (Not from a field, nor a button or link that has focus after a click:
     // Enter and Space are theirs. A row's own checkbox and buttons are out of
@@ -314,19 +320,28 @@ export class FilesController {
     const at = this.focusIndex;
     const e = at >= 0 ? this.sorted[at] : undefined;
     const to = ev.altKey || ev.ctrlKey || ev.metaKey ? null : step(ev.key, at, this.sorted.length, this.cols);
+    // (Any other key ends a Shift run; a held Shift repeats its own keydown.)
+    if ((to === null || !ev.shiftKey) && ev.key !== 'Shift') this.#run = null;
     if (to !== null) {
       ev.preventDefault();
       // Shift extends the selection from where it started.
       if (ev.shiftKey && to !== at) {
         // (A new run starts at the focused item, selected; a run goes on
-        // while each Shift move starts where the last one ended.)
-        const goingOn = this.#run !== null && this.#run.at === at && this.selection.anchor === this.#run.anchor;
-        if (!goingOn && e) {
-          if (!this.selection.has(e.name)) this.selection.toggle(e.name);
-          this.selection.anchor = e.name;
+        // while each Shift move starts where the last one ended, and covers
+        // just the items from its start to focus: backing off unselects.)
+        let run = this.#run;
+        if (!run || run.at !== at || this.selection.anchor !== run.anchor) {
+          run = e ? { at, anchor: e.name, to: at, before: new Set(this.selection.names) } : null;
         }
-        this.selection.range(this.order[to], this.order);
-        this.#run = { at: to, anchor: this.selection.anchor };
+        if (run) {
+          const a = this.order.indexOf(run.anchor);
+          const [lo, hi] = a < run.to ? [a, run.to] : [run.to, a];
+          for (let i = lo; i <= hi; i++) if (!run.before.has(this.order[i])) this.selection.names.delete(this.order[i]);
+          this.selection.names.add(run.anchor);
+          this.selection.anchor = run.anchor;
+          this.selection.range(this.order[to], this.order);
+          this.#run = { ...run, at: to, to };
+        }
       }
       return this.focusAt(to);
     }

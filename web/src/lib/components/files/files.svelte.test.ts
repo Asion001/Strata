@@ -213,6 +213,26 @@ describe('keyboard', () => {
     c.onListKeys(key('ArrowUp', { shiftKey: true }));
     c.onListKeys(key('ArrowUp', { shiftKey: true }));
     expect([...c.selection.names].sort()).toEqual(['a', 'b', 'c']);
+    // (Backing off in a run unselects what it had added, not what was there.)
+    c.selection.clear();
+    c.onListKeys(key('End'));
+    c.onListKeys(key(' '));
+    c.onListKeys(key('Home'));
+    c.onListKeys(key('ArrowDown', { shiftKey: true }));
+    c.onListKeys(key('ArrowDown', { shiftKey: true }));
+    expect([...c.selection.names].sort()).toEqual(['a', 'b', 'c']);
+    c.onListKeys(key('ArrowUp', { shiftKey: true }));
+    expect([...c.selection.names].sort()).toEqual(['a', 'b', 'c']);
+    c.onListKeys(key('Shift', { shiftKey: true }));
+    c.onListKeys(key('ArrowUp', { shiftKey: true }));
+    expect([...c.selection.names].sort()).toEqual(['a', 'c']);
+    c.selection.clear();
+    c.onListKeys(key(' '));
+    c.onListKeys(key('ArrowDown', { shiftKey: true }));
+    c.onListKeys(key('ArrowDown', { shiftKey: true }));
+    c.onListKeys(key('ArrowUp', { shiftKey: true }));
+    expect([...c.selection.names].sort()).toEqual(['a', 'b']);
+    c.onListKeys(key('Home'));
     // (Space twice leaves the item unselected; Shift then still selects.)
     c.selection.clear();
     c.onListKeys(key(' '));
@@ -327,6 +347,13 @@ describe('keyboard', () => {
     c.onKeys(key('?'));
     expect(shortcuts.open).toBe(true);
     shortcuts.open = false;
+    // (From the page itself, Enter doesn't act on an item that shows no focus.)
+    c.focus = 'a';
+    window.addEventListener('keydown', c.onKeys);
+    document.body.dispatchEvent(key('Enter', { bubbles: true }));
+    window.removeEventListener('keydown', c.onKeys);
+    expect(c.viewerIndex).toBe(-1);
+    c.focus = null;
     // (Focus on the page itself: arrows start in the list.)
     document.body.dispatchEvent(key('ArrowDown', { bubbles: true }));
     window.addEventListener('keydown', c.onKeys);
@@ -351,6 +378,11 @@ describe('keyboard', () => {
     c.closeMenu();
     c.onContextMenu(c.byName.get('b')!, new MouseEvent('contextmenu', { cancelable: true }));
     expect(c.menu).toBeNull();
+    // (Keys wait while the editor or the viewer is open over the list.)
+    c.editing = 'b';
+    c.onListKeys(key('ArrowDown'));
+    expect(c.focus).toBe('b');
+    c.editing = null;
     stop();
   });
 });

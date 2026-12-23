@@ -142,7 +142,7 @@
       {@render item('Upload a folder…', () => c.chooseFolder?.())}
       {#if c.sorted.length}
         {@render sep()}
-        {@render item('Select all', () => c.selection.toggleAll(c.order), mac ? '⌘A' : 'Ctrl+A')}
+        {@render item('Select all', () => c.selection.selectAll(c.order), mac ? '⌘A' : 'Ctrl+A')}
       {/if}
     {/if}
   </div>
