@@ -326,8 +326,7 @@ The official Nextcloud apps for iOS and Android connect through a files-only
 compatible API, written from the published client API documentation
 (`crates/server/src/nc`; pure wire formats in `crates/nc-compat`). Full
 compatibility is not a goal: the capabilities list only what works. Signing in,
-browsing, previews, downloads, uploads and changes work; uploading in parts
-comes next.
+browsing, previews, downloads, uploads (large ones in parts) and changes work.
 
 * **App passwords.** Each app gets its own random password, stored hashed and
   revocable under Settings. The compatible routes accept nothing else: not the
@@ -357,6 +356,19 @@ comes next.
     `OC-Checksum`: one that breaks off changes nothing, and a slow phone holds no
     lock. It then becomes the file the way a web upload does, only over the
     version `If-Match` names if it is given.
+  * *A large file comes in parts* (chunked upload v2, below `dav/uploads/`),
+    which wait in `<data dir>/parts` for up to 2 days after the last one and
+    count towards a cap per user (`STRATA_UPLOAD_PARTS_MB`). Put together, they
+    go the same way as an upload in one piece. The answer is kept, so an app
+    that lost it and asks again gets the same one, never a second copy.
+  * *Search and the media tab* (`SEARCH`) are one query over the listings of
+    the user's mounts. A file's type is told by its name, so a search for
+    `image/%` asks for the extensions that have such a type. Folders on raw
+    storage that were never opened aren't in the listings, so not found
+    (as in the web app's search).
+  * *Favorites* (`favorites`) belong to a user and to the row of the item,
+    which stays with it through renames and moves; a move to other storage
+    takes them along. Deleting the item ends them.
   * *A photo keeps its own date* (`X-OC-MTime`), on local raw folders also on
     disk, except where the storage can't be told one (S3 raw).
   * *Move, copy, delete* follow the web app's rules: what is replaced or deleted
