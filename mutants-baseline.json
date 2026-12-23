@@ -1,0 +1,7 @@
+{
+  "crates/storage/src/backend.rs": 11,
+  "crates/storage/src/capabilities.rs": 48,
+  "crates/storage/src/chunker.rs": 2,
+  "crates/storage/src/probe.rs": 5,
+  "crates/storage/src/readonly.rs": 2
+}
