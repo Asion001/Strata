@@ -577,10 +577,13 @@ pub async fn placeholders(
                 chunk_sizes: hashed.then(Vec::new),
             };
             let p = hash_path(&st, m.volume_id, &paths::join(&rel, &node.name), &node);
-            (node.name, p)
+            // (A coarse version: as for the preview, a hash written before
+            // the file's last second may be the old content's.)
+            let not_before = coarse_cutoff(&node);
+            (node.name, p, not_before)
         });
     let found: Vec<(String, Vec<u8>)> = futures::stream::iter(wanted)
-        .map(|(name, p)| async move { tokio::fs::read(&p).await.ok().map(|h| (name, h)) })
+        .map(|(name, p, nb)| async move { read_cached(&p, nb).await.map(|h| (name, h)) })
         .buffer_unordered(16)
         .filter_map(|x| async move { x })
         .collect()
