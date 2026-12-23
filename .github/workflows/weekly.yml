@@ -3,7 +3,8 @@ name: Weekly
 # Mutation testing of the storage crate (cargo-mutants): each mutant is a
 # small change to the code (a return value, an operator, a condition); the
 # tests should fail for every one. Mutants that survive are listed in the
-# job summary: places where the tests don't pin the behaviour down.
+# job summary: places where the tests don't pin the behaviour down. The job
+# fails only when more survive than mutants-baseline.json records.
 
 on:
   schedule:
@@ -47,32 +48,15 @@ jobs:
           node-version-file: .nvmrc
       - name: Mutants of strata-storage
         run: |
-          # Exit 2 means mutants survived: reported below, not a failure of
-          # the run. Anything else non-zero (the tests failing unmutated, a
-          # build error) fails the job.
+          # Exit 2 means mutants survived, 3 that some timed out (as good as
+          # caught): the report below judges those. Anything else non-zero
+          # (the tests failing unmutated, a build error) fails here.
           status=0
           cargo mutants -p strata-storage --no-shuffle --jobs 2 || status=$?
-          echo "status=$status" >> "$GITHUB_ENV"
-          [ "$status" = 0 ] || [ "$status" = 2 ]
+          case $status in 0|2|3) ;; *) exit "$status" ;; esac
+      # Fails when more mutants survive than mutants-baseline.json allows.
       - name: Report
-        if: always()
-        run: |
-          out=mutants.out
-          count() { [ -f "$out/$1.txt" ] && grep -c . "$out/$1.txt" || echo 0; }
-          {
-            echo "### Mutants of strata-storage"
-            echo
-            echo "| Caught | Survived | Timed out | Unviable |"
-            echo "|---|---|---|---|"
-            echo "| $(count caught) | $(count missed) | $(count timeout) | $(count unviable) |"
-            echo
-            if [ -s "$out/missed.txt" ]; then
-              echo "#### Survived (the tests didn't notice)"
-              echo '```'
-              cat "$out/missed.txt"
-              echo '```'
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
+        run: python3 scripts/mutants-gate.py mutants.out >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
