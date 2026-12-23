@@ -316,8 +316,36 @@ describe('recent files', () => {
     await recent.remember(1, 'a', '"v2"', '/c/a', 30 * MB);
     expect(await recent.lookup(1, 'a')).toBeUndefined();
     await recent.pin(1, 'p', '"v1"', '/c/a', true);
-    await recent.remember(1, 'p', '"v2"', '/c/a', 30 * MB);
-    expect(await recent.lookup(1, 'p')).toBeDefined();
+    recent.setCapMb(1); // (a pin is kept up to the total cap)
+    await recent.remember(1, 'p', '"v2"', '/c/a', 2 * MB);
+    recent.setCapMb(null);
+    // Still pinned, but the old bytes never pass for the new version.
+    expect(await recent.lookup(1, 'p')).toBeUndefined();
+    const [p] = (await recent.list(1)).filter((r) => r.path === 'p');
+    expect(p).toMatchObject({ pinned: true, etag: '"v1"', stale: '"v2"' });
+    // A version that fits is kept again, and served.
+    served['/c/a'] = { body: file(4, 7) };
+    await recent.remember(1, 'p', '"v3"', '/c/a');
+    expect(await text(await recent.lookup(1, 'p'))).toEqual(file(4, 7));
+    expect((await recent.list(1)).find((r) => r.path === 'p')?.stale).toBeUndefined();
+  });
+
+  it('a new version that can’t be pinned doesn’t leave the old one passing for it', async () => {
+    served['/c/a'] = { body: file(3) };
+    await recent.remember(1, 'a', '"v1"', '/c/a');
+    served['/c/a'] = { body: file(2 * MB) };
+    recent.setCapMb(1);
+    expect(await recent.pin(1, 'a', '"v2"', '/c/a', true)).toBe('too-big');
+    expect(await recent.lookup(1, 'a')).toBeUndefined();
+    // A kept pin stays pinned, marked as not the current version.
+    recent.setCapMb(null);
+    served['/c/b'] = { body: file(3) };
+    expect(await recent.pin(1, 'b', '"v1"', '/c/b', true)).toBe(true);
+    recent.setCapMb(1);
+    served['/c/b'] = { body: file(2 * MB) };
+    expect(await recent.pin(1, 'b', '"v2"', '/c/b', true)).toBe('too-big');
+    expect(await recent.lookup(1, 'b')).toBeUndefined();
+    expect((await recent.list(1)).find((r) => r.path === 'b')).toMatchObject({ pinned: true, stale: '"v2"' });
   });
 });
 
