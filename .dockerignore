@@ -10,3 +10,4 @@ deploy/local
 **/.env
 **/*.env
 .private-patterns
+dist

@@ -1,8 +1,8 @@
 <script lang="ts">
   import { page } from '$app/state';
   import { api, pickPreview, type Entry } from '$lib/api';
-  import { bytes, when, join, isImage, isBrowserImage, isSvg } from '$lib/format';
-  import { ORIGINAL_MAX } from '$lib/image/source';
+  import { bytes, when, join, isImage, isSvg } from '$lib/format';
+  import { viewerSource } from '$lib/image/source';
   import { cn } from '$lib/utils';
   import Viewer from '$lib/Viewer.svelte';
   import Button, { buttonClass } from '$lib/components/ui/button/button.svelte';
@@ -25,6 +25,15 @@
   const shareUrl = (kind: string, p: string, extra = '') =>
     `/api/public/${token}/${kind}?path=${encodeURIComponent(p)}${key ? `&k=${key}` : ''}${extra}`;
   const imgUrl = (p: string) => shareUrl('image', p);
+  /** A single shared image: the original when small (or SVG), else the
+   *  large preview where the server can make one. */
+  let picture = $derived(
+    !info || info.is_dir
+      ? null
+      : isSvg(info.name)
+        ? imgUrl('')
+        : viewerSource({ name: info.name, size: info.size, src: imgUrl(''), poster: shareUrl('thumb', '', '&tier=m') }).src
+  );
   const fileUrl = (p: string, dl = false) => shareUrl('content', p, dl ? '&download=1' : '');
 
   async function load() {
@@ -68,7 +77,7 @@
           <p class={mutedClass}>{bytes(info.size)} · {when(info.mtime)}</p>
         </div>
       </div>
-      {#if isImage(info.name) || isSvg(info.name)}<img class="max-h-[60vh] max-w-full rounded-lg object-contain" src={isBrowserImage(info.name) && info.size <= ORIGINAL_MAX ? imgUrl('') : isSvg(info.name) ? imgUrl('') : shareUrl('thumb', '', '&tier=m')} alt={info.name} />{/if}
+      {#if picture}<img class="max-h-[60vh] max-w-full rounded-lg object-contain" src={picture} alt={info.name} />{/if}
       <div><a class={buttonClass()} href={fileUrl('', true)}><DownloadIcon />Download</a></div>
     </div>
   {:else if info}

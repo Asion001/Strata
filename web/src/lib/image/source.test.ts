@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { needsOriginal, viewerSource, ORIGINAL_MAX } from './source';
+import { needsOriginal, previewable, viewerSource, ORIGINAL_MAX } from './source';
 
 const it_ = (name: string, size: number, poster?: string) => ({ name, size, src: `/o/${name}`, poster });
 
@@ -18,6 +18,21 @@ describe('viewerSource', () => {
     expect(viewerSource(it_('a.tiff', 100, '/m/a'))).toEqual({ src: '/m/a', original: null });
     expect(viewerSource(it_('a.nef', 100))).toEqual({ src: null, original: null });
     expect(viewerSource(it_('a.heic', 100, '/m/a'))).toEqual({ src: null, original: null });
+  });
+});
+
+describe('previews the server refuses', () => {
+  const MiB = 1024 ** 2;
+  it('knows the size limits', () => {
+    expect(previewable('a.png', 64 * MiB)).toBe(true);
+    expect(previewable('a.png', 64 * MiB + 1)).toBe(false);
+    expect(previewable('a.ARW', 2048 * MiB)).toBe(true);
+    expect(previewable('a.ARW', 2048 * MiB + 1)).toBe(false);
+    expect(previewable('a.txt', 1)).toBe(false);
+  });
+  it('shows a huge browser image as itself, and nothing for a huge TIFF', () => {
+    expect(viewerSource(it_('a.png', 70 * MiB, '/m/a'))).toEqual({ src: '/o/a.png', original: null });
+    expect(viewerSource(it_('a.tif', 70 * MiB, '/m/a'))).toEqual({ src: null, original: null });
   });
 });
 

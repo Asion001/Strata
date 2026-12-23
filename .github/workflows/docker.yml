@@ -1,19 +1,29 @@
 name: Docker Image
 
-# Builds and pushes ghcr.io/<owner>/strata from main. The home server pulls
-# :latest in its regular compose update, the same way as the other services.
-# Pull requests build the same image without pushing it (and without any
-# registry credentials), so a broken Dockerfile shows before the merge.
+# Builds, tests, publishes and signs ghcr.io/<owner>/strata (amd64, arm64).
+#
+#   push to main    :main, :<commit>, :latest
+#   a release       :vX.Y.Z, built from that tag (called by release.yml)
+#   pull request    the same build, not pushed (and without any registry
+#                   credentials), so a broken Dockerfile shows before the merge
+#
+# `latest` follows main: servers that pull it in their regular update get
+# every merge. Pin :vX.Y.Z to get releases only.
+#
+# Images are pushed by digest first; the tags move only once both platforms
+# have passed the smoke test. How to check a signature: docs/DEPLOY.md.
 
 on:
   push:
     branches: [main]
   pull_request:
   workflow_dispatch:
-
-concurrency:
-  group: docker-${{ github.event.pull_request.number || github.ref_name }}
-  cancel-in-progress: true
+  workflow_call:
+    inputs:
+      version:
+        description: Release tag (vX.Y.Z) to publish the image as.
+        type: string
+        required: true
 
 env:
   REGISTRY: ghcr.io
@@ -23,8 +33,18 @@ permissions: {}
 jobs:
   build:
     if: github.event_name != 'pull_request'
-    runs-on: ubuntu-24.04
+    name: build (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
+    # A newer push replaces a build still running, but never a release's.
+    concurrency:
+      group: docker-build-${{ matrix.arch }}-${{ inputs.version || github.ref_name }}
+      cancel-in-progress: ${{ !inputs.version }}
     permissions:
       contents: read
       packages: write
@@ -32,6 +52,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.version && format('refs/tags/{0}', inputs.version) || github.sha }}
           persist-credentials: false
 
       - name: Prepare names
@@ -39,9 +60,10 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           {
-            echo "IMAGE_LC=${REPO,,}"
+            echo "IMAGE=$REGISTRY/${REPO,,}"
             echo "BUILT_AT=$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
             echo "TODAY=$(date -u +%F)"
+            echo "REVISION=$(git rev-parse HEAD)"
           } >> "$GITHUB_ENV"
 
       - name: Set up Docker Buildx
@@ -54,22 +76,90 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push
+      - name: Build and push (no tag yet)
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          platforms: linux/amd64
-          push: true
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          # Attached to the image: how it was built, and what is in it.
+          provenance: mode=max
+          sbom: true
           build-args: APT_REFRESH=${{ env.TODAY }}
-          tags: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE_LC }}:latest
-            ${{ env.REGISTRY }}/${{ env.IMAGE_LC }}:${{ github.sha }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ env.REVISION }}
             org.opencontainers.image.created=${{ env.BUILT_AT }}
-          cache-from: type=gha,scope=docker-amd64
-          cache-to: type=gha,scope=docker-amd64,mode=max
+            org.opencontainers.image.version=${{ inputs.version || github.ref_name }}
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+          cache-to: type=gha,scope=docker-${{ matrix.arch }},mode=max
+
+      - name: Smoke test
+        env:
+          REF: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+        run: scripts/smoke-image.sh "$REF"
+
+      - name: Keep the digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: mkdir digests && touch "digests/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digests/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: tag and sign
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Never stopped halfway: that could leave a tag without its signature.
+    concurrency:
+      group: docker-publish-${{ inputs.version || github.ref_name }}
+      cancel-in-progress: false
+    permissions:
+      packages: write
+      id-token: write # keyless signing: the certificate names this workflow
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: digests
+          pattern: digest-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tag and sign
+        env:
+          REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          image="$REGISTRY/${REPO,,}"
+          # (A run started by hand on another branch only gets its commit.)
+          tags=("$GITHUB_SHA")
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then tags+=(main latest); fi
+          if [[ -n "$VERSION" ]]; then tags=("$VERSION"); fi
+          refs=()
+          for d in digests/*; do refs+=("$image@sha256:$(basename "$d")"); done
+          [[ ${#refs[@]} == 2 ]] || { echo "expected two platforms, got: ${refs[*]}"; exit 1; }
+          # Signed under its commit (or version) before the moving tags name it.
+          docker buildx imagetools create -t "$image:${tags[0]}" "${refs[@]}"
+          digest=$(docker buildx imagetools inspect "$image:${tags[0]}" --format '{{.Manifest.Digest}}')
+          cosign sign --yes --recursive "$image@$digest"
+          for t in "${tags[@]:1}"; do
+            docker buildx imagetools create -t "$image:$t" "$image@$digest"
+          done
+          {
+            echo "### $image"
+            echo "\`$digest\`, tagged: ${tags[*]}"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # The image of a pull request: built, not pushed. Only reads the repository.
   pr:
@@ -77,6 +167,9 @@ jobs:
     name: build (no push)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    concurrency:
+      group: docker-pr-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     permissions:
       contents: read
     steps:
@@ -92,8 +185,12 @@ jobs:
           context: .
           platforms: linux/amd64
           push: false
+          load: true
+          tags: strata:pr
           # (Main's layers too; a pull request's own cache stays its own.)
           cache-from: |
             type=gha,scope=docker-amd64
             type=gha,scope=pr-image
           cache-to: type=gha,mode=max,scope=pr-image
+      - name: Smoke test
+        run: scripts/smoke-image.sh strata:pr
