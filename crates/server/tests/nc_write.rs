@@ -347,6 +347,19 @@ async fn moves_and_copies() {
         assert_eq!(p.to("MOVE", &at(a, "1"), &at(b, "2/in"), "F").await, 201);
         assert_eq!(p.to("COPY", &at(b, "2/in"), &at(b, "3"), "F").await, 201);
         assert_eq!(p.to("MOVE", &at(b, "3"), &at(b, "2"), "T").await, 204);
+        // The folder alone.
+        let to = format!("{F}{}", at(b, "4"));
+        let shallow = [
+            ("destination", to.as_str()),
+            ("depth", "0"),
+            ("overwrite", "T"),
+        ];
+        assert_eq!(p.go("COPY", &at(b, "2"), &shallow).await, 201);
+        assert!(t.names(&at(b, "4")).await.is_empty());
+        p.put(&at(b, "4/old"), b"o", &[]).await;
+        assert_eq!(p.go("COPY", &at(b, "2"), &shallow).await, 204);
+        assert!(t.names(&at(b, "4")).await.is_empty());
+        assert_eq!(p.go("DELETE", &at(b, "4"), &[]).await, 204);
         assert_eq!(t.names(&at(b, "2")).await, ["f"]);
     }
     assert_eq!(staged(&t), 0);
