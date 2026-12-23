@@ -273,15 +273,18 @@ it("doesn't restore a big file unchecked once it changed again", async () => {
     if (method === "POST" && ++posts === 2) etagNow = '"edited"';
     return real(method, url, body, meta);
   });
-  btn(items()[1], "Restore this version").click();
-  await vi.waitFor(() =>
-    expect(toasts.list.at(-1)?.text).toBe(
-      "the file keeps changing; look at it and try again",
-    ),
-  );
-  expect(matches).toEqual(['"now"', '"now"']);
-  expect(vi.mocked(confirmDialog)).toHaveBeenCalledTimes(1);
-  vi.mocked(api).mockImplementation(real);
+  try {
+    btn(items()[1], "Restore this version").click();
+    await vi.waitFor(() =>
+      expect(toasts.list.at(-1)?.text).toBe(
+        "the file keeps changing; look at it and try again",
+      ),
+    );
+    expect(matches).toEqual(['"now"', '"now"']);
+    expect(vi.mocked(confirmDialog)).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.mocked(api).mockImplementation(real);
+  }
 });
 
 it("doesn't restore when the file keeps changing or can't be read", async () => {

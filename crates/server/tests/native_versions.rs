@@ -446,6 +446,24 @@ async fn s3_object_versions() {
     for v in list {
         assert!(date(&v["created_at"]) >= date(&v["mtime"]), "{v}");
     }
+    // The object now isn't one of its earlier versions.
+    let mut r = minio
+        .exec(ExecCommand::new([
+            "sh",
+            "-c",
+            "mc stat --json l/versioned/d/f.txt",
+        ]))
+        .await
+        .unwrap();
+    let stat: Value = serde_json::from_slice(&r.stdout_to_vec().await.unwrap()).unwrap();
+    let now = stat["versionID"].as_str().expect("a version id");
+    assert_eq!(
+        bytes_of(&t, "versioned/f.txt", &format!("s3:{now}"), None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND,
+        "{stat}"
+    );
     // Not a version of this key, nor one at all.
     // On a bucket without versioning, `null` is the object itself.
     assert_eq!(
