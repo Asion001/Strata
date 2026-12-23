@@ -15,11 +15,12 @@ use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use strata_storage::paths;
 use tokio::io::AsyncWriteExt;
 
 use super::dav::{id_of, not_allowed, target};
+use super::parts::Room;
 use crate::auth::{User, random_token};
 use crate::conflicts::{self, OnConflict, Source};
 use crate::error::{ApiError, ApiResult, bad, conflict, io_error};
@@ -28,26 +29,33 @@ use crate::state::AppState;
 use crate::uploads::{self, Arrival, Content};
 use crate::vfs::{self, Expect};
 
-/// `PUT`: a whole file, new or over the one that is there.
-pub async fn put(
+/// Where an upload goes, and what its headers say about it.
+pub(super) struct Place {
+    pub m: Mount,
+    when: Precondition,
+    make_parent: bool,
+    mtime: Option<DateTime<Utc>>,
+}
+
+/// Check that a file with `headers` can be saved at `path`, before its
+/// content is taken in. `None`: never there (the root, a mount point).
+pub(super) async fn prepare(
     st: &AppState,
     u: &User,
     path: &str,
     headers: &HeaderMap,
-    body: Body,
-) -> ApiResult<Response> {
+) -> ApiResult<Option<Place>> {
     let (m, rel) = mounts::resolve(st, u.id, path).await?;
     if rel.is_empty() {
-        return Ok(not_allowed());
+        return Ok(None);
     }
-    let when = Precondition::of(headers)?;
-    // (A part would replace the whole.)
-    if headers.contains_key(CONTENT_RANGE) {
-        return Err(bad(
-            "a file is uploaded whole; Content-Range isn't supported",
-        ));
+    let mut when = Precondition::of(headers, u, path)?;
+    if !overwrites(headers) {
+        if !matches!(when, Precondition::None | Precondition::New) {
+            return Err(bad("Overwrite: F leaves no version to go over"));
+        }
+        when = Precondition::New;
     }
-    // Refused before the content is sent, where possible.
     vfs::ensure_writable(st, &m).await?;
     let make_parent = flag(headers, "x-nc-webdav-auto-mkcol");
     if !make_parent {
@@ -55,14 +63,42 @@ pub async fn put(
     }
     match vfs::stat(st, &m, &rel).await {
         Ok(n) if n.is_dir => return Err(conflict("a folder with that name already exists")),
-        Ok(n) => {
-            when.check(Some(&n))?;
-        }
+        Ok(n) => when.check(Some(&n))?,
         Err(ApiError::NotFound) => when.check(None)?,
         Err(e) => return Err(e),
     }
-    let mtime = mtime(headers);
-    let (content, staged) = receive(st, &m, headers, body).await?;
+    Ok(Some(Place {
+        m,
+        when,
+        make_parent,
+        mtime: mtime(headers),
+    }))
+}
+
+/// Whether a request saves its file whatever is there.
+pub(super) fn unconditional(headers: &HeaderMap) -> bool {
+    overwrites(headers)
+        && ![IF, IF_MATCH, IF_NONE_MATCH]
+            .iter()
+            .any(|h| headers.contains_key(h))
+}
+
+/// Save what was received as the file at `path`. To its end even if the app
+/// goes away; what was `staged` goes after.
+pub(super) async fn finish<T: Send + 'static>(
+    st: &AppState,
+    u: &User,
+    path: &str,
+    place: Place,
+    content: Content,
+    staged: T,
+) -> ApiResult<Response> {
+    let Place {
+        m,
+        when,
+        make_parent,
+        mtime,
+    } = place;
     if make_parent && let Some((parent, _)) = paths::split(path) {
         vfs::mkdir_p(st, u.id, parent).await?;
     }
@@ -78,17 +114,27 @@ pub async fn put(
         Precondition::Version(v) => (OnConflict::Replace, Some(Expect::Version(vfs::etag_of(&v)))),
     };
     let (user, to, state) = (u.id, path.to_string(), st.clone());
-    // (To the end, even if the app goes away; what was staged goes after.)
     let saved = conflicts::detached(async move {
         let r = uploads::save(&state, user, &to, mode, new, replacing).await;
         drop(staged);
         r.map_err(precondition)
     })
     .await?;
-    let node = saved.node;
-    let mut resp = done(!saved.over);
+    Ok(answer(st, u, path, &saved.node, !saved.over, mtime).await)
+}
+
+/// What the app is told of the file it saved.
+pub(super) async fn answer(
+    st: &AppState,
+    u: &User,
+    path: &str,
+    node: &vfs::Node,
+    created: bool,
+    mtime: Option<DateTime<Utc>>,
+) -> Response {
+    let mut resp = done(created);
     let h = resp.headers_mut();
-    if let Ok(v) = HeaderValue::from_str(&format!("\"{}\"", vfs::version(&node))) {
+    if let Ok(v) = HeaderValue::from_str(&format!("\"{}\"", vfs::version(node))) {
         h.insert(HeaderName::from_static("oc-etag"), v.clone());
         h.insert(ETAG, v);
     }
@@ -97,7 +143,32 @@ pub async fn put(
         h.insert("x-oc-mtime", HeaderValue::from_static("accepted"));
     }
     with_id(st, u, path, &mut resp).await;
-    Ok(resp)
+    resp
+}
+
+/// `PUT`: a whole file, new or over the one that is there.
+pub async fn put(
+    st: &AppState,
+    u: &User,
+    path: &str,
+    headers: &HeaderMap,
+    body: Body,
+) -> ApiResult<Response> {
+    // (A part would replace the whole.)
+    if headers.contains_key(CONTENT_RANGE) {
+        return Err(bad(
+            "a file is uploaded whole; Content-Range isn't supported",
+        ));
+    }
+    let Some(place) = prepare(st, u, path, headers).await? else {
+        return Ok(not_allowed());
+    };
+    let check = Check::of(headers, CONTENT_LENGTH.as_str())?;
+    let (content, staged) = receive(st, &place.m, check, body.into_data_stream(), |_| {
+        broken_off()
+    })
+    .await?;
+    finish(st, u, path, place, content, staged).await
 }
 
 /// `MKCOL`: a new folder.
@@ -127,7 +198,7 @@ pub async fn delete(
         return Err(ApiError::Forbidden);
     }
     let node = vfs::stat(st, &m, &rel).await?;
-    let when = Precondition::of(headers)?;
+    let when = Precondition::of(headers, u, path)?;
     let only = match when {
         // (A folder's ETag covers all below it, which can't be held still
         // while it goes.)
@@ -163,9 +234,10 @@ pub async fn transfer(
     if from.is_empty() || to.is_empty() || from == to {
         return Err(ApiError::Forbidden);
     }
-    let mode = match headers.get("overwrite").map(HeaderValue::as_bytes) {
-        Some(b"F" | b"f") => OnConflict::Fail,
-        _ => OnConflict::Replace,
+    let mode = if overwrites(headers) {
+        OnConflict::Replace
+    } else {
+        OnConflict::Fail
     };
     let (m, rel) = mounts::resolve(st, u.id, from).await?;
     let is_dir = rel.is_empty() || vfs::stat(st, &m, &rel).await?.is_dir;
@@ -208,7 +280,7 @@ pub async fn transfer(
 }
 
 /// The `Destination` header's path in the user's tree.
-fn destination(headers: &HeaderMap, u: &User) -> ApiResult<String> {
+pub(super) fn destination(headers: &HeaderMap, u: &User) -> ApiResult<String> {
     let uri: Uri = headers
         .get("destination")
         .and_then(|d| d.to_str().ok())
@@ -260,6 +332,13 @@ async fn is_there(st: &AppState, m: &Mount, rel: &str) -> ApiResult<bool> {
     }
 }
 
+/// Not told to leave what is there (`Overwrite: F`).
+fn overwrites(headers: &HeaderMap) -> bool {
+    !headers
+        .get("overwrite")
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"F"))
+}
+
 fn flag(headers: &HeaderMap, name: &str) -> bool {
     headers
         .get(name)
@@ -268,7 +347,7 @@ fn flag(headers: &HeaderMap, name: &str) -> bool {
 
 /// The file's own date (`X-OC-MTime`: seconds since 1970, of which some
 /// clients send a fraction; it is left out).
-fn mtime(headers: &HeaderMap) -> Option<DateTime<Utc>> {
+pub(super) fn mtime(headers: &HeaderMap) -> Option<DateTime<Utc>> {
     let value = headers.get("x-oc-mtime")?.to_str().ok()?.trim();
     let (secs, part) = value.split_once('.').unwrap_or((value, "0"));
     let secs: i64 = secs.parse().ok()?;
@@ -281,9 +360,7 @@ fn mtime(headers: &HeaderMap) -> Option<DateTime<Utc>> {
         .then(|| DateTime::from_timestamp(secs, 0))?
 }
 
-fn number(headers: &HeaderMap, name: &str) -> Option<i64> {
-    headers.get(name)?.to_str().ok()?.trim().parse().ok()
-}
+const IF: HeaderName = HeaderName::from_static("if");
 
 /// What a request says must (not) be there.
 enum Precondition {
@@ -297,26 +374,30 @@ enum Precondition {
 }
 
 impl Precondition {
-    fn of(headers: &HeaderMap) -> ApiResult<Self> {
+    /// What `headers` ask of the file at `path`.
+    fn of(headers: &HeaderMap, u: &User, path: &str) -> ApiResult<Self> {
         let value = |name| match headers.get(name) {
             Some(v) => HeaderValue::to_str(v)
                 .map(|v| Some(v.trim()))
                 .map_err(|_| bad("invalid precondition header")),
             None => Ok(None),
         };
+        // (Any other `If`, say with a lock, asks for what is never so here.)
+        if let Some(v) = value(IF)? {
+            if headers.contains_key(IF_MATCH) || headers.contains_key(IF_NONE_MATCH) {
+                return Err(bad("use only one of If, If-Match and If-None-Match"));
+            }
+            return if_header(v, headers, u, path)
+                .map(Self::Version)
+                .ok_or(ApiError::PreconditionFailed(None));
+        }
         match (value(IF_MATCH)?, value(IF_NONE_MATCH)?) {
             (None, None) => Ok(Self::None),
             (None, Some("*")) => Ok(Self::New),
             (Some("*"), None) => Ok(Self::There),
-            (Some(v), None) => {
-                // (A proxy may have weakened it: it names the same version.)
-                let v = v.trim_start_matches("W/");
-                v.strip_prefix('"')
-                    .and_then(|v| v.strip_suffix('"'))
-                    .filter(|v| !v.contains('"'))
-                    .map(|v| Self::Version(v.into()))
-                    .ok_or_else(|| bad("If-Match takes exactly one ETag"))
-            }
+            (Some(v), None) => one_etag(v)
+                .map(Self::Version)
+                .ok_or_else(|| bad("If-Match takes exactly one ETag")),
             _ => Err(bad("use either If-Match: <etag> or If-None-Match: *")),
         }
     }
@@ -336,8 +417,34 @@ impl Precondition {
     }
 }
 
+fn one_etag(v: &str) -> Option<String> {
+    // (A proxy may have weakened it: it names the same version.)
+    v.trim_start_matches("W/")
+        .strip_prefix('"')?
+        .strip_suffix('"')
+        .filter(|v| !v.contains('"'))
+        .map(Into::into)
+}
+
+/// The version WebDAV's `If: <address> (["etag"])` asks for at `path`: how
+/// an app says it of the `Destination`. Without an address it is about the
+/// request's own.
+fn if_header(v: &str, headers: &HeaderMap, u: &User, path: &str) -> Option<String> {
+    let list = match v.strip_prefix('<') {
+        Some(v) => {
+            let (at, list) = v.split_once('>')?;
+            let (_, at) = target(&at.parse().ok()?, u).ok()?;
+            (at == path).then_some(list)?
+        }
+        None if headers.contains_key("destination") => return None,
+        None => v,
+    };
+    let tag = list.trim().strip_prefix('(')?.strip_suffix(')')?;
+    one_etag(tag.trim().strip_prefix('[')?.strip_suffix(']')?.trim())
+}
+
 /// A staged file, removed when dropped.
-pub struct Staged(std::path::PathBuf);
+pub(super) struct Staged(pub std::path::PathBuf);
 
 impl Drop for Staged {
     fn drop(&mut self) {
@@ -346,15 +453,18 @@ impl Drop for Staged {
 }
 
 /// Take in a request's whole content for mount `m`: into its blobs, or a
-/// staged file. An error unless it is all there and as the app says.
-async fn receive(
+/// staged file. An error unless it is all there and as the app says; `lost`
+/// says what it is if `data` fails.
+pub(super) async fn receive<E>(
     st: &AppState,
     m: &Mount,
-    headers: &HeaderMap,
-    body: Body,
-) -> ApiResult<(Content, Option<Staged>)> {
-    let mut check = Check::of(headers)?;
-    let mut data = body.into_data_stream();
+    mut check: Check,
+    mut data: impl Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
+    lost: fn(E) -> ApiError,
+) -> ApiResult<(Content, Option<Staged>)>
+where
+    E: Send + 'static,
+{
     if m.is_hashed() {
         // (What was seen of it, and whether to its end, comes back this way.)
         let (tx, mut rx) = tokio::sync::oneshot::channel();
@@ -367,34 +477,69 @@ async fn receive(
                         yield b;
                     }
                     Err(e) => {
-                        end = Err(e);
+                        end = Err(lost(e));
                         break;
                     }
                 }
             }
-            let _ = tx.send((check, end.is_ok()));
-            end.map_err(std::io::Error::other)?;
+            let whole = end.is_ok();
+            let _ = tx.send(end.map(|()| check));
+            if !whole {
+                Err(std::io::Error::other("the upload broke off"))?;
+            }
         };
         let stored = vfs::store_stream(st, m, Box::pin(input)).await;
-        match rx.try_recv() {
-            Ok((_, false)) => return Err(broken_off()),
-            Ok((check, true)) => check.finish()?,
-            // (Storing it failed before its end.)
-            Err(_) => {}
+        // (Nothing came if storing it failed before its end.)
+        if let Ok(end) = rx.try_recv() {
+            end?.finish()?;
         }
         let s = stored?;
         return Ok((Content::Blobs(s.hashes, s.sizes), None));
     }
     let staged = Staged(st.staging.join(format!("dav-{}", random_token(16))));
-    let mut f = tokio::fs::File::create(&staged.0).await.map_err(io_error)?;
-    while let Some(b) = data.next().await {
+    to_file(&staged, check, data, None).await?;
+    Ok((Content::Files(vec![staged.0.clone()]), Some(staged)))
+}
+
+const IDLE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Write a request's whole content to a staged file. An error unless it is
+/// all there and as the app says. `room` is asked now and then, and at the
+/// end, whether what is written by then may stay.
+pub(super) async fn to_file<E>(
+    to: &Staged,
+    mut check: Check,
+    mut data: impl Stream<Item = Result<Bytes, E>> + Unpin,
+    room: Option<&Room<'_>>,
+) -> ApiResult<()> {
+    const STEP: u64 = 8 << 20;
+    let mut next = STEP;
+    let mut f = tokio::fs::File::create(&to.0).await.map_err(io_error)?;
+    // (A phone that lost its network says nothing more, not even that.)
+    while let Some(b) = tokio::time::timeout(IDLE, data.next())
+        .await
+        .map_err(|_| broken_off())?
+    {
         let b: Bytes = b.map_err(|_| broken_off())?;
         check.push(&b);
         f.write_all(&b).await.map_err(io_error)?;
+        if check.seen >= next {
+            next = check.seen + STEP;
+            if let Some(r) = room {
+                r.check(0).await?;
+            }
+        }
     }
     f.flush().await.map_err(io_error)?;
     check.finish()?;
-    Ok((Content::Files(vec![staged.0.clone()]), Some(staged)))
+    match room {
+        Some(r) => {
+            // (It waits for the others, over a power cut too.)
+            f.sync_all().await.map_err(io_error)?;
+            r.check(0).await
+        }
+        None => Ok(()),
+    }
 }
 
 fn broken_off() -> ApiError {
@@ -402,14 +547,22 @@ fn broken_off() -> ApiError {
 }
 
 /// What an upload's headers say it is.
-struct Check {
-    length: Option<u64>,
+pub(super) struct Check {
+    pub length: Option<u64>,
     seen: u64,
-    checksum: Option<(Box<dyn sha2::digest::DynDigest + Send>, Vec<u8>)>,
+    pub checksum: Option<(Box<dyn sha2::digest::DynDigest + Send>, Vec<u8>)>,
 }
 
 impl Check {
-    fn of(headers: &HeaderMap) -> ApiResult<Self> {
+    /// With its size in the header `length`.
+    pub fn of(headers: &HeaderMap, length: &str) -> ApiResult<Self> {
+        let length = match headers.get(length) {
+            None => None,
+            Some(v) => {
+                let n = v.to_str().ok().and_then(|v| v.trim().parse().ok());
+                Some(n.ok_or_else(|| bad(format!("invalid {length}")))?)
+            }
+        };
         let checksum = match headers.get("oc-checksum").map(|v| v.to_str()) {
             None => None,
             Some(v) => {
@@ -432,20 +585,20 @@ impl Check {
             }
         };
         Ok(Self {
-            length: number(headers, CONTENT_LENGTH.as_str()).and_then(|n| n.try_into().ok()),
+            length,
             seen: 0,
             checksum,
         })
     }
 
-    fn push(&mut self, b: &[u8]) {
+    pub fn push(&mut self, b: &[u8]) {
         self.seen += b.len() as u64;
         if let Some((d, _)) = &mut self.checksum {
             d.update(b);
         }
     }
 
-    fn finish(self) -> ApiResult<()> {
+    pub fn finish(self) -> ApiResult<()> {
         if self.length.is_some_and(|n| n != self.seen) {
             return Err(broken_off());
         }

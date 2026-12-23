@@ -23,7 +23,7 @@ use strata_nc_compat::dav::{
 };
 use strata_storage::paths;
 
-use super::{NcUser, challenge, preview, write};
+use super::{NcUser, challenge, parts, preview, write};
 use crate::auth::User;
 use crate::error::{ApiError, ApiResult, bad};
 use crate::files;
@@ -67,6 +67,7 @@ fn failed(e: ApiError) -> Response {
         StatusCode::CONFLICT => "Conflict",
         StatusCode::PRECONDITION_FAILED => "PreconditionFailed",
         StatusCode::SERVICE_UNAVAILABLE => "ServiceUnavailable",
+        StatusCode::INSUFFICIENT_STORAGE => "InsufficientStorage",
         s if s.is_client_error() => "BadRequest",
         _ => "Exception",
     };
@@ -77,7 +78,7 @@ fn failed(e: ApiError) -> Response {
     resp
 }
 
-fn xml(status: StatusCode, body: impl Into<Body>) -> Response {
+pub(super) fn xml(status: StatusCode, body: impl Into<Body>) -> Response {
     let ct = HeaderValue::from_static("application/xml; charset=utf-8");
     (status, [(CONTENT_TYPE, ct)], body.into()).into_response()
 }
@@ -107,6 +108,18 @@ pub(super) fn target(uri: &Uri, u: &User) -> ApiResult<(String, String)> {
     Ok((base.to_string(), paths::normalize(&rest)?))
 }
 
+pub(super) fn options() -> Response {
+    let dav = HeaderName::from_static("dav");
+    (
+        [
+            (ALLOW, HeaderValue::from_static(ALLOWED)),
+            (dav, HeaderValue::from_static("1")),
+        ],
+        (),
+    )
+        .into_response()
+}
+
 async fn answer(
     st: &AppState,
     u: &User,
@@ -115,19 +128,12 @@ async fn answer(
     headers: &HeaderMap,
     body: Body,
 ) -> ApiResult<Response> {
+    if let Some(rest) = uri.path().strip_prefix("/remote.php/dav/uploads/") {
+        return parts::answer(st, u, method, rest, headers, body).await;
+    }
     let (base, path) = target(uri, u)?;
     match method.as_str() {
-        "OPTIONS" => Ok((
-            [
-                (ALLOW, HeaderValue::from_static(ALLOWED)),
-                (
-                    HeaderName::from_static("dav"),
-                    HeaderValue::from_static("1"),
-                ),
-            ],
-            (),
-        )
-            .into_response()),
+        "OPTIONS" => Ok(options()),
         "GET" | "HEAD" => get(st, u, &path, method, headers).await,
         "PROPFIND" => propfind(st, u, &base, &path, headers, body).await,
         "PUT" => write::put(st, u, &path, headers, body).await,
@@ -186,14 +192,8 @@ struct Item {
     writable: bool,
 }
 
-async fn propfind(
-    st: &AppState,
-    u: &User,
-    base: &str,
-    path: &str,
-    headers: &HeaderMap,
-    body: Body,
-) -> ApiResult<Response> {
+/// What a PROPFIND asks for, and whether also of what is in the folder.
+pub(super) async fn asked(headers: &HeaderMap, body: Body) -> ApiResult<(PropFind, bool)> {
     let children = match headers.get("depth").map(HeaderValue::as_bytes) {
         Some(b"0") => false,
         Some(b"1") | None => true,
@@ -207,7 +207,18 @@ async fn propfind(
         .ok()
         .and_then(|b| PropFind::parse(b).ok())
         .ok_or_else(|| bad("the request is not a valid PROPFIND"))?;
+    Ok((ask, children))
+}
 
+async fn propfind(
+    st: &AppState,
+    u: &User,
+    base: &str,
+    path: &str,
+    headers: &HeaderMap,
+    body: Body,
+) -> ApiResult<Response> {
+    let (ask, children) = asked(headers, body).await?;
     let (m, rel) = mounts::resolve(st, u.id, path).await?;
     let node = vfs::stat(st, &m, &rel).await?;
     if node.is_dir && !m.is_hashed() {

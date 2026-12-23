@@ -1690,6 +1690,40 @@ pub async fn write_stream_if(
     }
 }
 
+/// Do what comes after writing a file (its date, the listing, the
+/// journal) for one written before this server stopped: `node`, unless it
+/// has changed since.
+pub async fn note_written(
+    st: &AppState,
+    m: &Mount,
+    rel: &str,
+    node: Node,
+    mtime: Option<DateTime<Utc>>,
+) -> ApiResult<Node> {
+    // (Hashed: its row is all of it.)
+    if m.is_hashed() {
+        journal::record_volume(st, m.volume_id, vec![Change::modify(rel)]).await?;
+        return Ok(node);
+    }
+    let lock = lock_overlapping_raw(st, m).await?;
+    let mut now = stat(st, m, rel).await?;
+    if version(&now) != version(&node) {
+        return Err(ApiError::Unavailable(
+            "the file has just changed; try again".into(),
+        ));
+    }
+    if let Some(t) = mtime
+        && t.timestamp() != now.mtime.timestamp()
+    {
+        set_raw_mtime(st, m, rel, t).await;
+        now = stat(st, m, rel).await?;
+    }
+    cache_node(st, m, rel, &now).await?;
+    journal::record_volume(st, m.volume_id, vec![Change::modify(rel)]).await?;
+    lock.release().await?;
+    Ok(now)
+}
+
 /// Give a file just written to a local folder its own date. (The file is
 /// saved either way: if this fails, it has the time of the write.)
 async fn set_raw_mtime(st: &AppState, m: &Mount, rel: &str, t: DateTime<Utc>) {

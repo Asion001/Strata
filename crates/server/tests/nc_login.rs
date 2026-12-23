@@ -391,10 +391,12 @@ async fn status_and_ocs_answers() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     let (s, b, _) = nc(&t, "GET", &format!("{caps}?format=json"), auth, "").await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(
-        parse(&b)["ocs"]["data"]["capabilities"]["files"]["undelete"],
-        false
-    );
+    let can = parse(&b)["ocs"]["data"]["capabilities"].clone();
+    assert_eq!(can["files"]["undelete"], false);
+    // Uploads in parts.
+    assert_eq!(can["dav"]["chunking"], "1.0");
+    assert_eq!(can["files"]["bigfilechunking"], true);
+    assert_eq!(can["files"]["chunked_upload"]["max_parallel_count"], 5);
 
     // Used space counts the private folder.
     t.upload("a.txt", b"hello").await;
