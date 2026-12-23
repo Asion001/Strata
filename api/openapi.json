@@ -4950,6 +4950,16 @@
             }
           },
           {
+            "description": "Preview tier: `s` (grid tiles: short edge 320 px) or `m` (viewer: fits 2048 px). Images and camera RAW files.",
+            "in": "query",
+            "name": "tier",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Older form of `tier`: up to 512 is `s`, larger is `m`",
             "in": "query",
             "name": "size",
             "required": false,
@@ -4960,7 +4970,7 @@
             }
           },
           {
-            "description": "Cache key",
+            "description": "The file's ETag from its listing; when current, the response is cacheable for good",
             "in": "query",
             "name": "v",
             "required": false,
@@ -4972,7 +4982,7 @@
         "responses": {
           "200": {
             "content": {
-              "image/jpeg": {
+              "image/webp": {
                 "schema": {
                   "$ref": "#/components/schemas/Binary"
                 }
@@ -6005,6 +6015,15 @@
             }
           },
           {
+            "description": "`s` or `m`, as for /api/files/thumb",
+            "in": "query",
+            "name": "tier",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "in": "query",
             "name": "size",
             "required": false,
@@ -6013,12 +6032,20 @@
               "minimum": 0,
               "type": "integer"
             }
+          },
+          {
+            "in": "query",
+            "name": "v",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
           "200": {
             "content": {
-              "image/jpeg": {
+              "image/webp": {
                 "schema": {
                   "$ref": "#/components/schemas/Binary"
                 }

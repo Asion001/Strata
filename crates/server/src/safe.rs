@@ -280,6 +280,9 @@ pub enum Purpose {
     /// The image-preview route, loaded by the UI only through `<img>`.
     /// The only place SVG is served as `image/svg+xml`.
     ImagePreview,
+    /// WebDAV: a download, with the ETag its listings give (which has no
+    /// serving-rules version: apps compare the two, never what we send).
+    Dav,
 }
 
 fn ext(name: &str) -> String {
@@ -330,7 +333,7 @@ pub fn decide_class(class: Class, purpose: Purpose) -> Decision {
     }
     let content_type = class.base;
     let inline = match purpose {
-        Purpose::Content { download: true } => false,
+        Purpose::Content { download: true } | Purpose::Dav => false,
         Purpose::Content { download: false } | Purpose::ImagePreview => {
             content_type.starts_with("image/")
                 || content_type.starts_with("video/")
