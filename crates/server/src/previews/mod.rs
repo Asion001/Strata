@@ -267,18 +267,19 @@ pub async fn render(
         content_type: format.content_type(),
         key: key.clone(),
     };
-    if let Some(b) = read_cached(&path).await {
+    let not_before = coarse_cutoff(node);
+    if let Some(b) = read_cached(&path, not_before).await {
         return Ok(done(b));
     }
     let _flight = st.previews.stripe(&key).lock().await;
     // Made meanwhile by the request we waited for?
-    if let Some(b) = read_cached(&path).await {
+    if let Some(b) = read_cached(&path, not_before).await {
         return Ok(done(b));
     }
     // A file already found to have no preview isn't read again for a day
     // (a changed file has another key).
     let none = path.with_extension("none");
-    if fresh(&none, Duration::from_secs(86400)).await {
+    if fresh(&none, Duration::from_secs(86400), not_before).await {
         return Err(bad("no preview for this file"));
     }
     let _permit = st
@@ -287,24 +288,29 @@ pub async fn render(
         .acquire()
         .await
         .map_err(|e| ApiError::Internal(e.into()))?;
+    // (Stamped with when the read started: bytes read before a rewrite
+    // within the second must not count as made after it.)
+    let stamp = not_before.map(|_| SystemTime::now());
     match make(st, m, rel, node, raw, tier, format).await {
         Ok(out) => {
-            write_cached(&path, &out).await;
+            write_cached(&path, &out, stamp).await;
             Ok(done(out))
         }
         Err(e @ ApiError::BadRequest(_)) => {
-            write_cached(&none, b"").await;
+            write_cached(&none, b"", stamp).await;
             Err(e)
         }
         Err(e) => Err(e),
     }
 }
 
-async fn fresh(p: &Path, within: Duration) -> bool {
+/// Whether `p` was written within `within`, and not before `not_before`.
+async fn fresh(p: &Path, within: Duration, not_before: Option<SystemTime>) -> bool {
     tokio::fs::metadata(p)
         .await
         .and_then(|m| m.modified())
         .ok()
+        .filter(|&t| not_before.is_none_or(|nb| t >= nb))
         .and_then(|t| t.elapsed().ok())
         .is_some_and(|age| age < within)
 }
@@ -340,7 +346,14 @@ async fn make(
         .map_err(|e| bad(format!("cannot decode image: {e}")))
 }
 
-async fn read_cached(path: &Path) -> Option<Vec<u8>> {
+/// A cached preview, unless it was written before `not_before`.
+async fn read_cached(path: &Path, not_before: Option<SystemTime>) -> Option<Vec<u8>> {
+    if let Some(nb) = not_before {
+        let written = tokio::fs::metadata(path).await.ok()?.modified().ok()?;
+        if written < nb {
+            return None;
+        }
+    }
     let b = tokio::fs::read(path).await.ok()?;
     // Mark it used (for pruning), at most once a day per file.
     let p = path.to_path_buf();
@@ -359,12 +372,35 @@ fn touch(p: &Path, older_than: Duration) {
     }
 }
 
-async fn write_cached(path: &Path, bytes: &[u8]) {
+/// When a coarse version's second ends: a cached preview counts only if
+/// made after it, since a same-size rewrite within that second keeps the
+/// version (and so the key). None when the version isn't coarse, or has no
+/// real mtime (our tag ends in `-0`; the node's mtime is then the time of
+/// the listing, which would make every preview too old).
+fn coarse_cutoff(node: &Node) -> Option<SystemTime> {
+    let no_mtime = node
+        .etag
+        .as_deref()
+        .is_some_and(|t| t.trim_matches('"').ends_with("-0"));
+    (vfs::is_coarse(node) && !no_mtime)
+        .then(|| SystemTime::from(node.mtime) + Duration::from_secs(1))
+}
+
+/// Write a cache file atomically, with `stamp` as its mtime if given.
+async fn write_cached(path: &Path, bytes: &[u8], stamp: Option<SystemTime>) {
     let Some(dir) = path.parent() else { return };
     tokio::fs::create_dir_all(dir).await.ok();
     let tmp = path.with_extension(format!("tmp{}", rand::random::<u32>()));
-    let ok =
-        tokio::fs::write(&tmp, bytes).await.is_ok() && tokio::fs::rename(&tmp, path).await.is_ok();
+    let stamped = |t: SystemTime| {
+        std::fs::File::options()
+            .write(true)
+            .open(&tmp)
+            .and_then(|f| f.set_modified(t))
+            .is_ok()
+    };
+    let ok = tokio::fs::write(&tmp, bytes).await.is_ok()
+        && stamp.is_none_or(stamped)
+        && tokio::fs::rename(&tmp, path).await.is_ok();
     if !ok {
         let _ = tokio::fs::remove_file(&tmp).await;
     }
@@ -442,9 +478,11 @@ pub async fn respond(
         "private, no-cache"
     });
     let etag_value = HeaderValue::from_str(&etag).map_err(|e| ApiError::Internal(e.into()))?;
-    if headers
-        .get(header::IF_NONE_MATCH)
-        .is_some_and(|v| v.as_bytes() == etag.as_bytes())
+    // (Never for a coarse version: its key can outlive a rewrite.)
+    if !vfs::is_coarse(node)
+        && headers
+            .get(header::IF_NONE_MATCH)
+            .is_some_and(|v| v.as_bytes() == etag.as_bytes())
     {
         let mut resp = StatusCode::NOT_MODIFIED.into_response();
         let h = resp.headers_mut();
@@ -773,6 +811,54 @@ mod tests {
         assert_eq!(left.len(), 4);
         assert!(sub.join("f9.webp").exists() && !sub.join("f0.webp").exists());
         assert_eq!(prune_dir(&dir.path().join("missing"), 1), 0);
+    }
+
+    #[tokio::test]
+    async fn coarse_versions_need_a_preview_made_after_their_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.webp");
+        std::fs::write(&p, b"x").unwrap();
+        let written = std::fs::metadata(&p).unwrap().modified().unwrap();
+        let day = Duration::from_secs(86400);
+        let before = Some(written - Duration::from_secs(1));
+        let after = Some(written + Duration::from_secs(1));
+        assert_eq!(read_cached(&p, None).await.as_deref(), Some(&b"x"[..]));
+        assert!(read_cached(&p, before).await.is_some());
+        assert!(read_cached(&p, after).await.is_none());
+        assert!(
+            read_cached(&dir.path().join("missing"), before)
+                .await
+                .is_none()
+        );
+        assert!(fresh(&p, day, None).await && fresh(&p, day, before).await);
+        assert!(!fresh(&p, day, after).await);
+        // Which nodes wait: ours with whole seconds; not hashed ones, and not
+        // ours without an mtime (whose node mtime is just now).
+        let whole = format!("{:x}-{:x}", 16, 1_700_000_000u128 * 1_000_000_000);
+        let n = node("a.jpg", Some(&whole), 16, false);
+        assert_eq!(
+            coarse_cutoff(&n),
+            Some(SystemTime::from(n.mtime) + Duration::from_secs(1))
+        );
+        assert_eq!(coarse_cutoff(&node("a.jpg", Some("10-0"), 16, false)), None);
+        assert_eq!(coarse_cutoff(&node("a.jpg", Some("h1"), 16, true)), None);
+        // A preview is stamped with when its read started.
+        let q = dir.path().join("ab").join("b.webp");
+        let started = written - Duration::from_secs(5);
+        write_cached(&q, b"y", Some(started)).await;
+        let got = std::fs::metadata(&q).unwrap().modified().unwrap();
+        assert_eq!(got, started);
+        assert!(
+            read_cached(&q, Some(started + Duration::from_secs(1)))
+                .await
+                .is_none()
+        );
+        write_cached(&q, b"z", None).await;
+        assert!(
+            read_cached(&q, Some(started + Duration::from_secs(1)))
+                .await
+                .is_some()
+        );
     }
 
     #[test]
