@@ -29,7 +29,10 @@ export async function rename(c: FilesController, e: Entry) {
     const now = to?.slice(to.lastIndexOf('/') + 1);
     if (!had || !to || !now || to !== join(dir, now) || c.listedPath !== dir) return;
     // (It got another name, as "name (2)": the refresh may have been first.)
-    if (c.byName.has(now) && !c.byName.has(e.name)) c.focus = now;
+    if (c.byName.has(now) && !c.byName.has(e.name)) {
+      c.focus = now;
+      c.returnFocus();
+    }
     else c.expectFocus(e.name, now);
   });
 }

@@ -58,8 +58,10 @@ test('the list by keyboard alone: move, select, menu, open, up a folder', async 
   await page.keyboard.press('Home');
   await expect(row('sub')).toBeFocused();
   await page.keyboard.press('Enter');
-  await expect(row('inner.txt')).toBeVisible();
+  await expect(row('inner.txt')).toBeFocused();
   await page.keyboard.press('Backspace');
+  // (Back on the folder we came out of.)
+  await expect(row('sub')).toBeFocused();
   await expect(row('apple.txt')).toBeVisible();
   await ctx.close();
 });

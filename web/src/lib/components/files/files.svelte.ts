@@ -217,8 +217,11 @@ export class FilesController {
       this.entries = r.entries;
       if (this.listedPath !== p) {
         this.details = null;
-        // (Keyboard focus was on an item of the old folder.)
-        this.focus = null;
+        // (Keyboard focus was on an item of the old folder: if the list has
+        // it, it goes to the folder we came out of, or the first item.)
+        const from = this.#cameFrom;
+        this.#cameFrom = null;
+        this.focus = this.listFocused ? (from !== null && this.byName.has(from) ? from : (this.sorted[0]?.name ?? null)) : null;
         this.#run = null;
       }
       this.listedPath = p;
@@ -296,10 +299,14 @@ export class FilesController {
       void this.removeItems(sel ? this.picked : [this.#focusedToDelete(t)!], sel, ev.shiftKey);
     }
     // Up a folder: Backspace (as in a file manager) or Alt+Up.
-    // (Only from the list or the page, not from a button or panel elsewhere.)
-    else if (((ev.key === 'Backspace' && !ev.metaKey && !ev.ctrlKey) || (ev.key === 'ArrowUp' && ev.altKey)) && this.path && inList(t)) {
+    // (Backspace from the page only while the list had focus last: a click
+    // on text elsewhere, like the details panel, leaves focus on the page
+    // too. Alt+Up from the page always.)
+    else if (((ev.key === 'Backspace' && !ev.metaKey && !ev.ctrlKey && inList(t) && ((t !== document.body && t !== null) || this.listFocused)) || (ev.key === 'ArrowUp' && ev.altKey && inList(t))) && this.path) {
       ev.preventDefault();
-      void goto(`/?p=${encodeURIComponent(parent(this.path))}`);
+      // (Keyboard focus stays in the list, on the folder we came out of.)
+      this.#cameFrom = this.path.slice(this.path.lastIndexOf('/') + 1);
+      void goto(`/?p=${encodeURIComponent(parent(this.path))}`, { keepFocus: this.listFocused });
     } else if (ev.key === '?' && !ev.ctrlKey && !ev.metaKey) {
       ev.preventDefault();
       openShortcuts();
@@ -417,6 +424,8 @@ export class FilesController {
    *  focus goes back to the list, not to the page. */
   listFocused = false;
   #lastIndex = 0;
+  /** The folder Backspace left, to focus in its parent. */
+  #cameFrom: string | null = null;
   /** When the focused item `from` goes, focus `to` (its new name). */
   #expect: { from: string; to: string } | null = null;
   expectFocus(from: string | null, to = '') {
@@ -447,8 +456,10 @@ export class FilesController {
   /** Keep keyboard focus on an item as the list changes under it. Run in an
    *  effect: it follows `sorted` and `focus`. */
   keepFocus() {
-    // (The grid's columns change: cards move to other rows, as new elements.)
+    // (The grid's columns change: cards move to other rows, as new elements.
+    // A new listing can move the focused row's element at the same index.)
     void this.cols;
+    void this.sorted;
     const i = this.focusIndex;
     if (i >= 0) this.#lastIndex = i;
     // The focused item went: focus it under its new name, or the one now in
@@ -511,7 +522,8 @@ export class FilesController {
 
   open(e: Entry) {
     const dir = this.listedPath;
-    if (e.is_dir) return void goto(`/?p=${encodeURIComponent(join(dir, e.name))}`);
+    // (Keyboard focus stays in the list rather than going back to the page.)
+    if (e.is_dir) return void goto(`/?p=${encodeURIComponent(join(dir, e.name))}`, { keepFocus: this.listFocused });
     // A snapshot: a refresh (an upload landing, another device) must not
     // shift which file the open viewer shows.
     const viewable = this.sorted.filter((v) => !v.is_dir);

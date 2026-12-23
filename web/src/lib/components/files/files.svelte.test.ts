@@ -329,24 +329,40 @@ describe('keyboard', () => {
     const { goto } = await import('$app/navigation');
     const { shortcuts } = await import('$lib/shortcuts.svelte');
     const { c, stop } = await ready();
-    c.onKeys(key('Backspace'));
-    expect(goto).toHaveBeenCalledWith('/?p=');
-    c.onKeys(key('ArrowUp', { altKey: true }));
+    // (Backspace from a row; from the page itself, only Alt+Up.)
+    const row = document.createElement('div');
+    row.dataset.entry = 'a';
+    document.body.append(row);
+    row.addEventListener('keydown', c.onKeys);
+    row.dispatchEvent(key('Backspace', { bubbles: true }));
+    row.remove();
+    expect(goto).toHaveBeenCalledWith('/?p=', { keepFocus: false });
+    document.body.addEventListener('keydown', c.onKeys);
+    document.body.dispatchEvent(key('Backspace', { bubbles: true }));
+    expect(goto).toHaveBeenCalledTimes(1);
+    document.body.dispatchEvent(key('ArrowUp', { bubbles: true, altKey: true }));
     expect(goto).toHaveBeenCalledTimes(2);
+    // (The list had focus, and its row went with the folder: Backspace too.)
+    c.listFocused = true;
+    document.body.dispatchEvent(key('Backspace', { bubbles: true }));
+    c.listFocused = false;
+    document.body.removeEventListener('keydown', c.onKeys);
+    expect(goto).toHaveBeenCalledTimes(3);
     // (Nor while a dialog is up.)
     const dlg = document.createElement('dialog');
     dlg.setAttribute('open', '');
     document.body.append(dlg);
     c.onKeys(key('Backspace'));
+    c.onKeys(key('ArrowUp', { altKey: true }));
     c.onListKeys(key('ArrowDown'));
-    expect(goto).toHaveBeenCalledTimes(2);
+    expect(goto).toHaveBeenCalledTimes(3);
     dlg.remove();
     // (Not from a button elsewhere on the page, like the details panel's.)
     const button = document.createElement('button');
     document.body.append(button);
     button.addEventListener('keydown', c.onKeys);
     button.dispatchEvent(key('Backspace', { bubbles: true }));
-    expect(goto).toHaveBeenCalledTimes(2);
+    expect(goto).toHaveBeenCalledTimes(3);
     button.remove();
     // (Escape closes a menu that hasn't shown yet.)
     c.openMenuAt(null, { x: 1, y: 1 });
