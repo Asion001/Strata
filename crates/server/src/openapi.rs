@@ -47,6 +47,10 @@ pub struct ErrorBody {
     /// With `code: "exists"`: what is there.
     #[schema(nullable)]
     pub details: Option<Existing>,
+    /// A delete (without `keep_going`) that failed part-way: the trash ids
+    /// of the items it had already moved to the trash, for an undo.
+    #[schema(nullable)]
+    pub trash_ids: Option<Vec<i64>>,
 }
 
 /// An answer with nothing to say.
