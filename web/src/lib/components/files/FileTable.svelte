@@ -20,6 +20,10 @@
   let first = $state(0);
   let last = $state(0);
   let shown = $state(0);
+  let perScreen = $state(1);
+  $effect(() => {
+    c.pageRows = perScreen;
+  });
   const rendered = $derived(c.order.slice(first, last));
   $effect(() => {
     c.cols = 1;
@@ -66,7 +70,7 @@
     {#if !c.loading && c.entries.length === 0}
       <p class="absolute inset-x-0 top-10 text-center text-muted-foreground">This folder is empty. Drop files here or press Upload.</p>
     {/if}
-    <VirtualList bind:this={list} bind:first bind:last bind:shown items={c.sorted} key={(e) => e.name} rowHeight={52}>
+    <VirtualList bind:this={list} bind:first bind:last bind:shown bind:perScreen items={c.sorted} key={(e) => e.name} rowHeight={52}>
       {#snippet row(e: Entry, i: number)}
         {@const on = c.selection.has(e.name)}
         <!-- Keys are on the list (onListKeys); this is the mouse's way in. -->

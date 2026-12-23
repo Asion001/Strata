@@ -83,6 +83,8 @@ export class FilesController {
   focus = $state<string | null>(null);
   /** Items to a row: 1 for the list, more in the grid (set by the view). */
   cols = $state(1);
+  /** Rows in view: what PageUp and PageDown move by. */
+  pageRows = $state(10);
   /** Scrolls the view to the item at an index (set by the view). */
   scrollTo: ((i: number) => void) | null = null;
   /** The upload pickers (set by the toolbar). */
@@ -342,7 +344,7 @@ export class FilesController {
     // keys move, but don't act on one.)
     const away = t !== null && !t.closest('[data-entry]');
     const e = at >= 0 && !away ? this.sorted[at] : undefined;
-    const to = ev.altKey || ev.ctrlKey || ev.metaKey ? null : step(ev.key, at, this.sorted.length, this.cols);
+    const to = ev.altKey || ev.ctrlKey || ev.metaKey ? null : step(ev.key, at, this.sorted.length, this.cols, this.pageRows);
     // (Any other key ends a Shift run; a held Shift repeats its own keydown.)
     if ((to === null || !ev.shiftKey) && ev.key !== 'Shift') this.#run = null;
     if (to !== null) {

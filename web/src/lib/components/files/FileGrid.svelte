@@ -17,6 +17,10 @@
   let first = $state(0);
   let last = $state(0);
   let shown = $state(0);
+  let perScreen = $state(1);
+  $effect(() => {
+    c.pageRows = perScreen;
+  });
   // As many columns as fit, rendered as virtual rows.
   let width = $state(0);
   const cols = $derived(Math.max(2, Math.floor((width - 16) / 172)));
@@ -55,7 +59,7 @@
   {#if !c.loading && c.entries.length === 0}
     <p class="absolute inset-x-0 top-10 text-center text-muted-foreground">This folder is empty. Drop files here or press Upload.</p>
   {/if}
-  <VirtualList bind:this={list} bind:first bind:last bind:shown items={rows} rowHeight={196}>
+  <VirtualList bind:this={list} bind:first bind:last bind:shown bind:perScreen items={rows} rowHeight={196}>
     {#snippet row(items: Entry[], r: number)}
       <div role="row" aria-rowindex={r + 1} class="grid gap-3 px-4 pt-3" style:grid-template-columns="repeat({cols}, minmax(0, 1fr))">
         {#each items as e (e.name)}

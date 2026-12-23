@@ -9,6 +9,7 @@
     first = $bindable(0),
     last = $bindable(0),
     shown = $bindable(0),
+    perScreen = $bindable(1),
     key
   }: {
     items: T[];
@@ -19,6 +20,8 @@
     last?: number;
     /** The first row in view (rendered rows above it are out of sight). */
     shown?: number;
+    /** How many rows fit in view (a page for PageUp/PageDown). */
+    perScreen?: number;
     /** What identifies a row, so its element (and focus) follows it when rows
      *  shift. Default: its index. */
     key?: (item: T) => unknown;
@@ -33,6 +36,7 @@
     first = start;
     last = end;
     shown = Math.min(Math.max(0, items.length - 1), Math.round(scrollTop / rowHeight));
+    perScreen = Math.max(1, Math.floor(height / rowHeight));
   });
 
   /** Scroll just enough to show the row at `i` (rendered on the next tick). */

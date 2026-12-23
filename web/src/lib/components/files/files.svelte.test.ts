@@ -192,6 +192,13 @@ describe('keyboard', () => {
     c.selection.clear();
     c.onListKeys(key('ArrowDown', { shiftKey: true }));
     expect([...c.selection.names].sort()).toEqual(['a', 'b']);
+    // (PageDown moves by the rows in view.)
+    c.pageRows = 1;
+    c.onListKeys(key('PageDown'));
+    expect(c.focus).toBe('c');
+    c.onListKeys(key('PageUp'));
+    expect(c.focus).toBe('b');
+    c.pageRows = 10;
     // (Modifiers other than Shift don't move.)
     c.onListKeys(key('ArrowDown', { ctrlKey: true }));
     expect(c.focus).toBe('b');
