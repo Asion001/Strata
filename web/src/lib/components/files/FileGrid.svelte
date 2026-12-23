@@ -32,6 +32,7 @@
     };
   });
   const menuAt = (e: Entry | null, ev: MouseEvent) => c.onContextMenu(e, ev);
+  $effect(() => c.keepFocus());
 </script>
 
 <div class="flex h-9 shrink-0 items-center gap-3 border-b border-border px-4 text-xs font-medium text-muted-foreground">
@@ -42,7 +43,7 @@
 <!-- One tab stop: the focused card (arrows move, Space selects, Enter opens,
      Shift+F10 or a right-click for its menu; see `?`). -->
 <div class="relative min-h-0 flex-1" bind:clientWidth={width} role="grid" tabindex="-1" aria-label="Files" aria-multiselectable="true" aria-rowcount={rows.length}
-  onkeydown={c.onListKeys} oncontextmenu={(ev) => menuAt(null, ev)}>
+  onkeydown={c.onListKeys} oncontextmenu={(ev) => menuAt(null, ev)} onfocusin={() => (c.listFocused = true)} onfocusout={c.onListFocusOut}>
   {#if !c.loading && c.entries.length === 0}
     <p class="absolute inset-x-0 top-10 text-center text-muted-foreground">This folder is empty. Drop files here or press Upload.</p>
   {/if}

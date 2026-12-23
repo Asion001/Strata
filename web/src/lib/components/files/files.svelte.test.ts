@@ -366,6 +366,40 @@ describe('keyboard', () => {
     stop();
   });
 
+  it('keeps keyboard focus on an item as the list changes under it', async () => {
+    const { c, stop } = await ready();
+    const row = document.createElement('div');
+    row.dataset.entry = 'c';
+    row.tabIndex = -1;
+    document.body.append(row);
+    c.focus = 'b';
+    c.keepFocus();
+    // (b goes: focus moves to what is now in its place, and onto it on screen.)
+    c.listFocused = true;
+    c.entries = c.entries.filter((e) => e.name !== 'b');
+    c.keepFocus();
+    expect(c.focus).toBe('c');
+    await vi.waitFor(() => expect(document.activeElement).toBe(row));
+    // (The last one goes: the one before it.)
+    c.entries = c.entries.filter((e) => e.name !== 'c');
+    c.keepFocus();
+    expect(c.focus).toBe('a');
+    // (Focus that left the list stays where it went.)
+    const out = document.createElement('button');
+    document.body.append(out);
+    const list = document.createElement('div');
+    document.body.append(list);
+    list.addEventListener('focusout', c.onListFocusOut);
+    list.dispatchEvent(new FocusEvent('focusout', { relatedTarget: null }));
+    expect(c.listFocused).toBe(true);
+    list.dispatchEvent(new FocusEvent('focusout', { relatedTarget: out }));
+    expect(c.listFocused).toBe(false);
+    list.remove();
+    row.remove();
+    out.remove();
+    stop();
+  });
+
   it('a right-click opens the menu, but not the event that follows the Menu key', async () => {
     const { c, stop } = await ready();
     const ev = new MouseEvent('contextmenu', { cancelable: true, clientX: 3, clientY: 4 });

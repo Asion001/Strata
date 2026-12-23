@@ -19,14 +19,23 @@ export async function rename(c: FilesController, e: Entry) {
   c.menu = null;
   const dir = c.listedPath;
   const name = await promptDialog({ title: `Rename “${e.name}”`, label: 'New name', value: e.name, confirm: 'Rename' });
-  if (name && name !== e.name) void c.act(() => transfer(c, e, join(dir, e.name), join(dir, name), false, 'Renamed', true));
+  if (!name || name === e.name) return;
+  const had = c.focus === e.name;
+  let to: string | null = null;
+  await c.act(async () => (to = await transfer(c, e, join(dir, e.name), join(dir, name), false, 'Renamed', true)));
+  // (Keyboard focus goes with the item to its new name.)
+  const now = to === null ? null : (to as string).slice((to as string).lastIndexOf('/') + 1);
+  if (had && now !== null && c.listedPath === dir && c.byName.has(now)) c.focus = now;
 }
 
 /** Move or copy one item, asking when its name is taken there. */
-async function transfer(c: FilesController, e: Entry, from: string, to: string, copy: boolean, verb = copy ? 'Copied' : 'Moved', noMerge = false) {
+async function transfer(c: FilesController, e: Entry, from: string, to: string, copy: boolean, verb = copy ? 'Copied' : 'Moved', noMerge = false): Promise<string | null> {
   const { Batch, Stopped, Transfer, partly, keptInside } = await import('./transfer');
   // (A merge is many requests: nothing else starts meanwhile.)
-  if (c.busy) return c.waitForBusy();
+  if (c.busy) {
+    await c.waitForBusy();
+    return null;
+  }
   c.busy = true;
   const batch = new Batch(conflictDialog, undefined, noMerge);
   const x = new Transfer(api, batch, copy);
@@ -41,6 +50,7 @@ async function transfer(c: FilesController, e: Entry, from: string, to: string, 
   if (r !== 'skipped' && r.renamed) toast(`${verb} as “${r.path.slice(r.path.lastIndexOf('/') + 1)}”.`, 'success');
   if (r !== 'skipped' && r.partial) toast(partly([e.name], x.errors), x.errors.length ? 'error' : 'info');
   if (x.keptInside.length) toast(keptInside(x.keptInside), 'info');
+  return r === 'skipped' ? null : r.path;
 }
 
 /** A copy beside it, as "name (2)". */

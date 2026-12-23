@@ -27,6 +27,7 @@
     return () => (c.scrollTo = null);
   });
   const menuAt = (e: Entry | null, ev: MouseEvent) => c.onContextMenu(e, ev);
+  $effect(() => c.keepFocus());
 </script>
 
 {#snippet sortHead(key: SortKey, label: string, cls: string)}
@@ -53,11 +54,11 @@
     <div class="w-8 max-sm:hidden" aria-hidden="true"></div>
   </div>
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="relative min-h-0 flex-1" onkeydown={c.onListKeys} oncontextmenu={(ev) => menuAt(null, ev)}>
+  <div class="relative min-h-0 flex-1" onkeydown={c.onListKeys} oncontextmenu={(ev) => menuAt(null, ev)} onfocusin={() => (c.listFocused = true)} onfocusout={c.onListFocusOut}>
     {#if !c.loading && c.entries.length === 0}
       <p class="absolute inset-x-0 top-10 text-center text-muted-foreground">This folder is empty. Drop files here or press Upload.</p>
     {/if}
-    <VirtualList bind:this={list} bind:first bind:last bind:shown items={c.sorted} rowHeight={52}>
+    <VirtualList bind:this={list} bind:first bind:last bind:shown items={c.sorted} key={(e) => e.name} rowHeight={52}>
       {#snippet row(e: Entry, i: number)}
         {@const on = c.selection.has(e.name)}
         <!-- Keys are on the list (onListKeys); this is the mouse's way in. -->

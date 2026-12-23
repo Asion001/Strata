@@ -398,6 +398,34 @@ export class FilesController {
     return this.focus !== null && rendered.includes(this.focus) ? name === this.focus : name === shown;
   }
 
+  /** Whether keyboard focus is in the list: when a refresh takes away the
+   *  focused element (the item went, or moved to another row of the grid),
+   *  focus goes back to the list, not to the page. */
+  listFocused = false;
+  #lastIndex = 0;
+  onListFocusOut = (ev: FocusEvent) => {
+    // (Focus to nowhere is what a removed element does; leave it on.)
+    const to = ev.relatedTarget as Node | null;
+    if (to && !(ev.currentTarget as HTMLElement).contains(to)) this.listFocused = false;
+  };
+  /** Keep keyboard focus on an item as the list changes under it. Run in an
+   *  effect: it follows `sorted` and `focus`. */
+  keepFocus() {
+    const i = this.focusIndex;
+    if (i >= 0) this.#lastIndex = i;
+    // The focused item went: focus the one now in its place.
+    else if (this.focus !== null) {
+      this.focus = this.sorted[Math.min(this.#lastIndex, this.sorted.length - 1)]?.name ?? null;
+      this.#run = null;
+    }
+    const name = this.focus;
+    if (name === null || !this.listFocused) return;
+    void tick().then(() => {
+      const a = document.activeElement;
+      if (this.focus === name && (a === null || a === document.body)) entryEl(name)?.focus({ preventScroll: true });
+    });
+  }
+
   /** Open the menu for `e` (null: for the folder), at a pointer's position
    *  or, from the keyboard, beside the focused item. A right-click on an
    *  item that is part of a selection acts on the selection, unless `only`

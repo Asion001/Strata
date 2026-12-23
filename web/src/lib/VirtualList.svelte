@@ -8,7 +8,8 @@
     row,
     first = $bindable(0),
     last = $bindable(0),
-    shown = $bindable(0)
+    shown = $bindable(0),
+    key
   }: {
     items: T[];
     rowHeight?: number;
@@ -18,6 +19,9 @@
     last?: number;
     /** The first row in view (rendered rows above it are out of sight). */
     shown?: number;
+    /** What identifies a row, so its element (and focus) follows it when rows
+     *  shift. Default: its index. */
+    key?: (item: T) => unknown;
   } = $props();
   let viewport: HTMLDivElement;
   let scrollTop = $state(0);
@@ -42,7 +46,7 @@
 
 <div class="viewport" bind:this={viewport} bind:clientHeight={height} onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)}>
   <div style="height: {items.length * rowHeight}px; position: relative;">
-    {#each items.slice(start, end) as item, i (start + i)}
+    {#each items.slice(start, end) as item, i (key ? key(item) : start + i)}
       <div class="slot" style="top: {(start + i) * rowHeight}px; height: {rowHeight}px">
         {@render row(item, start + i)}
       </div>
