@@ -44,6 +44,7 @@
   /* Above the tab bar on phones, clear of the corner on wider screens. */
   .uploads { bottom: 1rem; }
   @media (width < 48rem) {
-    .uploads { bottom: calc(72px + env(safe-area-inset-bottom)); }
+    /* (Above the tab bar, and clear of the + button or the selection bar.) */
+    .uploads { bottom: calc(72px + 5rem + env(safe-area-inset-bottom)); }
   }
 </style>

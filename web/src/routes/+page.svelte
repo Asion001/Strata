@@ -12,6 +12,10 @@
   import UploadPanel from '$lib/components/files/UploadPanel.svelte';
   import DropOverlay from '$lib/components/files/DropOverlay.svelte';
   import SearchResults from '$lib/components/files/SearchResults.svelte';
+  import PlusIcon from '@lucide/svelte/icons/plus';
+  import CloudOffIcon from '@lucide/svelte/icons/cloud-off';
+  import FolderXIcon from '@lucide/svelte/icons/folder-x';
+  import Button, { buttonClass } from '$lib/components/ui/button/button.svelte';
 
   const c = new FilesController(() => page.url);
   c.start();
@@ -64,11 +68,32 @@
   {#if c.hits}
     <SearchResults {c} hits={c.hits} />
   {:else if c.error}
-    <p class="p-4 text-destructive">{c.error}</p>
+    <div class="grid flex-1 content-start justify-items-center gap-3 px-6 pt-16 text-center" role="alert">
+      {#if c.missing}
+        <FolderXIcon class="size-10 text-muted-foreground" aria-hidden="true" />
+        <p class="font-medium">This folder isn't here</p>
+        <p class="max-w-sm text-sm text-muted-foreground">It may have been moved, renamed or deleted.</p>
+        <a class={buttonClass('outline')} href="/">Go to Home</a>
+      {:else}
+        <CloudOffIcon class="size-10 text-muted-foreground" aria-hidden="true" />
+        <p class="font-medium">Couldn't load this folder</p>
+        <p class="max-w-sm text-sm text-muted-foreground">{c.error}</p>
+        <Button variant="outline" onclick={() => c.load()} disabled={c.loading}>Try again</Button>
+      {/if}
+    </div>
   {:else if c.view === 'list'}
     <FileTable {c} />
   {:else}
     <FileGrid {c} />
+  {/if}
+
+  <!-- Phones: adding is a thumb's reach away (the folder menu, as a sheet). -->
+  {#if !c.selection.size && !c.hits && !c.error && !(c.mount?.offline)}
+    <button type="button" aria-label="Add" aria-haspopup="menu"
+      class="absolute right-4 bottom-4 z-10 grid size-14 place-items-center rounded-2xl bg-primary text-primary-foreground shadow-lg active:scale-95 sm:hidden"
+      onclick={(ev) => { const r = ev.currentTarget.getBoundingClientRect(); c.openMenuAt(null, { x: r.right, y: r.top }); }}>
+      <PlusIcon class="size-6" />
+    </button>
   {/if}
 
   <UploadPanel />

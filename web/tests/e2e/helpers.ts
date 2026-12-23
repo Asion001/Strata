@@ -1,4 +1,4 @@
-import { expect, type Browser, type BrowserContext, type Page } from '@playwright/test';
+import { expect, type Browser, type BrowserContext, type BrowserContextOptions, type Page } from '@playwright/test';
 import { blake3 } from 'hash-wasm';
 
 export const enabled = !!process.env.STRATA_E2E_PASSWORD;
@@ -13,8 +13,8 @@ export async function login(page: Page) {
   await expect(page).toHaveURL(/\/(\?.*)?$/);
 }
 
-export async function newSession(browser: Browser): Promise<{ ctx: BrowserContext; page: Page }> {
-  const ctx = await browser.newContext();
+export async function newSession(browser: Browser, opts: BrowserContextOptions = {}): Promise<{ ctx: BrowserContext; page: Page }> {
+  const ctx = await browser.newContext(opts);
   const page = await ctx.newPage();
   await login(page);
   return { ctx, page };

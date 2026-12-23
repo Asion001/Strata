@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import type { Entry } from '$lib/api';
   import { thumbUrl } from '$lib/api';
   import { bytes, join, isImage } from '$lib/format';
@@ -6,6 +7,7 @@
   import VirtualList from '$lib/VirtualList.svelte';
   import FileIcon from './FileIcon.svelte';
   import SelectAll from './SelectAll.svelte';
+  import EmptyState from './EmptyState.svelte';
   import SortMenu from './SortMenu.svelte';
   import EntryCheck from './EntryCheck.svelte';
   import MoreButton from './MoreButton.svelte';
@@ -43,12 +45,25 @@
     c.noteFocus();
   });
   $effect(() => c.keepFocus());
+  // A folder opens where it was left.
+  // (Once the width is known, and there are rows: with the fallback columns
+  // the rows, and so the offset, would be wrong; an empty list can't hold it.)
+  const ready = $derived(width > 0 && c.entries.length > 0);
+  $effect(() => {
+    const at = c.scrollKey;
+    if (ready)
+      untrack(() => {
+        const y = c.scrolls.get(at) ?? 0;
+        list?.setScroll(y);
+        c.scrolledTo(Math.ceil(y / 196) * cols);
+      });
+  });
 </script>
 
 <svelte:document onpointerdown={c.onPointerDown} />
 
 <div class="flex h-9 shrink-0 items-center gap-3 border-b border-border px-4 text-xs font-medium text-muted-foreground">
-  <SelectAll {c} />
+  <SelectAll {c} class={cn(!c.selection.size && '[@media(hover:none)]:hidden')} />
   <span class="mr-auto">{c.sorted.length} items</span>
   <SortMenu {c} />
 </div>
@@ -56,10 +71,10 @@
      Shift+F10 or a right-click for its menu; see `?`). -->
 <div class="relative min-h-0 flex-1 outline-none" bind:clientWidth={width} role="grid" tabindex="-1" aria-label="Files" aria-multiselectable="true" aria-rowcount={rows.length}
   onkeydown={c.onListKeys} oncontextmenu={(ev) => menuAt(null, ev)} onfocusin={() => (c.listFocused = true)} onfocusout={c.onListFocusOut}>
-  {#if !c.loading && c.entries.length === 0}
-    <p class="absolute inset-x-0 top-10 text-center text-muted-foreground">This folder is empty. Drop files here or press Upload.</p>
+  {#if c.entries.length === 0}
+    <EmptyState {c} />
   {/if}
-  <VirtualList bind:this={list} bind:first bind:last bind:shown bind:perScreen items={rows} rowHeight={196}>
+  <VirtualList bind:this={list} bind:first bind:last bind:shown bind:perScreen items={rows} rowHeight={196} class="max-sm:pb-24" onscrolled={(y) => c.scrolls.set(c.scrollKey, y)}>
     {#snippet row(items: Entry[], r: number)}
       <div role="row" aria-rowindex={r + 1} class="grid gap-3 px-4 pt-3" style:grid-template-columns="repeat({cols}, minmax(0, 1fr))">
         {#each items as e (e.name)}
@@ -85,7 +100,7 @@
               </div>
               <MoreButton {c} {e} class="-mr-1" />
             </div>
-            <EntryCheck {c} {e} class={cn('absolute top-2 left-2 size-5 rounded opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100', on && 'opacity-100')} />
+            <EntryCheck {c} {e} class={cn('absolute top-2 left-2 size-5 rounded opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:hidden', (on || c.selection.size) && 'opacity-100 [@media(hover:none)]:block')} />
           </div>
         {/each}
       </div>

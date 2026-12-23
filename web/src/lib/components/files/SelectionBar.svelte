@@ -11,7 +11,8 @@
   const mounts = $derived(c.picked.filter((e) => e.mount_id).length);
 </script>
 
-<div class="flex items-center gap-2 border-b border-border bg-accent/60 px-4 py-1.5 text-sm" role="toolbar" aria-label="Selected items">
+<!-- At the top on wide screens; on a phone, docked at the bottom by the thumb. -->
+<div class="flex items-center gap-2 border-b border-border bg-accent/60 px-4 py-1.5 text-sm max-sm:order-last max-sm:gap-1 max-sm:border-t max-sm:border-b-0 max-sm:bg-card max-sm:px-2 max-sm:py-2 max-sm:[&_button]:size-10" role="toolbar" aria-label="Selected items">
   <Button variant="ghost" size="icon" class="size-8" aria-label="Clear selection" onclick={() => c.selection.clear()}><XIcon /></Button>
   <span class="mr-auto font-medium" aria-live="polite">{c.selection.size} selected</span>
   {#if c.picked.length === 1}

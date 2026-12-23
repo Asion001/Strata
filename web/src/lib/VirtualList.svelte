@@ -10,7 +10,9 @@
     last = $bindable(0),
     shown = $bindable(0),
     perScreen = $bindable(1),
-    key
+    key,
+    onscrolled,
+    class: className = ''
   }: {
     items: T[];
     rowHeight?: number;
@@ -25,6 +27,10 @@
     /** What identifies a row, so its element (and focus) follows it when rows
      *  shift. Default: its index. */
     key?: (item: T) => unknown;
+    /** After each scroll, with the new offset. */
+    onscrolled?: (top: number) => void;
+    /** For the scrolling element (room at the end, say). */
+    class?: string;
   } = $props();
   let viewport: HTMLDivElement;
   let scrollTop = $state(0);
@@ -46,9 +52,15 @@
     else if (top + rowHeight > viewport.scrollTop + height) viewport.scrollTop = top + rowHeight - height;
     scrollTop = viewport.scrollTop;
   }
+
+  /** Scroll to an offset (one saved from `onscrolled`). */
+  export function setScroll(top: number) {
+    viewport.scrollTop = top;
+    scrollTop = viewport.scrollTop;
+  }
 </script>
 
-<div class="viewport" bind:this={viewport} bind:clientHeight={height} onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)}>
+<div class="viewport {className}" bind:this={viewport} bind:clientHeight={height} onscroll={(e) => { scrollTop = e.currentTarget.scrollTop; onscrolled?.(scrollTop); }}>
   <div style="height: {items.length * rowHeight}px; position: relative;">
     {#each items.slice(start, end) as item, i (key ? key(item) : start + i)}
       <div class="slot" style="top: {(start + i) * rowHeight}px; height: {rowHeight}px">
