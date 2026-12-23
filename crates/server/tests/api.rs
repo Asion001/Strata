@@ -1166,6 +1166,7 @@ fn state_dir_inside_storage_base_is_refused() {
         busy_wait_ms: 60_000,
         preview_workers: 2,
         preview_cache_mb: 1024,
+        upload_parts_mb: 1024,
     };
     assert!(cfg.clone().checked().is_err());
     cfg.data_dir = "/var/lib/strata".into();

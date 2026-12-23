@@ -8,6 +8,7 @@ pub mod config;
 pub mod conflicts;
 pub mod connections;
 pub mod error;
+pub mod favorites;
 pub mod files;
 pub mod health;
 pub mod journal;
