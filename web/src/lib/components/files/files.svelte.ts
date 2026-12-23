@@ -374,15 +374,16 @@ export class FilesController {
 
   /** Open the menu for `e` (null: for the folder), at a pointer's position
    *  or, from the keyboard, beside the focused item. A right-click on an
-   *  item that is part of a selection acts on the selection. */
-  openMenuAt(e: Entry | null, at: { x: number; y: number } | null) {
+   *  item that is part of a selection acts on the selection, unless `only`
+   *  (an item's own ⋯ button is always for that item). */
+  openMenuAt(e: Entry | null, at: { x: number; y: number } | null, only = false) {
     let point = at;
     if (!point) {
       const r = (e && entryEl(e.name))?.getBoundingClientRect();
       point = r ? { x: r.left + Math.min(r.width / 2, 48), y: r.top + Math.min(r.height, 40) } : { x: window.innerWidth / 2, y: window.innerHeight / 3 };
     }
     if (e) this.focus = e.name;
-    if (e && this.selection.size > 1 && this.selection.has(e.name)) this.menu = { kind: 'selection', ...point };
+    if (e && !only && this.selection.size > 1 && this.selection.has(e.name)) this.menu = { kind: 'selection', ...point };
     else if (e) this.menu = { kind: 'entry', e, ...point };
     else this.menu = { kind: 'empty', ...point };
   }

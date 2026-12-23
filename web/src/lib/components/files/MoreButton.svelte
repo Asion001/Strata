@@ -17,7 +17,7 @@
   onclick={(ev) => {
     ev.stopPropagation();
     const r = ev.currentTarget.getBoundingClientRect();
-    c.openMenuAt(e, { x: r.right, y: r.bottom + 4 });
+    c.openMenuAt(e, { x: r.right, y: r.bottom + 4 }, true);
   }}>
   <EllipsisIcon />
 </button>

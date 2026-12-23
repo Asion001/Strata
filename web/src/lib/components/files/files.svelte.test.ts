@@ -276,6 +276,9 @@ describe('keyboard', () => {
     c.selection.toggle('b');
     c.openMenuAt(c.byName.get('a')!, { x: 5, y: 6 });
     expect(c.menu).toEqual({ kind: 'selection', x: 5, y: 6 });
+    // (An item's own ⋯ button is for that item.)
+    c.openMenuAt(c.byName.get('a')!, { x: 5, y: 6 }, true);
+    expect(c.menu).toMatchObject({ kind: 'entry', e: { name: 'a' } });
     c.openMenuAt(c.byName.get('c')!, { x: 5, y: 6 });
     expect(c.menu).toMatchObject({ kind: 'entry', e: { name: 'c' } });
     c.closeMenu();
