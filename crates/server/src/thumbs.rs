@@ -15,7 +15,7 @@ use crate::mounts::{self, Mount};
 use crate::state::AppState;
 use crate::vfs::{self, Node};
 
-const MAX_SOURCE: i64 = 64 * 1024 * 1024;
+pub const MAX_SOURCE: i64 = 64 * 1024 * 1024;
 
 #[derive(Deserialize)]
 pub struct ThumbQuery {

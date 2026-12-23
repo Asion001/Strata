@@ -72,6 +72,8 @@ pub struct Inner {
     pub rescans: DashMap<(i64, String), ()>,
     /// Background rescans allowed to run at once (see `vfs::maybe_scan`).
     pub rescan_slots: Arc<tokio::sync::Semaphore>,
+    /// This installation's random name (see `nc::dav`).
+    pub instance: String,
     /// Server-local folder for chunks of uploads into raw volumes
     /// (`<staging>/<upload id>/<chunk hash>`).
     pub staging: std::path::PathBuf,
@@ -95,6 +97,9 @@ impl AppState {
 
     pub async fn with_pool(cfg: Config, db: PgPool) -> Result<Self> {
         sqlx::migrate!("./migrations").run(&db).await?;
+        let instance = sqlx::query_scalar("SELECT name FROM instance")
+            .fetch_one(&db)
+            .await?;
         std::fs::create_dir_all(&cfg.data_dir)?;
         std::fs::create_dir_all(&cfg.local_base)?;
         // Now that both exist, compare real paths (symlinks, `..`) too.
@@ -129,6 +134,7 @@ impl AppState {
             lock_permits: Arc::new(tokio::sync::Semaphore::new(8)),
             rescans: DashMap::new(),
             rescan_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            instance,
             staging,
         }));
         crate::health::load(&st).await?;
