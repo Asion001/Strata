@@ -114,8 +114,10 @@ export function pickPreview(name: string, content: string, image: string) {
 export function previewUrl(path: string) {
   return pickPreview(path, contentUrl(path), imageUrl(path));
 }
-export function thumbUrl(path: string, etag: string | null, size = 128) {
-  return `/api/files/thumb?path=${enc(path)}&size=${size}&v=${enc(etag ?? '')}`;
+/** A preview: `s` for tiles (short edge 320 px), `m` for the viewer (fits
+ *  2048 px). `etag` makes the URL change with the file, so it is cached for good. */
+export function thumbUrl(path: string, etag: string | null, tier: 's' | 'm' = 's') {
+  return `/api/files/thumb?path=${enc(path)}&tier=${tier}&v=${enc(etag ?? '')}`;
 }
 
 /** The session is gone (401): this device no longer opens offline as that

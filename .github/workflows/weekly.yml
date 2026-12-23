@@ -24,6 +24,10 @@ jobs:
     timeout-minutes: 300
     env:
       CARGO_TERM_COLOR: always
+      # Some mutants never stop allocating (`cut` returning 0 cuts empty
+      # chunks forever) and took the whole runner down. With 4 GiB per test
+      # process they abort instead, which counts as caught.
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: prlimit --data=4294967296
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
