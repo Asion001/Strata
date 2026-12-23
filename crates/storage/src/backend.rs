@@ -33,8 +33,12 @@ pub const TRASH_DIR: &str = ".strata-trash";
 /// Does a `/`-separated path contain a reserved folder of local connections
 /// (atomic-write staging or the trash)?
 pub fn has_reserved_component(path: &str) -> bool {
-    path.split('/')
-        .any(|c| c == ATOMIC_TMP_DIR || c == TRASH_DIR)
+    path.split('/').any(is_reserved_name)
+}
+
+/// Is this one of local connections' reserved folder names?
+pub fn is_reserved_name(name: &str) -> bool {
+    name == ATOMIC_TMP_DIR || name == TRASH_DIR
 }
 
 /// Errors that mean "this folder exists but we may not write to it".
