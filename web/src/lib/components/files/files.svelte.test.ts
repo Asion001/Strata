@@ -232,6 +232,19 @@ describe('keyboard', () => {
     input.dispatchEvent(key('a', { bubbles: true }));
     expect(c.focus).toBe('c');
     input.remove();
+    // (A row's own checkbox, focused by a click, still moves on arrows.)
+    const row = document.createElement('div');
+    row.dataset.entry = 'x';
+    const box = document.createElement('input');
+    box.tabIndex = -1;
+    row.append(box);
+    document.body.append(row);
+    box.addEventListener('keydown', (e) => c.onListKeys(e));
+    box.dispatchEvent(key('Home', { bubbles: true }));
+    expect(c.focus).toBe('a');
+    box.dispatchEvent(key('End', { bubbles: true }));
+    expect(c.focus).toBe('c');
+    row.remove();
     // (Nor from a button that has focus: Enter is the button's.)
     const button = document.createElement('button');
     document.body.append(button);

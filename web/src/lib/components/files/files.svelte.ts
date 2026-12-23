@@ -297,8 +297,14 @@ export class FilesController {
     if (this.menu || ev.defaultPrevented) return;
     const t = ev.target as HTMLElement | null;
     // (Not from a field, nor a button or link that has focus after a click:
-    // Enter and Space are theirs.)
-    if (t?.closest('input, textarea, select, button, a, [contenteditable]')) return;
+    // Enter and Space are theirs. A row's own checkbox and buttons are out of
+    // the tab order, so focus lands there only from a click: other keys still
+    // move in the list.)
+    const control = t?.closest<HTMLElement>('input, textarea, select, button, a, [contenteditable]');
+    if (control) {
+      const inRow = control.tabIndex === -1 && control.closest('[data-entry]');
+      if (!inRow || ev.key === 'Enter' || ev.key === ' ') return;
+    }
     const at = this.focusIndex;
     const e = at >= 0 ? this.sorted[at] : undefined;
     const to = ev.altKey || ev.ctrlKey || ev.metaKey ? null : step(ev.key, at, this.sorted.length, this.cols);

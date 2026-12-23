@@ -3,13 +3,14 @@
 
 const HOLD = 500;
 const SLOP = 10;
+// (How long after the finger lifts its click may still come.)
+const AFTER = 400;
 
 /** Svelte action: `cb` at the press point after holding still `HOLD` ms. The
  *  click that ends the press is swallowed. */
 export function longPress(node: HTMLElement, cb: (x: number, y: number) => void) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let start: { x: number; y: number } | null = null;
-  let fired = false;
   const cancel = () => {
     clearTimeout(timer);
     timer = undefined;
@@ -18,11 +19,11 @@ export function longPress(node: HTMLElement, cb: (x: number, y: number) => void)
   const down = (e: PointerEvent) => {
     if (e.pointerType !== 'touch') return;
     cancel();
-    fired = false;
     start = { x: e.clientX, y: e.clientY };
     timer = setTimeout(() => {
       if (!start) return;
-      fired = true;
+      unswallow?.();
+      swallow();
       cb(start.x, start.y);
       cancel();
     }, HOLD);
@@ -30,11 +31,32 @@ export function longPress(node: HTMLElement, cb: (x: number, y: number) => void)
   const move = (e: PointerEvent) => {
     if (start && Math.hypot(e.clientX - start.x, e.clientY - start.y) > SLOP) cancel();
   };
-  const click = (e: MouseEvent) => {
-    if (!fired) return;
-    fired = false;
-    e.stopPropagation();
-    e.preventDefault();
+  // The click that ends the press can land on whatever the callback put
+  // under the finger (the menu's backdrop), so it is swallowed page-wide,
+  // until a moment after the finger lifts.
+  let unswallow: (() => void) | undefined;
+  const swallow = () => {
+    let t: ReturnType<typeof setTimeout> | undefined;
+    const eat = (e: MouseEvent) => {
+      e.stopPropagation();
+      e.preventDefault();
+      done();
+    };
+    const lifted = () => {
+      clearTimeout(t);
+      t = setTimeout(done, AFTER);
+    };
+    const done = () => {
+      clearTimeout(t);
+      document.removeEventListener('click', eat, true);
+      document.removeEventListener('pointerup', lifted, true);
+      document.removeEventListener('pointercancel', lifted, true);
+      unswallow = undefined;
+    };
+    document.addEventListener('click', eat, true);
+    document.addEventListener('pointerup', lifted, true);
+    document.addEventListener('pointercancel', lifted, true);
+    unswallow = done;
   };
   // (Where the browser has its own long-press menu event, that one wins.)
   const native = () => cancel();
@@ -43,7 +65,6 @@ export function longPress(node: HTMLElement, cb: (x: number, y: number) => void)
   node.addEventListener('pointerup', cancel);
   node.addEventListener('pointercancel', cancel);
   node.addEventListener('contextmenu', native);
-  node.addEventListener('click', click, true);
   return {
     update(next: (x: number, y: number) => void) {
       cb = next;
@@ -55,7 +76,7 @@ export function longPress(node: HTMLElement, cb: (x: number, y: number) => void)
       node.removeEventListener('pointerup', cancel);
       node.removeEventListener('pointercancel', cancel);
       node.removeEventListener('contextmenu', native);
-      node.removeEventListener('click', click, true);
+      unswallow?.();
     }
   };
 }
