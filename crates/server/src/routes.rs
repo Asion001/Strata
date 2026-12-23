@@ -9,7 +9,9 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::state::AppState;
-use crate::{auth, connections, files, journal, mounts, shares, thumbs, trash, uploads};
+use crate::{
+    app_passwords, auth, connections, files, journal, mounts, previews, shares, trash, uploads,
+};
 
 /// Marks a response that must not be compressed on the fly: file contents,
 /// which are read in byte ranges (compressing would drop the Content-Length
@@ -81,6 +83,15 @@ pub fn router(st: AppState) -> Router {
         .route("/auth/logout", post(auth::logout))
         .route("/auth/me", get(auth::me))
         .route("/auth/password", post(auth::change_password))
+        .route("/app-passwords", get(app_passwords::list))
+        .route(
+            "/app-passwords/{id}",
+            axum::routing::delete(app_passwords::delete),
+        )
+        .route(
+            "/connect/{flow}",
+            get(app_passwords::flow_info).post(app_passwords::flow_allow),
+        )
         .route(
             "/admin/users",
             get(auth::list_users).post(auth::admin_create_user),
@@ -113,7 +124,7 @@ pub fn router(st: AppState) -> Router {
                 .put(files::put_content)
                 .layer(DefaultBodyLimit::max(files::MAX_EDIT_BYTES + 1)),
         )
-        .route("/files/thumb", get(thumbs::get))
+        .route("/files/thumb", get(previews::get))
         .route("/files/image", get(files::image))
         .route("/files/mkdir", post(files::mkdir))
         .route("/files/move", post(files::move_))
@@ -167,6 +178,7 @@ pub fn router(st: AppState) -> Router {
             )),
         )
         .nest("/api", api)
+        .merge(crate::nc::router())
         .fallback_service(static_files)
         .layer(
             CompressionLayer::new().gzip(true).compress_when(
