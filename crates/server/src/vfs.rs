@@ -106,7 +106,7 @@ pub async fn lock_volumes(st: &AppState, ids: &[i64]) -> ApiResult<VolumeLock> {
         .clone()
         .acquire_owned()
         .await
-        .map_err(|e| ApiError::Internal(e.into()))?;
+        .expect("the permits are never closed");
     let mut tx = st.db.begin().await?;
     for id in &ids {
         sqlx::query("SELECT pg_advisory_xact_lock(1398035009, $1::int4)")
@@ -1017,10 +1017,8 @@ pub async fn read_stream(
         static WARNED: std::sync::LazyLock<dashmap::DashSet<i64>> =
             std::sync::LazyLock::new(dashmap::DashSet::new);
         if start > 0 && WARNED.insert(m.connection_id) {
-            tracing::warn!(
-                "connection {}: no range reads; ranges are read from the start",
-                m.connection_id
-            );
+            let id = m.connection_id;
+            tracing::warn!("connection {id}: no range reads; ranges are read from the start");
         }
         let reader = reader(false).await?;
         let s = reader.into_bytes_stream(..).await?;
