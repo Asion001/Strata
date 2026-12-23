@@ -4,4 +4,5 @@
 
 pub mod dav;
 pub mod ocs;
+pub mod search;
 pub mod xml;
