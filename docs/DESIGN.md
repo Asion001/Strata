@@ -361,6 +361,14 @@ browsing, previews, downloads, uploads (large ones in parts) and changes work.
     count towards a cap per user (`STRATA_UPLOAD_PARTS_MB`). Put together, they
     go the same way as an upload in one piece. The answer is kept, so an app
     that lost it and asks again gets the same one, never a second copy.
+  * *Search and the media tab* (`SEARCH`) are one query over the listings of
+    the user's mounts. A file's type is told by its name, so a search for
+    `image/%` asks for the extensions that have such a type. Folders on raw
+    storage that were never opened aren't in the listings, so not found
+    (as in the web app's search).
+  * *Favorites* (`favorites`) belong to a user and to the row of the item,
+    which stays with it through renames and moves; a move to other storage
+    takes them along. Deleting the item ends them.
   * *A photo keeps its own date* (`X-OC-MTime`), on local raw folders also on
     disk, except where the storage can't be told one (S3 raw).
   * *Move, copy, delete* follow the web app's rules: what is replaced or deleted

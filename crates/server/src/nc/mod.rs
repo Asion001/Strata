@@ -11,6 +11,7 @@ mod login;
 mod ocs;
 pub mod parts;
 mod preview;
+mod search;
 mod write;
 
 use axum::Router;

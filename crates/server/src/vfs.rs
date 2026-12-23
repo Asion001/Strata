@@ -1137,7 +1137,7 @@ pub fn entry_version(m: &Mount, e: &Entry) -> String {
     version_of(m.is_hashed(), e.size, e.etag.as_deref())
 }
 
-fn version_of(hashed: bool, size: i64, etag: Option<&str>) -> String {
+pub fn version_of(hashed: bool, size: i64, etag: Option<&str>) -> String {
     match etag {
         Some(e) if hashed => e.into(),
         _ => {
@@ -1808,6 +1808,60 @@ pub async fn note_written(
     Ok(now)
 }
 
+/// Date the file at `rel`, unless it isn't `node` any more. Only where the
+/// storage keeps dates of ours.
+pub async fn set_date(
+    st: &AppState,
+    m: &Mount,
+    rel: &str,
+    node: &Node,
+    t: DateTime<Utc>,
+) -> ApiResult<()> {
+    let changed = || ApiError::Unavailable("the file has just changed; try again".into());
+    if m.is_hashed() {
+        let lock = lock_volume(st, m.volume_id).await?;
+        let (parent, name) = paths::split(rel).ok_or(ApiError::NotFound)?;
+        let r = sqlx::query(
+            "UPDATE nodes SET mtime = $4
+             WHERE volume_id = $1 AND parent = $2 AND name = $3 AND NOT is_dir
+               AND etag IS NOT DISTINCT FROM $5",
+        )
+        .bind(m.volume_id)
+        .bind(parent)
+        .bind(name)
+        .bind(t)
+        .bind(&node.etag)
+        .execute(&st.db)
+        .await?;
+        if r.rows_affected() == 0 {
+            return Err(changed());
+        }
+        journal::record_volume(st, m.volume_id, vec![Change::modify(rel)]).await?;
+        return lock.release().await;
+    }
+    if m.connection_kind != "local" {
+        return Err(ApiError::Forbidden);
+    }
+    let lock = lock_overlapping_raw(st, m).await?;
+    if version(&stat(st, m, rel).await?) != version(node) {
+        return Err(changed());
+    }
+    if node.mtime.timestamp() == t.timestamp() {
+        return lock.release().await;
+    }
+    set_raw_mtime(st, m, rel, t).await;
+    let now = stat(st, m, rel).await?;
+    // (Some storage keeps it less exactly, or not so late a one: that is as
+    // well as it can.)
+    if version(&now) == version(node) {
+        return Err(ApiError::Forbidden);
+    }
+    cache_node(st, m, rel, &now).await?;
+    journal::record_volume(st, m.volume_id, vec![Change::modify(rel)]).await?;
+    lock.release().await?;
+    Ok(())
+}
+
 /// Give a file just written to a local folder its own date. (The file is
 /// saved either way: if this fails, it has the time of the write.)
 async fn set_raw_mtime(st: &AppState, m: &Mount, rel: &str, t: DateTime<Utc>) {
@@ -2176,6 +2230,7 @@ async fn move_tree(
     if !is_dir {
         let before = stat(st, sm, srel).await?;
         copy_tree(st, sm, srel, dm, drel, false).await?; // verified copy
+        crate::favorites::carry(st, (sm, srel), (dm, drel)).await?;
         // Delete only the version we copied; an edit made meanwhile is kept.
         return Ok(if delete_if_unchanged(st, sm, srel, &before).await? {
             0
@@ -2184,6 +2239,7 @@ async fn move_tree(
         });
     }
     mkdir_in(st, dm, drel).await?;
+    crate::favorites::carry(st, (sm, srel), (dm, drel)).await?;
     let mut left = 0;
     for c in children(st, sm, srel).await? {
         let s = paths::join(srel, &c.name);

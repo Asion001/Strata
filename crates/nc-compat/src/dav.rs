@@ -61,6 +61,45 @@ impl PropFind {
     }
 }
 
+/// What a PROPPATCH changes, in its order: a property, and its new value
+/// (`None`: removed).
+pub fn parse_patch(body: &str) -> Result<Vec<(Name, Option<String>)>, BadXml> {
+    let root = xml::parse(body)?;
+    if !root.is(DAV, "propertyupdate") {
+        return Err(BadXml);
+    }
+    let mut l = Vec::new();
+    for c in &root.children {
+        let set = c.is(DAV, "set");
+        if !set && !c.is(DAV, "remove") {
+            return Err(BadXml);
+        }
+        for p in &c.child(DAV, "prop").ok_or(BadXml)?.children {
+            l.push(((p.ns.clone(), p.name.clone()), set.then(|| p.text.clone())));
+        }
+    }
+    if l.is_empty() || l.len() > MAX_PROPS {
+        return Err(BadXml);
+    }
+    Ok(l)
+}
+
+/// The whole answer to a PROPPATCH of `href`: how it went for each property.
+pub fn patched(href: &str, went: &[(Name, &str)]) -> String {
+    let mut out = start();
+    out.push_str("<d:response><d:href>");
+    escape_into(&mut out, href);
+    out.push_str("</d:href>");
+    for ((ns, name), status) in went {
+        let mut p = String::new();
+        element(&mut p, ns, name, None);
+        propstat(&mut out, &p, status);
+    }
+    out.push_str("</d:response>");
+    out.push_str(END);
+    out
+}
+
 /// A property's value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
@@ -272,6 +311,32 @@ mod tests {
         );
         assert!(!one(&names(&[(NC, "note")])).contains("200 OK"));
         assert!(one(&names(&[])).contains("<d:prop></d:prop>"));
+    }
+
+    #[test]
+    fn patches() {
+        let p = |inner: &str| {
+            parse_patch(&format!(
+                "<d:propertyupdate xmlns:d=\"DAV:\" xmlns:oc=\"{OC}\">{inner}</d:propertyupdate>"
+            ))
+        };
+        let fav = (OC.to_string(), "favorite".to_string());
+        assert_eq!(
+            p(
+                "<d:set><d:prop><oc:favorite>1</oc:favorite></d:prop></d:set>\
+               <d:remove><d:prop><oc:favorite/></d:prop></d:remove>"
+            ),
+            Ok(vec![(fav.clone(), Some("1".into())), (fav.clone(), None)])
+        );
+        let many = format!("<d:set><d:prop>{}</d:prop></d:set>", "<d:a/>".repeat(201));
+        for bad in ["", "<d:set/>", "<d:x/>", &many] {
+            assert_eq!(p(bad), Err(BadXml), "{bad:.40}");
+        }
+        assert_eq!(parse_patch("<x/>"), Err(BadXml));
+        assert!(patched("/a&b", &[(fav, "200 OK")]).ends_with(
+            "<d:response><d:href>/a&amp;b</d:href><d:propstat><d:prop><oc:favorite/></d:prop>\
+             <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>\n"
+        ));
     }
 
     #[test]
