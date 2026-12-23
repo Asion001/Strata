@@ -618,7 +618,8 @@ impl Server {
                 let unreferenced = "SELECT b.volume_id, b.hash FROM blobs b WHERE
                       NOT EXISTS (SELECT 1 FROM nodes n WHERE n.volume_id = b.volume_id AND n.chunks @> ARRAY[b.hash])
                   AND NOT EXISTS (SELECT 1 FROM uploads u WHERE u.volume_id = b.volume_id AND u.chunks @> ARRAY[b.hash])
-                  AND NOT EXISTS (SELECT 1 FROM trash_nodes t WHERE t.volume_id = b.volume_id AND t.chunks @> ARRAY[b.hash])";
+                  AND NOT EXISTS (SELECT 1 FROM trash_nodes t WHERE t.volume_id = b.volume_id AND t.chunks @> ARRAY[b.hash])
+                  AND NOT EXISTS (SELECT 1 FROM file_versions v WHERE v.volume_id = b.volume_id AND v.chunks @> ARRAY[b.hash])";
                 let before: Vec<(i64, Vec<u8>)> = sqlx::query_as(unreferenced)
                     .fetch_all(&self.t.st.db)
                     .await
@@ -754,15 +755,18 @@ async fn check(s: &Server, m: &Model) {
         "SELECT count(*) FROM blobs b WHERE b.created_at < now() - interval '24 hours'
            AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.volume_id = b.volume_id AND n.chunks @> ARRAY[b.hash])
            AND NOT EXISTS (SELECT 1 FROM uploads u WHERE u.volume_id = b.volume_id AND u.chunks @> ARRAY[b.hash])
-           AND NOT EXISTS (SELECT 1 FROM trash_nodes t WHERE t.volume_id = b.volume_id AND t.chunks @> ARRAY[b.hash])",
+           AND NOT EXISTS (SELECT 1 FROM trash_nodes t WHERE t.volume_id = b.volume_id AND t.chunks @> ARRAY[b.hash])
+           AND NOT EXISTS (SELECT 1 FROM file_versions v WHERE v.volume_id = b.volume_id AND v.chunks @> ARRAY[b.hash])",
     )
     .fetch_one(&st.db)
     .await
     .unwrap();
     assert_eq!(old, 0, "unreferenced blobs past the grace period");
-    // 4. Every referenced chunk is on its backend (each hashed volume).
+    // 4. Every referenced chunk is on its backend (each hashed volume),
+    //    including those only an earlier version of a file still uses.
     let refs: Vec<(i64, Vec<u8>)> = sqlx::query_as(
-        "SELECT DISTINCT n.volume_id, c FROM nodes n, unnest(n.chunks) c WHERE n.chunks IS NOT NULL",
+        "SELECT n.volume_id, c FROM nodes n, unnest(n.chunks) c WHERE n.chunks IS NOT NULL
+         UNION SELECT v.volume_id, c FROM file_versions v, unnest(v.chunks) c",
     )
     .fetch_all(&st.db)
     .await
