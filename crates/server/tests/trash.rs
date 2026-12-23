@@ -1121,6 +1121,54 @@ async fn a_failed_restore_leaves_no_folders_behind() {
     assert_eq!(t.download("Disk/deep/er/x.txt").await, b"x");
 }
 
+/// A folder that is (or holds) another local connection's folder isn't
+/// moved or deleted through this one: that connection would lose its files,
+/// and its trash would show up wherever the folder went.
+#[tokio::test]
+async fn folders_of_other_connections_are_not_moved_or_deleted() {
+    let Some(t) = app().await else { return };
+    let outer = local_conn(&t, "Outer", "data").await;
+    local_conn(&t, "Team", "data/team").await;
+    local_conn(&t, "Deep", "data/up/deep").await;
+    std::fs::create_dir_all(t.dir.path().join("local/data/other")).unwrap();
+    t.ok(
+        "POST",
+        "/api/mounts",
+        json!({"path": "A", "connection_id": outer, "mode": "raw"}),
+    )
+    .await;
+    for p in ["A/team", "A/up"] {
+        let (s, v) = t
+            .json(
+                "POST",
+                "/api/files/move",
+                json!({"from": p, "to": "A/moved"}),
+            )
+            .await;
+        assert_eq!(s, StatusCode::CONFLICT, "{p}: {v}");
+        for permanent in [false, true] {
+            let (s, v) = t
+                .json(
+                    "POST",
+                    "/api/files/delete",
+                    json!({"paths": [p], "permanent": permanent}),
+                )
+                .await;
+            assert_eq!(s, StatusCode::CONFLICT, "{p}: {v}");
+        }
+    }
+    assert!(t.dir.path().join("local/data/team").is_dir());
+    assert!(t.dir.path().join("local/data/up/deep").is_dir());
+    // Other folders as usual.
+    t.ok(
+        "POST",
+        "/api/files/move",
+        json!({"from": "A/other", "to": "A/moved"}),
+    )
+    .await;
+    delete(&t, &["A/moved"]).await;
+}
+
 #[tokio::test]
 async fn a_shared_trash_folder_is_swept_once_per_sweep() {
     let Some(t) = app().await else { return };

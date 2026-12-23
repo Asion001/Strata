@@ -346,6 +346,12 @@ describe('recent files', () => {
     expect(await recent.pin(1, 'b', '"v2"', '/c/b', true)).toBe('too-big');
     expect(await recent.lookup(1, 'b')).toBeUndefined();
     expect((await recent.list(1)).find((r) => r.path === 'b')).toMatchObject({ pinned: true, stale: '"v2"' });
+    // Back to the kept version (same content, same etag): served again.
+    expect(await recent.pin(1, 'b', '"v1"', '/c/b', true)).toBe(true);
+    expect(await recent.lookup(1, 'b')).toBeDefined();
+    await recent.remember(1, 'b', '"v2"', '/c/b', 2 * MB);
+    await recent.remember(1, 'b', '"v1"', '/c/b');
+    expect(await recent.lookup(1, 'b')).toBeDefined();
   });
 });
 

@@ -181,6 +181,36 @@ pub async fn reserved_in(
     .await?)
 }
 
+/// Does a raw local folder hold another local connection's folder (is it
+/// one, or above one)? Such a folder isn't moved or deleted through this
+/// connection: the other one would lose its files, and its trash and
+/// staging folders would no longer be right inside a connection's folder,
+/// so nothing would hide them (see `is_reserved`).
+pub async fn holds_connection(st: &AppState, m: &Mount, rel: &str) -> ApiResult<bool> {
+    let full = paths::join(&m.base_path, rel);
+    if m.is_hashed() || m.connection_kind != "local" || full.is_empty() {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1 FROM connections c JOIN connections o
+             ON o.storage_id = c.storage_id AND o.kind = 'local' AND o.id <> c.id
+           CROSS JOIN LATERAL (SELECT CASE WHEN c.storage_folder = '' THEN $2
+                                           ELSE c.storage_folder || '/' || $2 END AS f) AS x
+           WHERE c.id = $1 AND (o.storage_folder = x.f OR starts_with(o.storage_folder, x.f || '/')))",
+    )
+    .bind(m.connection_id)
+    .bind(&full)
+    .fetch_one(&st.db)
+    .await?)
+}
+
+fn holds_connection_error() -> ApiError {
+    conflict(
+        "another storage connection has its folder in here; it can't be moved or deleted this way",
+    )
+}
+
 pub async fn hashed_store(st: &AppState, m: &Mount) -> ApiResult<HashedStore> {
     Ok(HashedStore::new(
         st.operator(m.connection_id).await?,
@@ -1555,6 +1585,9 @@ pub async fn delete(st: &AppState, user_id: i64, path: &str, to_trash: bool) -> 
         ));
     }
     let (m, rel) = mounts::resolve(st, user_id, path).await?;
+    if holds_connection(st, &m, &rel).await? {
+        return Err(holds_connection_error());
+    }
     if to_trash && crate::trash::enabled(st) && crate::trash::supports_trash(&m) {
         return crate::trash::trash(st, user_id, path, &m, &rel)
             .await
@@ -1646,6 +1679,9 @@ pub async fn move_path(st: &AppState, user_id: i64, from: &str, to: &str) -> Api
         let (sm, srel) = mounts::resolve(st, user_id, from).await?;
         let node = stat(st, &sm, &srel).await?;
         check_not_into_itself(&sm, &srel, &dm, &drel)?;
+        if holds_connection(st, &sm, &srel).await? {
+            return Err(holds_connection_error());
+        }
         // A move out of a read-only folder would copy everything and then
         // fail to remove the source, leaving a full duplicate behind.
         ensure_writable(st, &sm).await?;

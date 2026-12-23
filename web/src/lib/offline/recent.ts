@@ -151,7 +151,7 @@ export async function remember(user: number, path: string, etag: string | null, 
   const l = limits(capMb());
   const old = await get(user, path);
   if (old?.etag === etag) {
-    await put({ ...old, used: Date.now() });
+    await put({ ...old, used: Date.now(), stale: undefined });
     return;
   }
   const r = await store(user, path, etag, url, old?.pinned ?? false, l, size).catch(() => 'unreadable' as const);
@@ -183,7 +183,7 @@ export async function pin(user: number, path: string, etag: string | null, url: 
     // (Already kept: it must still fit beside the other pins.)
     const others = (await list(user)).filter((r) => r.pinned && r.path !== path).reduce((a, r) => a + r.size, 0);
     if (!admits(old.size, true, others, l)) return 'too-big';
-    await put({ ...old, pinned: true, used: Date.now() });
+    await put({ ...old, pinned: true, used: Date.now(), stale: undefined });
     return true;
   }
   const r = await store(user, path, etag, url, true, l, size).catch(() => 'unreadable' as const);
