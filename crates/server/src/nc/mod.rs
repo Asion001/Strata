@@ -10,6 +10,7 @@ mod dav;
 mod login;
 mod ocs;
 mod preview;
+mod write;
 
 use axum::Router;
 use axum::extract::FromRequestParts;

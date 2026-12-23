@@ -1,4 +1,5 @@
-//! WebDAV over the user's tree: browsing and downloading.
+//! WebDAV over the user's tree: browsing and downloading (changes are in
+//! `write`).
 //!
 //! * **File ids** are `nodes.id`, which stays with a file when it is renamed,
 //!   moved in its volume or saved. Mount points and the root have no row of
@@ -22,7 +23,7 @@ use strata_nc_compat::dav::{
 };
 use strata_storage::paths;
 
-use super::{NcUser, challenge, preview};
+use super::{NcUser, challenge, preview, write};
 use crate::auth::User;
 use crate::error::{ApiError, ApiResult, bad};
 use crate::files;
@@ -32,7 +33,7 @@ use crate::safe;
 use crate::state::AppState;
 use crate::vfs;
 
-const ALLOWED: &str = "OPTIONS, GET, HEAD, PROPFIND";
+const ALLOWED: &str = "OPTIONS, GET, HEAD, PROPFIND, PUT, MKCOL, DELETE, MOVE, COPY";
 /// A PROPFIND body is a list of properties.
 const MAX_XML: usize = 64 * 1024;
 /// Items to a part of an answer.
@@ -83,7 +84,7 @@ fn xml(status: StatusCode, body: impl Into<Body>) -> Response {
 
 /// Where a request's address points: the part before the path (as sent, for
 /// the hrefs of the answer) and the path in the user's tree.
-fn target(uri: &Uri, u: &User) -> ApiResult<(String, String)> {
+pub(super) fn target(uri: &Uri, u: &User) -> ApiResult<(String, String)> {
     let path = uri.path();
     let (base, rest) = if let Some(rest) = path.strip_prefix("/remote.php/dav/files/") {
         let name = rest.split('/').next().unwrap_or("");
@@ -129,11 +130,16 @@ async fn answer(
             .into_response()),
         "GET" | "HEAD" => get(st, u, &path, method, headers).await,
         "PROPFIND" => propfind(st, u, &base, &path, headers, body).await,
+        "PUT" => write::put(st, u, &path, headers, body).await,
+        "MKCOL" => write::mkcol(st, u, &path).await,
+        "DELETE" => write::delete(st, u, &path, headers).await,
+        "MOVE" => write::transfer(st, u, &path, headers, false).await,
+        "COPY" => write::transfer(st, u, &path, headers, true).await,
         _ => Ok(not_allowed()),
     }
 }
 
-fn not_allowed() -> Response {
+pub(super) fn not_allowed() -> Response {
     let allow = [(ALLOW, HeaderValue::from_static(ALLOWED))];
     (StatusCode::METHOD_NOT_ALLOWED, allow).into_response()
 }
@@ -176,6 +182,17 @@ struct Item {
     etag: String,
     id: i64,
     mounted: bool,
+    /// Its storage takes changes.
+    writable: bool,
+}
+
+/// Whether what is on `m` can be changed (as far as is known right now: the
+/// apps only leave out what they'd be refused).
+async fn writable(st: &AppState, m: &Mount) -> bool {
+    !st.is_offline(m.connection_id)
+        && vfs::connection_writable(st, m.connection_id)
+            .await
+            .unwrap_or(false)
 }
 
 async fn propfind(
@@ -234,6 +251,7 @@ async fn propfind(
             (false, _) => id_of(st, &m, &rel).await?,
         },
         mounted: mount_point && !path.is_empty(),
+        writable: writable(st, &m).await,
         path: path.to_string(),
     };
     let (m, entries) = if node.is_dir && children {
@@ -241,6 +259,13 @@ async fn propfind(
     } else {
         (m, Vec::new())
     };
+    // (Of the mounts in the list.)
+    let mut takes = std::collections::HashMap::new();
+    for id in entries.iter().filter_map(|e| e.mount_id) {
+        if let Some(on) = mounts.iter().find(|x| x.id == id) {
+            takes.insert(id, writable(st, on).await);
+        }
+    }
     let answer = Answer {
         st: st.clone(),
         user: u.username.clone(),
@@ -268,6 +293,10 @@ async fn propfind(
                 size: e.size,
                 mtime: e.mtime,
                 mounted: e.mount_id.is_some(),
+                writable: match e.mount_id {
+                    Some(id) => takes.get(&id).copied().unwrap_or(false),
+                    None => this.writable,
+                },
             };
             answer.add(&mut out, &item);
         }
@@ -303,7 +332,7 @@ impl Answer {
 
 /// The id of a file or folder that is there. (One put there outside Strata
 /// is found by looking at its folder, which tells everyone else of it too.)
-async fn id_of(st: &AppState, m: &Mount, rel: &str) -> ApiResult<i64> {
+pub(super) async fn id_of(st: &AppState, m: &Mount, rel: &str) -> ApiResult<i64> {
     if let Some(id) = vfs::node_id(st, m.volume_id, rel).await? {
         return Ok(id);
     }
@@ -378,10 +407,19 @@ fn props(st: &AppState, user: &str, i: &Item) -> Vec<Prop> {
     p
 }
 
-/// What may be done with an item, a letter each: G read, M mounted. (More
-/// once writing works.)
+/// What may be done with an item, a letter each: G read, D delete, N rename,
+/// V move, W write, C and K add files and folders, M mounted. (No R: there
+/// is no sharing from the apps.)
 fn permissions(i: &Item) -> &'static str {
-    if i.mounted { "GM" } else { "G" }
+    match (i.writable, i.is_dir, i.mounted) {
+        (false, _, true) => "GM",
+        (false, _, false) => "G",
+        // (The mount itself is removed in the web app, not deleted.)
+        (true, _, true) => "GMNVCK",
+        (true, true, _) if i.path.is_empty() => "GCK",
+        (true, true, _) => "GDNVCK",
+        (true, false, _) => "GDNVW",
+    }
 }
 
 /// A file's type by its name, for the apps to pick an icon and a viewer by

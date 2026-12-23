@@ -1005,7 +1005,12 @@ fn version_of(hashed: bool, size: i64, etag: Option<&str>) -> String {
 /// prefix is the serving-rules version: bump it when the way file bytes are
 /// served changes, so cached responses don't revalidate into place.
 pub fn etag_for(node: &Node) -> String {
-    format!("\"r3-{}\"", version(node))
+    etag_of(&version(node))
+}
+
+/// `etag_for` a file whose `version` is known.
+pub fn etag_of(version: &str) -> String {
+    format!("\"r3-{version}\"")
 }
 
 /// Largest file whose content is compared on a conditional raw save.
@@ -1019,6 +1024,10 @@ pub enum Expect {
     /// The file must exist with this ETag (as from `etag_for`) and, if
     /// `base` is given, with exactly this content (BLAKE3 of its bytes).
     Etag { etag: String, base: Option<Hash> },
+    /// The file must exist with this ETag, which is all the client knows
+    /// (the phone apps). On raw storage that misses an outside change of the
+    /// same size within the storage's timestamp granularity.
+    Version(String),
     /// The file must not exist (`If-None-Match: *`).
     Absent,
 }
@@ -1034,7 +1043,9 @@ pub fn check_expect(expect: &Expect, current: Option<&Node>) -> ApiResult<()> {
     }
     match (expect, current) {
         (Expect::Any, _) | (Expect::Absent, None) => Ok(()),
-        (Expect::Etag { etag, .. }, Some(n)) if *etag == etag_for(n) => Ok(()),
+        (Expect::Etag { etag, .. } | Expect::Version(etag), Some(n)) if *etag == etag_for(n) => {
+            Ok(())
+        }
         (_, cur) => Err(ApiError::PreconditionFailed(cur.map(etag_for))),
     }
 }
@@ -1309,7 +1320,7 @@ pub async fn put_hashed_file_if(
     // Saving over an existing file needs no parent folders: if the file is
     // still there, so is its folder. Only plain writes and creations make
     // missing parents, and never for a write that is going to be refused.
-    if !parent.is_empty() && !matches!(expect, Expect::Etag { .. }) {
+    if !parent.is_empty() && !matches!(expect, Expect::Etag { .. } | Expect::Version(_)) {
         mkdir_in(st, m, parent).await?;
     }
     let lock = lock_volume(st, m.volume_id).await?;
@@ -1366,6 +1377,52 @@ pub async fn put_hashed_file_if(
     Ok((inserted, node))
 }
 
+/// Content stored as blobs of a hashed volume, not in any file yet.
+pub struct Stored {
+    pub hashes: Vec<Hash>,
+    pub sizes: Vec<i64>,
+    /// BLAKE3 of all of it.
+    pub whole: Hash,
+}
+
+/// Store a byte stream as blobs of hashed mount `m`. (GC leaves them alone
+/// for its grace period.)
+pub async fn store_stream(st: &AppState, m: &Mount, mut input: ByteStream) -> ApiResult<Stored> {
+    let store = hashed_store(st, m).await?;
+    let mut chunker = StreamChunker::new();
+    let mut whole = blake3::Hasher::new();
+    let mut s = Stored {
+        hashes: Vec::new(),
+        sizes: Vec::new(),
+        whole: Hash([0; 32]),
+    };
+    async fn put(
+        st: &AppState,
+        m: &Mount,
+        store: &HashedStore,
+        c: Vec<u8>,
+        s: &mut Stored,
+    ) -> ApiResult<()> {
+        let h = Hash::of(&c);
+        s.sizes.push(c.len() as i64);
+        store_blob(st, store, m.volume_id, &h, Bytes::from(c)).await?;
+        s.hashes.push(h);
+        Ok(())
+    }
+    while let Some(b) = input.next().await {
+        let b = b.map_err(|e| ApiError::Internal(e.into()))?;
+        whole.update(&b);
+        for c in chunker.push(&b) {
+            put(st, m, &store, c, &mut s).await?;
+        }
+    }
+    for c in chunker.finish() {
+        put(st, m, &store, c, &mut s).await?;
+    }
+    s.whole = Hash(*whole.finalize().as_bytes());
+    Ok(s)
+}
+
 /// Write a byte stream as a file at `rel` of mount `m`. Returns the BLAKE3 of
 /// what was read from the stream.
 pub async fn write_stream(
@@ -1374,7 +1431,9 @@ pub async fn write_stream(
     rel: &str,
     input: ByteStream,
 ) -> ApiResult<Hash> {
-    Ok(write_stream_if(st, m, rel, input, &Expect::Any).await?.0)
+    Ok(write_stream_if(st, m, rel, input, None, &Expect::Any)
+        .await?
+        .0)
 }
 
 /// `write_stream` with a precondition. Hashed: checked under the volume lock
@@ -1384,11 +1443,15 @@ pub async fn write_stream(
 /// nothing. Returns the stream's BLAKE3 and
 /// the version written, taken under the lock (so it is never someone
 /// else's later version).
+///
+/// `mtime` is the file's own date; storage that can't be told one (S3) has
+/// the time of the write instead.
 pub async fn write_stream_if(
     st: &AppState,
     m: &Mount,
     rel: &str,
     mut input: ByteStream,
+    mtime: Option<DateTime<Utc>>,
     expect: &Expect,
 ) -> ApiResult<(Hash, Node)> {
     ensure_writable(st, m).await?;
@@ -1401,43 +1464,15 @@ pub async fn write_stream_if(
     if m.is_hashed() && *expect != Expect::Any {
         check_expect(expect, get_node(st, m.volume_id, rel).await?.as_ref())?;
     }
-    let mut whole = blake3::Hasher::new();
     if m.is_hashed() {
-        let store = hashed_store(st, m).await?;
-        let mut chunker = StreamChunker::new();
-        let mut hashes = Vec::new();
-        let mut sizes = Vec::new();
-        async fn put(
-            st: &AppState,
-            m: &Mount,
-            store: &HashedStore,
-            c: Vec<u8>,
-            hs: &mut Vec<Hash>,
-            ss: &mut Vec<i64>,
-        ) -> ApiResult<()> {
-            let h = Hash::of(&c);
-            let len = c.len() as i64;
-            store_blob(st, store, m.volume_id, &h, Bytes::from(c)).await?;
-            hs.push(h);
-            ss.push(len);
-            Ok(())
-        }
-        while let Some(b) = input.next().await {
-            let b = b.map_err(|e| ApiError::Internal(e.into()))?;
-            whole.update(&b);
-            for c in chunker.push(&b) {
-                put(st, m, &store, c, &mut hashes, &mut sizes).await?;
-            }
-        }
-        for c in chunker.finish() {
-            put(st, m, &store, c, &mut hashes, &mut sizes).await?;
-        }
-        let (_, node) = put_hashed_file_if(st, m, rel, &hashes, &sizes, None, expect).await?;
-        Ok((Hash(*whole.finalize().as_bytes()), node))
+        let s = store_stream(st, m, input).await?;
+        let (_, node) = put_hashed_file_if(st, m, rel, &s.hashes, &s.sizes, mtime, expect).await?;
+        Ok((s.whole, node))
     } else {
+        let mut whole = blake3::Hasher::new();
         let op = op(st, m).await?;
         let path = backend_path(m, rel, false);
-        // Conditional writes (editor saves, at most 5 MB) are checked under
+        // Conditional writes (from memory or a local file) are checked under
         // the volume lock *before* any byte is written and keep the lock
         // until the atomic close: a refused save writes nothing at all (no
         // temp files on backends that can't abort, no parent folders).
@@ -1483,6 +1518,9 @@ pub async fn write_stream_if(
             return Err(e);
         }
         w.close().await?;
+        if let Some(t) = mtime {
+            set_raw_mtime(st, m, rel, t).await;
+        }
         let node = stat(st, m, rel).await?;
         let created = cache_node(st, m, rel, &node).await?;
         journal::record_volume(
@@ -1497,6 +1535,32 @@ pub async fn write_stream_if(
         .await?;
         lock.release().await?;
         Ok((Hash(*whole.finalize().as_bytes()), node))
+    }
+}
+
+/// Give a file just written to a local folder its own date. (The file is
+/// saved either way: if this fails, it has the time of the write.)
+async fn set_raw_mtime(st: &AppState, m: &Mount, rel: &str, t: DateTime<Utc>) {
+    if m.connection_kind != "local" {
+        return;
+    }
+    // A whole second gets a random fraction too small to show: with none, a
+    // later change could go unnoticed (see `is_coarse`).
+    let t = if t.timestamp_subsec_nanos() == 0 {
+        t + chrono::Duration::nanoseconds(i64::from(rand::random::<u32>() % 999_999 + 1))
+    } else {
+        t
+    };
+    let set = async {
+        let root = crate::trash::local_root(st, m.connection_id).await?;
+        let path = root.join(backend_path(m, rel, false));
+        tokio::task::spawn_blocking(move || std::fs::File::open(path)?.set_modified(t.into()))
+            .await
+            .map_err(|e| ApiError::Internal(e.into()))?
+            .map_err(io_error)
+    };
+    if let Err(e) = set.await {
+        tracing::warn!("{rel:?} saved, but its date not set: {e}");
     }
 }
 

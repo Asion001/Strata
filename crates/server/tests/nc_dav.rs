@@ -2,132 +2,15 @@
 //! (WebDAV and previews).
 
 mod common;
+mod phone;
 
 use axum::body::Body;
-use axum::http::{HeaderMap, StatusCode};
-use base64::Engine;
-use common::{TestApp, app};
-use serde_json::{Value, json};
+use axum::http::StatusCode;
+use common::app;
+use phone::{Phone, find, mount};
+use serde_json::json;
 use strata_nc_compat::dav::{DAV, NC, OC};
-use strata_nc_compat::xml::{Element, parse};
-
-/// An app signed in as the test's user.
-struct Phone<'a> {
-    t: &'a TestApp,
-    auth: String,
-}
-
-impl<'a> Phone<'a> {
-    async fn new(t: &'a TestApp) -> Self {
-        let me = t.ok("GET", "/api/auth/me", Value::Null).await;
-        sqlx::query("INSERT INTO app_passwords (user_id, name, token_hash) VALUES ($1, 'x', $2)")
-            .bind(me["id"].as_i64())
-            .bind(strata_server::auth::token_hash(&format!("pw{}", me["id"])))
-            .execute(&t.st.db)
-            .await
-            .unwrap();
-        let pair = format!("{}:pw{}", me["username"].as_str().unwrap(), me["id"]);
-        let pair = base64::engine::general_purpose::STANDARD.encode(pair);
-        Self {
-            t,
-            auth: format!("Basic {pair}"),
-        }
-    }
-
-    async fn req(
-        &self,
-        method: &str,
-        uri: &str,
-        headers: &[(&str, &str)],
-        body: &str,
-    ) -> (StatusCode, Vec<u8>, HeaderMap) {
-        let mut h = vec![("authorization", self.auth.as_str())];
-        h.extend(headers);
-        self.t
-            .raw(method, uri, Body::from(body.to_string()), &h)
-            .await
-    }
-
-    /// The responses of a PROPFIND for everything.
-    async fn propfind(&self, path: &str, depth: &str) -> Vec<Item> {
-        let uri = format!("/remote.php/dav/files/admin{path}");
-        let (s, b, h) = self.req("PROPFIND", &uri, &[("depth", depth)], "").await;
-        assert_eq!(
-            s,
-            StatusCode::MULTI_STATUS,
-            "{}",
-            String::from_utf8_lossy(&b)
-        );
-        assert!(h["content-type"].to_str().unwrap().contains("xml"));
-        items(&b)
-    }
-
-    async fn etag(&self, path: &str) -> String {
-        self.propfind(path, "0").await[0].get(DAV, "getetag")
-    }
-}
-
-struct Item {
-    href: String,
-    prop: Element,
-}
-
-impl Item {
-    fn get(&self, ns: &str, name: &str) -> String {
-        let p = self.prop.child(ns, name);
-        p.unwrap_or_else(|| panic!("{name}: {:?}", self.prop))
-            .text
-            .clone()
-    }
-    fn is_dir(&self) -> bool {
-        let t = self.prop.child(DAV, "resourcetype").unwrap();
-        t.child(DAV, "collection").is_some()
-    }
-}
-
-fn items(body: &[u8]) -> Vec<Item> {
-    let root = parse(std::str::from_utf8(body).unwrap()).unwrap();
-    assert!(root.is(DAV, "multistatus"));
-    root.children
-        .iter()
-        .map(|r| Item {
-            href: r.child(DAV, "href").unwrap().text.clone(),
-            prop: r
-                .child(DAV, "propstat")
-                .unwrap()
-                .child(DAV, "prop")
-                .unwrap()
-                .clone(),
-        })
-        .collect()
-}
-
-fn find<'a>(l: &'a [Item], name: &str) -> &'a Item {
-    l.iter()
-        .find(|i| i.get(DAV, "displayname") == name)
-        .unwrap_or_else(|| panic!("no {name}"))
-}
-
-/// A second connection (a local folder), mounted.
-async fn mount(t: &TestApp, dir: &str, path: &str, mode: &str) -> i64 {
-    let root = t.dir.path().join("local").join(dir);
-    std::fs::create_dir_all(&root).unwrap();
-    let c = t
-        .ok(
-            "POST",
-            "/api/connections",
-            json!({ "name": dir, "config": { "kind": "local", "path": dir } }),
-        )
-        .await;
-    let m = t
-        .ok(
-            "POST",
-            "/api/mounts",
-            json!({ "path": path, "connection_id": c["id"], "base_path": "", "mode": mode }),
-        )
-        .await;
-    m["id"].as_i64().unwrap()
-}
+use strata_nc_compat::xml::parse;
 
 #[tokio::test]
 async fn browses_a_folder() {
@@ -154,7 +37,7 @@ async fn browses_a_folder() {
     assert_eq!(jpg.get(DAV, "getcontenttype"), "image/jpeg");
     assert_eq!(jpg.get(NC, "has-preview"), "true");
     assert_eq!(jpg.get(OC, "owner-id"), "admin");
-    assert_eq!(jpg.get(OC, "permissions"), "G");
+    assert_eq!(jpg.get(OC, "permissions"), "GDNVW");
     assert!(jpg.get(DAV, "getlastmodified").ends_with(" GMT"));
     assert_eq!(find(&l, "a#b.pdf").get(NC, "has-preview"), "false");
     // The id carries the number and this installation's name.
@@ -219,7 +102,9 @@ async fn answers_only_what_is_asked() {
         ("0", "<nope/>", StatusCode::BAD_REQUEST),
         ("0", big.as_str(), StatusCode::BAD_REQUEST),
     ] {
-        let (s, b, _) = p.req("PROPFIND", uri, &[("depth", depth)], body).await;
+        let (s, b, _) = p
+            .req("PROPFIND", uri, &[("depth", depth)], body.to_string())
+            .await;
         assert_eq!(s, status);
         assert!(
             parse(std::str::from_utf8(&b).unwrap())
@@ -279,7 +164,7 @@ async fn mounts_nest() {
     let disk = find(&l, "disk");
     assert!(disk.is_dir());
     assert_eq!(disk.get(NC, "mount-type"), "external");
-    assert_eq!(disk.get(OC, "permissions"), "GM");
+    assert_eq!(disk.get(OC, "permissions"), "GMNVCK");
     let l = p.propfind("/disk", "1").await;
     // The same answers about a mount from its parent and from itself.
     for name in ["id", "fileid", "permissions"] {

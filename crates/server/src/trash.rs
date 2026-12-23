@@ -65,7 +65,7 @@ struct Row {
 }
 
 /// The folder of a local connection that the trash lives in.
-async fn local_root(st: &AppState, connection_id: i64) -> ApiResult<PathBuf> {
+pub(crate) async fn local_root(st: &AppState, connection_id: i64) -> ApiResult<PathBuf> {
     st.connection_config(connection_id)
         .await?
         .local_dir(&st.cfg.local_base)?

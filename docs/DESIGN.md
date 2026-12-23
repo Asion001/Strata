@@ -299,7 +299,8 @@ The official Nextcloud apps for iOS and Android connect through a files-only
 compatible API, written from the published client API documentation
 (`crates/server/src/nc`; pure wire formats in `crates/nc-compat`). Full
 compatibility is not a goal: the capabilities list only what works. Signing in,
-browsing, previews and downloads work; uploads and changes come next.
+browsing, previews, downloads, uploads and changes work; uploading in parts
+comes next.
 
 * **App passwords.** Each app gets its own random password, stored hashed and
   revocable under Settings. The compatible routes accept nothing else: not the
@@ -324,6 +325,15 @@ browsing, previews and downloads work; uploads and changes come next.
     positions of all volumes at or below it, read before the listing. So a change
     elsewhere in the volume costs an extra listing, but none is ever missed. Raw
     folders are looked at for outside changes when they are asked for.
+  * *An upload* is received whole first (into blobs, or a file in the staging
+    folder for raw storage) and checked against its `Content-Length` and
+    `OC-Checksum`: one that breaks off changes nothing, and a slow phone holds no
+    lock. It then becomes the file the way a web upload does, only over the
+    version `If-Match` names if it is given.
+  * *A photo keeps its own date* (`X-OC-MTime`), on local raw folders also on
+    disk, except where the storage can't be told one (S3 raw).
+  * *Move, copy, delete* follow the web app's rules: what is replaced or deleted
+    goes to the trash where there is one.
   * Requests are parsed without DTDs or entities, and a whole tree at once
     (`Depth: infinity`) is refused.
 * **Behind an identity proxy** (one that signs people in before the site is
