@@ -37,6 +37,10 @@ export interface Recent {
   type: string;
   used: number;
   pinned: boolean;
+  /** A newer version (this etag) exists that couldn't be kept: the stored
+   *  bytes are older and are never served. The pin stays, so a version
+   *  that fits is kept again. */
+  stale?: string;
 }
 
 export const FILES = 'strata-files-';
@@ -135,18 +139,24 @@ async function stillTheirs(r: Recent): Promise<boolean> {
   return false;
 }
 
+/** A newer version (`etag`) couldn't be kept: the old bytes mustn't pass
+ *  for it. A pinned file stays pinned, marked stale; others go. */
+async function outdated(old: Recent, etag: string) {
+  if (old.pinned) await put({ ...old, stale: etag });
+  else await drop(old);
+}
+
 export async function remember(user: number, path: string, etag: string | null, url: string, size?: number): Promise<void> {
   if (!etag) return; // (no version to key it by)
   const l = limits(capMb());
   const old = await get(user, path);
   if (old?.etag === etag) {
-    await put({ ...old, used: Date.now() });
+    await put({ ...old, used: Date.now(), stale: undefined });
     return;
   }
   const r = await store(user, path, etag, url, old?.pinned ?? false, l, size).catch(() => 'unreadable' as const);
   if (typeof r === 'string') {
-    // (A newer version that can't be kept: the old one mustn't pass for it.)
-    if (old && !old.pinned) await drop(old);
+    if (old) await outdated(old, etag);
     return;
   }
   if (old) await (await caches.open(filesCache(user))).delete(fileKey(user, path, old.etag));
@@ -173,11 +183,14 @@ export async function pin(user: number, path: string, etag: string | null, url: 
     // (Already kept: it must still fit beside the other pins.)
     const others = (await list(user)).filter((r) => r.pinned && r.path !== path).reduce((a, r) => a + r.size, 0);
     if (!admits(old.size, true, others, l)) return 'too-big';
-    await put({ ...old, pinned: true, used: Date.now() });
+    await put({ ...old, pinned: true, used: Date.now(), stale: undefined });
     return true;
   }
   const r = await store(user, path, etag, url, true, l, size).catch(() => 'unreadable' as const);
-  if (typeof r === 'string') return r;
+  if (typeof r === 'string') {
+    if (old) await outdated(old, etag);
+    return r;
+  }
   if (old) await (await caches.open(filesCache(user))).delete(fileKey(user, path, old.etag));
   await put(r);
   if (!(await stillTheirs(r))) return 'unreadable';
@@ -188,7 +201,7 @@ export async function pin(user: number, path: string, etag: string | null, url: 
 /** The stored bytes of a file (its latest kept version). */
 export async function lookup(user: number, path: string): Promise<Response | undefined> {
   const r = await get(user, path);
-  if (!r) return undefined;
+  if (!r || r.stale) return undefined;
   return (await (await caches.open(filesCache(user))).match(fileKey(user, path, r.etag))) ?? undefined;
 }
 

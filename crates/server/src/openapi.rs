@@ -48,6 +48,10 @@ pub struct ErrorBody {
     /// With `code: "exists"`: what is there.
     #[schema(nullable)]
     pub details: Option<Existing>,
+    /// A delete (without `keep_going`) that failed part-way: the trash ids
+    /// of the items it had already moved to the trash, for an undo.
+    #[schema(nullable)]
+    pub trash_ids: Option<Vec<i64>>,
 }
 
 /// An answer with nothing to say.
@@ -815,9 +819,11 @@ fn nullable_is_required(v: &mut serde_json::Value) {
         for (k, p) in props {
             // (Left out when there is nothing to say: Capabilities.fs_type
             // when unknown, ErrorBody.etag but on a 412, ErrorBody.code and
-            // details but for `exists`.)
+            // details but for `exists`, ErrorBody.trash_ids but on a delete
+            // that failed part-way.)
             let omitted = (name == "Capabilities" && k == "fs_type")
-                || (name == "ErrorBody" && ["etag", "code", "details"].contains(&k.as_str()))
+                || (name == "ErrorBody"
+                    && ["etag", "code", "details", "trash_ids"].contains(&k.as_str()))
                 || SPARSE.contains(&name.as_str());
             if nullable(&p) && !omitted && !required.as_array().unwrap().iter().any(|r| r == &k) {
                 required.as_array_mut().unwrap().push(Value::String(k));
