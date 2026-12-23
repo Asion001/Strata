@@ -1075,6 +1075,52 @@ async fn a_delete_that_fails_part_way_still_gives_the_trash_ids() {
     assert_eq!(t.download("a.txt").await, b"a");
 }
 
+/// A restore that fails after making the missing folders on the way
+/// removes them again (while empty).
+#[tokio::test]
+async fn a_failed_restore_leaves_no_folders_behind() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(t) = app().await else { return };
+    let cid = local_conn(&t, "Disk", "disk").await;
+    let disk = t.dir.path().join("local/disk");
+    std::fs::create_dir_all(disk.join("deep/er")).unwrap();
+    std::fs::write(disk.join("deep/er/x.txt"), b"x").unwrap();
+    t.ok(
+        "POST",
+        "/api/mounts",
+        json!({"path": "Disk", "connection_id": cid, "mode": "raw"}),
+    )
+    .await;
+    assert_eq!(t.names("Disk/deep/er").await, ["x.txt"]);
+    delete(&t, &["Disk/deep/er/x.txt"]).await;
+    t.ok(
+        "POST",
+        "/api/files/delete",
+        json!({"paths": ["Disk/deep"], "permanent": true}),
+    )
+    .await;
+    let id = id_of(&items(&t).await, "Disk/deep/er/x.txt");
+    // The move back can't happen: its trash folder can't be written.
+    let held = disk.join(format!(".strata-trash/{id}"));
+    std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::File::create(held.join("probe")).is_ok() {
+        // (Running as root: permissions don't stop renames.)
+        let _ = std::fs::remove_file(held.join("probe"));
+        std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let (s, v) = t
+        .json("POST", &format!("/api/trash/{id}/restore"), json!({}))
+        .await;
+    std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!s.is_success(), "{v}");
+    assert!(!disk.join("deep").exists());
+    assert!(!t.names("Disk").await.contains(&"deep".to_string()));
+    // Once it can, it comes back, folders and all.
+    assert_eq!(restore(&t, id).await, "Disk/deep/er/x.txt");
+    assert_eq!(t.download("Disk/deep/er/x.txt").await, b"x");
+}
+
 #[tokio::test]
 async fn a_shared_trash_folder_is_swept_once_per_sweep() {
     let Some(t) = app().await else { return };

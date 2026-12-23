@@ -518,134 +518,169 @@ pub async fn restore(st: &AppState, user_id: i64, id: i64) -> ApiResult<String> 
             .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
         None => false,
     };
-    let mut tries = 0;
-    let lock = loop {
-        if missing {
-            break vfs::lock_volume(st, m.volume_id).await?;
-        }
-        if !parent.is_empty() {
-            vfs::mkdir_in(st, &m, parent).await?;
-        }
-        let lock = vfs::lock_volume(st, m.volume_id).await?;
-        if parent.is_empty() || vfs::stat(st, &m, parent).await.is_ok_and(|n| n.is_dir) {
-            break lock;
-        }
-        lock.release().await?;
-        tries += 1;
-        if tries == 3 {
-            return Err(conflict(
-                "the folder it goes back to keeps changing; try again",
-            ));
-        }
+    // Folders a restore makes on the way: removed again (while empty) if it
+    // then fails, a racing purge for one.
+    let made = if missing {
+        Vec::new()
+    } else {
+        missing_folders(st, &m, parent).await
     };
-    let row = row_again(st, id).await?;
-    let name = free_name(st, user_id, &m, parent, &row.name, row.is_dir).await?;
-    let new_rel = paths::join(parent, &name);
-    match &root {
-        None => {
-            let mut tx = st.db.begin().await?;
-            sqlx::query(
-                "INSERT INTO nodes (id, volume_id, parent, name, is_dir, size, mtime, etag, content_hash, chunks, chunk_sizes)
-                 SELECT node_id, volume_id,
-                        CASE WHEN parent = $2 AND name = $3 THEN parent ELSE $4 || substr(parent, length($5) + 1) END,
-                        CASE WHEN parent = $2 AND name = $3 THEN $6 ELSE name END,
-                        is_dir, size, mtime, etag, content_hash, chunks, chunk_sizes
-                 FROM trash_nodes WHERE trash_id = $1",
-            )
-            .bind(id)
-            .bind(parent)
-            .bind(&row.name)
-            .bind(&new_rel)
-            .bind(&row.rel_path)
-            .bind(&name)
-            .execute(&mut *tx)
-            .await?;
-            if name == row.name {
-                // Same ids at the same paths: the share links work again.
-                // (A link names a path too: under another name it stays dead.)
+    let restored = async {
+        let mut tries = 0;
+        let lock = loop {
+            if missing {
+                break vfs::lock_volume(st, m.volume_id).await?;
+            }
+            if !parent.is_empty() {
+                vfs::mkdir_in(st, &m, parent).await?;
+            }
+            let lock = vfs::lock_volume(st, m.volume_id).await?;
+            if parent.is_empty() || vfs::stat(st, &m, parent).await.is_ok_and(|n| n.is_dir) {
+                break lock;
+            }
+            lock.release().await?;
+            tries += 1;
+            if tries == 3 {
+                return Err(conflict(
+                    "the folder it goes back to keeps changing; try again",
+                ));
+            }
+        };
+        let row = row_again(st, id).await?;
+        let name = free_name(st, user_id, &m, parent, &row.name, row.is_dir).await?;
+        let new_rel = paths::join(parent, &name);
+        match &root {
+            None => {
+                let mut tx = st.db.begin().await?;
                 sqlx::query(
-                    "UPDATE shares s SET node_id = t.node_id FROM trash_shares t
-                     WHERE t.trash_id = $1 AND s.id = t.share_id AND s.node_id IS NULL",
+                    "INSERT INTO nodes (id, volume_id, parent, name, is_dir, size, mtime, etag, content_hash, chunks, chunk_sizes)
+                     SELECT node_id, volume_id,
+                            CASE WHEN parent = $2 AND name = $3 THEN parent ELSE $4 || substr(parent, length($5) + 1) END,
+                            CASE WHEN parent = $2 AND name = $3 THEN $6 ELSE name END,
+                            is_dir, size, mtime, etag, content_hash, chunks, chunk_sizes
+                     FROM trash_nodes WHERE trash_id = $1",
                 )
                 .bind(id)
+                .bind(parent)
+                .bind(&row.name)
+                .bind(&new_rel)
+                .bind(&row.rel_path)
+                .bind(&name)
                 .execute(&mut *tx)
                 .await?;
+                if name == row.name {
+                    // Same ids at the same paths: the share links work again.
+                    // (A link names a path too: under another name it stays dead.)
+                    sqlx::query(
+                        "UPDATE shares s SET node_id = t.node_id FROM trash_shares t
+                         WHERE t.trash_id = $1 AND s.id = t.share_id AND s.node_id IS NULL",
+                    )
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                sqlx::query("DELETE FROM trash WHERE id = $1")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
             }
-            sqlx::query("DELETE FROM trash WHERE id = $1")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
-        }
-        Some(root) => {
-            let dir = item_dir(root, id);
-            let item = dir.join(&row.name);
-            match tokio::fs::symlink_metadata(&item).await {
-                Ok(_) => {}
-                // Gone from disk (removed outside Strata): nothing to
-                // restore. Only believed while the trash folder is there.
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::NotFound
-                        && trash_reachable(st, m.connection_id, root).await =>
+            Some(root) => {
+                let dir = item_dir(root, id);
+                let item = dir.join(&row.name);
+                match tokio::fs::symlink_metadata(&item).await {
+                    Ok(_) => {}
+                    // Gone from disk (removed outside Strata): nothing to
+                    // restore. Only believed while the trash folder is there.
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::NotFound
+                            && trash_reachable(st, m.connection_id, root).await =>
+                    {
+                        sqlx::query("DELETE FROM trash WHERE id = $1")
+                            .bind(id)
+                            .execute(&st.db)
+                            .await?;
+                        let _ = tokio::fs::remove_dir(&dir).await;
+                        lock.release().await?;
+                        return Err(ApiError::NotFound);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(ApiError::Unavailable(
+                            "this storage is not available right now; try again later".into(),
+                        ));
+                    }
+                    Err(e) => return Err(io_error(e)),
+                }
+                let dst = root.join(paths::join(&m.base_path, &new_rel));
+                rename_no_replace(&item, &dst)
+                    .await
+                    .map_err(|e| match e.kind() {
+                        std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty => {
+                            conflict("something with that name appeared; try again")
+                        }
+                        std::io::ErrorKind::CrossesDevices | std::io::ErrorKind::ResourceBusy => {
+                            conflict(
+                                "another disk is mounted where this was, so it can't be moved back",
+                            )
+                        }
+                        _ => io_error(e),
+                    })?;
+                // The item is back: from here on, a failure must not leave it
+                // listed in the trash too.
+                if let Err(e) =
+                    finish_raw_restore(st, &m, id, parent, &name, &new_rel, name == row.name, &dir)
+                        .await
                 {
-                    sqlx::query("DELETE FROM trash WHERE id = $1")
+                    tracing::warn!("restore {id}: bookkeeping after the move failed: {e}");
+                    let _ = sqlx::query("DELETE FROM trash WHERE id = $1")
                         .bind(id)
                         .execute(&st.db)
-                        .await?;
+                        .await;
+                    // At least make the next listing of the parent look again.
+                    let _ = sqlx::query("DELETE FROM raw_scans WHERE volume_id = $1 AND dir = $2")
+                        .bind(m.volume_id)
+                        .bind(parent)
+                        .execute(&st.db)
+                        .await;
                     let _ = tokio::fs::remove_dir(&dir).await;
-                    lock.release().await?;
-                    return Err(ApiError::NotFound);
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(ApiError::Unavailable(
-                        "this storage is not available right now; try again later".into(),
-                    ));
-                }
-                Err(e) => return Err(io_error(e)),
             }
-            let dst = root.join(paths::join(&m.base_path, &new_rel));
-            rename_no_replace(&item, &dst)
+        }
+        // Done already: a failed feed entry is logged, not an error to retry.
+        if let Err(e) =
+            journal::record_volume(st, m.volume_id, vec![Change::create(&new_rel, row.is_dir)]).await
+        {
+            tracing::warn!("restore {id}: journaling the create failed: {e}");
+        }
+        lock.release().await?;
+        Ok(paths::join(&m.path, &new_rel))
+    }
+    .await;
+    if restored.is_err() {
+        for rel in made.iter().rev() {
+            // (Never takes anything: only a folder that is empty right then.)
+            if vfs::delete_empty_dir(st, user_id, &paths::join(&m.path, rel))
                 .await
-                .map_err(|e| match e.kind() {
-                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty => {
-                        conflict("something with that name appeared; try again")
-                    }
-                    std::io::ErrorKind::CrossesDevices | std::io::ErrorKind::ResourceBusy => {
-                        conflict(
-                            "another disk is mounted where this was, so it can't be moved back",
-                        )
-                    }
-                    _ => io_error(e),
-                })?;
-            // The item is back: from here on, a failure must not leave it
-            // listed in the trash too.
-            if let Err(e) =
-                finish_raw_restore(st, &m, id, parent, &name, &new_rel, name == row.name, &dir)
-                    .await
+                .is_err()
             {
-                tracing::warn!("restore {id}: bookkeeping after the move failed: {e}");
-                let _ = sqlx::query("DELETE FROM trash WHERE id = $1")
-                    .bind(id)
-                    .execute(&st.db)
-                    .await;
-                // At least make the next listing of the parent look again.
-                let _ = sqlx::query("DELETE FROM raw_scans WHERE volume_id = $1 AND dir = $2")
-                    .bind(m.volume_id)
-                    .bind(parent)
-                    .execute(&st.db)
-                    .await;
-                let _ = tokio::fs::remove_dir(&dir).await;
+                break;
             }
         }
     }
-    // Done already: a failed feed entry is logged, not an error to retry.
-    if let Err(e) =
-        journal::record_volume(st, m.volume_id, vec![Change::create(&new_rel, row.is_dir)]).await
-    {
-        tracing::warn!("restore {id}: journaling the create failed: {e}");
+    restored
+}
+
+/// The folders on the way to `rel` (itself included) that aren't there,
+/// nearest the root first.
+async fn missing_folders(st: &AppState, m: &Mount, rel: &str) -> Vec<String> {
+    let mut missing = Vec::new();
+    let mut at = rel.to_string();
+    while !at.is_empty() && vfs::stat(st, m, &at).await.is_err() {
+        missing.push(at.clone());
+        at = paths::split(&at).map_or(String::new(), |(p, _)| p.to_string());
     }
-    lock.release().await?;
-    Ok(paths::join(&m.path, &new_rel))
+    missing.reverse();
+    missing
 }
 
 /// After a raw item was moved back: cache it, point its share links back
