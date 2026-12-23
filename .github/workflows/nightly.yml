@@ -92,7 +92,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [path_normalize, range_header, upload_protocol, token_decode, content_disposition]
+        target: [path_normalize, range_header, upload_protocol, token_decode, content_disposition, raw_preview, dav_request]
     services:
       postgres:
         image: postgres:18-alpine

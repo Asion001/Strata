@@ -3,7 +3,8 @@
   import { session } from '$lib/session.svelte';
   import { cn } from '$lib/utils';
   import { toast, toastError } from '$lib/toast.svelte';
-  import { alertDialog } from '$lib/dialogs.svelte';
+  import { signOutHere } from '$lib/sign-out';
+  import ConnectedApps from '$lib/components/settings/ConnectedApps.svelte';
   import Button from '$lib/components/ui/button/button.svelte';
   import Input from '$lib/components/ui/input/input.svelte';
   import { manageNav, trashNav, visibleNav } from '$lib/components/shell/nav';
@@ -38,23 +39,6 @@
     toast('Saved.', 'success');
   }
 
-  async function logout() {
-    // Unsaved editor drafts hold file contents: don't leave them behind.
-    const { markSignedOut, clearAllDrafts } = await import('$lib/editor/drafts');
-    const { signOut } = await import('$lib/offline/app.svelte');
-    markSignedOut(); // stops autosave in every tab before the drafts go
-    // Queued uploads are cancelled (with their server sessions), then the
-    // session ends, then every cached file, listing and queued upload goes
-    // (offline too: then only the local part).
-    const ended = await signOut(session.user?.id ?? null, () => api('POST', '/api/auth/logout'));
-    await clearAllDrafts();
-    if (!ended) {
-      // (Offline: everything here is gone, and the server session is ended
-      // the next time the app can reach it.)
-      await alertDialog({ title: 'Signed out on this device', body: "The server couldn't be reached. Your data on this device is gone; the session on the server is ended the next time Strata is opened online.", ok: 'OK' });
-    }
-    location.href = '/login';
-  }
 </script>
 
 <div class={pageClass}>
@@ -65,7 +49,7 @@
       <div class="truncate font-medium">{session.user?.username}</div>
       <div class={mutedClass}>{session.user?.is_admin ? 'Administrator' : 'User'}</div>
     </div>
-    <Button variant="outline" onclick={logout}><LogOutIcon />Sign out</Button>
+    <Button variant="outline" onclick={() => signOutHere()}><LogOutIcon />Sign out</Button>
   </div>
 
   <!-- On phones the sidebar is hidden, so setup pages are reached from here. -->
@@ -87,10 +71,13 @@
     <div><Button type="submit" variant="outline">Save</Button></div>
   </form>
 
+  <ConnectedApps />
+
   <h2 class={h2Class}>Change password</h2>
   <form class={cn(cardClass, 'grid gap-4 p-4')} onsubmit={change}>
     <label class={labelClass}>Current password <Input type="password" bind:value={old_password} autocomplete="current-password" required /></label>
     <label class={labelClass}>New password <Input type="password" bind:value={new_password} minlength={8} autocomplete="new-password" required /></label>
+    <p class={mutedClass}>Connected apps have passwords of their own and stay signed in. Disconnect any you don’t recognize above.</p>
     <div><Button type="submit" disabled={busy}>Change password</Button></div>
   </form>
 

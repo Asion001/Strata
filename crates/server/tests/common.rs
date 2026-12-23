@@ -92,6 +92,8 @@ pub async fn app_with(tweak: impl FnOnce(&mut Config)) -> Option<TestApp> {
         probe_secs: 60,
         trash_days: 30,
         busy_wait_ms: 60_000,
+        preview_workers: 2,
+        preview_cache_mb: 1024,
     };
     tweak(&mut cfg);
     let pool = sqlx::PgPool::connect(&url).await.unwrap();

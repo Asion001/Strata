@@ -39,6 +39,10 @@ pub struct Config {
     /// How long an operation waits for another one writing the same name
     /// (or committing the same upload) before giving up.
     pub busy_wait_ms: u64,
+    /// Previews made at once (STRATA_PREVIEW_WORKERS; default: CPU cores).
+    pub preview_workers: usize,
+    /// Preview cache size cap in MB (STRATA_PREVIEW_CACHE_MB, default 10240).
+    pub preview_cache_mb: u64,
 }
 
 fn env(name: &str) -> Option<String> {
@@ -88,6 +92,13 @@ impl Config {
                 .and_then(|v| v.parse().ok())
                 .map(|ms: u64| ms.min(3_600_000))
                 .unwrap_or(60_000),
+            preview_workers: env("STRATA_PREVIEW_WORKERS")
+                .and_then(|v| v.parse().ok())
+                .map(|n: usize| n.clamp(1, 256))
+                .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get())),
+            preview_cache_mb: env("STRATA_PREVIEW_CACHE_MB")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(10_240),
             data_dir,
         }
         .checked()

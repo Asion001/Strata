@@ -1,0 +1,13 @@
+[package]
+name = "strata-nc-compat"
+description = "Strata: wire formats of the files-only Nextcloud-compatible API (no server code)."
+version.workspace = true
+publish = false
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["alloc"] }
+percent-encoding = { version = "2", default-features = false }
+quick-xml = { version = "0.43", default-features = false }
+serde_json.workspace = true

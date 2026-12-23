@@ -26,6 +26,9 @@
   });
   let isPublic = $derived(page.url.pathname === '/login' || page.url.pathname.startsWith('/s/'));
 
+  // (Signed in, but a page of its own: no navigation around it.)
+  let bare = $derived(page.url.pathname === '/connect');
+
   $effect(() => {
     if (isPublic || session.checked) return;
     // A sign-out that couldn't reach the server ends that session first.
@@ -97,6 +100,8 @@
 </script>
 
 {#if isPublic}
+  {@render children()}
+{:else if session.user && bare}
   {@render children()}
 {:else if session.user}
   <div class="flex h-dvh pt-[env(safe-area-inset-top)]">
