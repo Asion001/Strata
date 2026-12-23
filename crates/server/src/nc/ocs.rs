@@ -84,7 +84,12 @@ type Auth = Result<NcUser, ApiError>;
 
 /// What this server can do. The apps show or hide features by it, so only
 /// what works is listed. Readable before signing in, like `status.php`.
-pub async fn capabilities(f: Format, headers: HeaderMap, auth: Auth) -> Response {
+pub async fn capabilities(
+    State(st): State<AppState>,
+    f: Format,
+    headers: HeaderMap,
+    auth: Auth,
+) -> Response {
     // (Credentials that are wrong are still said to be wrong.)
     if let Err(e) = auth
         && headers.contains_key(AUTHORIZATION)
@@ -105,7 +110,7 @@ pub async fn capabilities(f: Format, headers: HeaderMap, auth: Auth) -> Response
                 "bigfilechunking": true,
                 // (Reverse proxies often stop at 100 MB.)
                 "chunked_upload": { "max_size": 50 << 20, "max_parallel_count": 5 },
-                "undelete": false, "versioning": false,
+                "undelete": crate::trash::enabled(&st), "versioning": false,
                 "comments": false, "blacklisted_files": [],
             },
             "files_sharing": {

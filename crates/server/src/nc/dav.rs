@@ -24,7 +24,7 @@ use strata_nc_compat::dav::{
 use strata_nc_compat::search::Search;
 use strata_storage::paths;
 
-use super::{NcUser, challenge, parts, preview, search, write};
+use super::{NcUser, challenge, parts, preview, search, trashbin, write};
 use crate::auth::User;
 use crate::conflicts;
 use crate::error::{ApiError, ApiResult, bad};
@@ -41,7 +41,7 @@ const ALLOWED: &str =
 /// A body is a list of properties, or a small query.
 const MAX_XML: usize = 64 * 1024;
 /// Items to a part of an answer.
-const PART: usize = 200;
+pub(super) const PART: usize = 200;
 pub(super) const MOUNT_IDS: i64 = 1_000_000_000_000;
 const ROOT_IDS: i64 = 2_000_000_000_000;
 
@@ -137,6 +137,9 @@ async fn answer(
 ) -> ApiResult<Response> {
     if let Some(rest) = uri.path().strip_prefix("/remote.php/dav/uploads/") {
         return parts::answer(st, u, method, rest, headers, body).await;
+    }
+    if let Some(rest) = uri.path().strip_prefix("/remote.php/dav/trashbin/") {
+        return trashbin::answer(st, u, method, rest, headers, body).await;
     }
     if matches!(uri.path(), "/remote.php/dav" | "/remote.php/dav/") {
         return match method.as_str() {
@@ -296,7 +299,7 @@ async fn found(
 }
 
 /// A 207 answer, a part at a time: a long listing's is large.
-fn multistatus(parts: impl futures::Stream<Item = String> + Send + 'static) -> Response {
+pub(super) fn multistatus(parts: impl futures::Stream<Item = String> + Send + 'static) -> Response {
     let parts = parts
         .chain(futures::stream::iter([dav::END.to_string()]))
         .map(Ok::<_, std::convert::Infallible>);
