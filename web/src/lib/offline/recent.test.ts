@@ -37,7 +37,6 @@ beforeEach(async () => {
     removeItem: (k: string) => void ls.delete(k)
   });
   ls.clear();
-  await forgetUser();
   served = {};
   fetchMock.mockClear();
   await recent.clearAll();
@@ -358,6 +357,7 @@ describe('who is signed in here', () => {
 
   it('the service worker reads the older record of someone who signed in before', async () => {
     vi.stubGlobal('localStorage', undefined);
+    await forgetUser();
     await (await caches.open(META)).put(USER_KEY, new Response('4'));
     expect(await recent.signedInHere()).toBe(4);
     await recordUser(5);
