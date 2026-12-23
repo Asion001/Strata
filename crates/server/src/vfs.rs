@@ -106,7 +106,7 @@ pub async fn lock_volumes(st: &AppState, ids: &[i64]) -> ApiResult<VolumeLock> {
         .clone()
         .acquire_owned()
         .await
-        .map_err(|e| ApiError::Internal(e.into()))?;
+        .expect("the permits are never closed");
     let mut tx = st.db.begin().await?;
     for id in &ids {
         sqlx::query("SELECT pg_advisory_xact_lock(1398035009, $1::int4)")
@@ -124,20 +124,94 @@ impl VolumeLock {
     }
 }
 
-/// A raw local mount never exposes `.strata-tmp` folders (where atomic writes
-/// are staged), at any depth; no local connection or mount may point into
-/// one either. No raw mount exposes a `.strata-probe` folder (the health
-/// probes' folder, at any connection's root). The server's own state lives outside the
-/// storage base.
-pub fn is_reserved(m: &Mount, rel: &str) -> bool {
+/// No raw mount exposes a `.strata-probe` folder (the health probes'
+/// folder, at any connection's root), at any depth: another connection's
+/// root, with its probe folder, can lie inside this one. A raw local mount
+/// doesn't expose the folders where local connections stage atomic writes
+/// (`.strata-tmp`) and keep deleted items (`.strata-trash`), but only those
+/// right inside a local connection's folder (this one's, or one below it):
+/// the same name deeper down is someone's own folder and stays theirs. The
+/// server's own state lives outside the storage base.
+pub async fn is_reserved(st: &AppState, m: &Mount, rel: &str) -> ApiResult<bool> {
     if m.is_hashed() {
-        return false;
+        return Ok(false);
     }
+    reserved_in(
+        st,
+        m.connection_id,
+        &m.connection_kind,
+        &paths::join(&m.base_path, rel),
+    )
+    .await
+}
+
+/// `is_reserved` for a path inside connection `connection_id` (of kind
+/// `kind`), such as a mount's base folder.
+pub async fn reserved_in(
+    st: &AppState,
+    connection_id: i64,
+    kind: &str,
+    full: &str,
+) -> ApiResult<bool> {
+    if strata_storage::backend::has_probe_component(full) {
+        return Ok(true);
+    }
+    if kind != "local" || !strata_storage::backend::has_reserved_component(full) {
+        return Ok(false);
+    }
+    // The folders the reserved names are in, relative to this connection.
+    let parts: Vec<&str> = full.split('/').collect();
+    let holders: Vec<String> = (0..parts.len())
+        .filter(|&i| strata_storage::backend::is_reserved_name(parts[i]))
+        .map(|i| parts[..i].join("/"))
+        .collect();
+    if holders.iter().any(|h| h.is_empty()) {
+        return Ok(true);
+    }
+    // Below the root: only where another local connection has its folder.
+    // (Not cached: the names are rare, and connections change.)
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1 FROM connections c JOIN connections o
+             ON o.storage_id = c.storage_id AND o.kind = 'local'
+           WHERE c.id = $1 AND o.storage_folder IN (
+             SELECT CASE WHEN c.storage_folder = '' THEN h ELSE c.storage_folder || '/' || h END
+             FROM unnest($2::text[]) AS h))",
+    )
+    .bind(connection_id)
+    .bind(&holders)
+    .fetch_one(&st.db)
+    .await?)
+}
+
+/// Does a raw local folder hold another local connection's folder (is it
+/// one, or above one)? Such a folder isn't moved or deleted through this
+/// connection: the other one would lose its files, and its trash and
+/// staging folders would no longer be right inside a connection's folder,
+/// so nothing would hide them (see `is_reserved`).
+pub async fn holds_connection(st: &AppState, m: &Mount, rel: &str) -> ApiResult<bool> {
     let full = paths::join(&m.base_path, rel);
-    // The health probes' folder, on any backend and at any depth (another
-    // connection's root, with its marker, can be inside this one).
-    strata_storage::backend::has_probe_component(&full)
-        || (m.connection_kind == "local" && strata_storage::backend::has_reserved_component(&full))
+    if m.is_hashed() || m.connection_kind != "local" || full.is_empty() {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1 FROM connections c JOIN connections o
+             ON o.storage_id = c.storage_id AND o.kind = 'local' AND o.id <> c.id
+           CROSS JOIN LATERAL (SELECT CASE WHEN c.storage_folder = '' THEN $2
+                                           ELSE c.storage_folder || '/' || $2 END AS f) AS x
+           WHERE c.id = $1 AND (o.storage_folder = x.f OR starts_with(o.storage_folder, x.f || '/')))",
+    )
+    .bind(m.connection_id)
+    .bind(&full)
+    .fetch_one(&st.db)
+    .await?)
+}
+
+fn holds_connection_error() -> ApiError {
+    conflict(
+        "another storage connection has its folder in here; it can't be moved or deleted this way",
+    )
 }
 
 pub async fn hashed_store(st: &AppState, m: &Mount) -> ApiResult<HashedStore> {
@@ -427,7 +501,9 @@ async fn scan_dir_inner(
             continue;
         }
         let name = e.name().trim_end_matches('/').to_string();
-        if paths::validate_name(&name).is_err() || is_reserved(m, &paths::join(rel, &name)) {
+        if paths::validate_name(&name).is_err()
+            || is_reserved(st, m, &paths::join(rel, &name)).await?
+        {
             continue;
         }
         let meta = e.metadata();
@@ -719,11 +795,7 @@ async fn check_no_file_above(m: &Mount, op: &opendal::Operator, rel: &str) -> Ap
             }
             Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => {}
-            // A filesystem's "not a directory": a file further up.
-            Err(e) => match ApiError::from(e) {
-                ApiError::NotFound => {}
-                e => return Err(e),
-            },
+            Err(e) => return Err(e.into()),
         }
     }
     Ok(())
@@ -733,27 +805,21 @@ pub async fn mkdir_in(st: &AppState, m: &Mount, rel: &str) -> ApiResult<()> {
     // Offline storage refuses even walking (read-only storage may be walked,
     // see below).
     st.ensure_online(m.connection_id)?;
-    // Ancestors including rel itself.
-    let parts: Vec<&str> = rel.split('/').collect();
-    let mut parents = Vec::new();
-    let mut names = Vec::new();
-    for i in 0..parts.len() {
-        parents.push(parts[..i].join("/"));
-        names.push(parts[i].to_string());
-    }
     let lock = lock_volume(st, m.volume_id).await?;
+    let (parents, names) = with_ancestors(rel);
     // Refuse before touching anything if a path component is a file.
-    let files: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM nodes n JOIN unnest($2::text[], $3::text[]) AS a(parent, name)
+    let known: Vec<(String, String, bool)> = sqlx::query_as(
+        "SELECT n.parent, n.name, n.is_dir
+         FROM nodes n JOIN unnest($2::text[], $3::text[]) AS a(parent, name)
            ON n.parent = a.parent AND n.name = a.name
-         WHERE n.volume_id = $1 AND NOT n.is_dir",
+         WHERE n.volume_id = $1",
     )
     .bind(m.volume_id)
     .bind(&parents)
     .bind(&names)
-    .fetch_one(&st.db)
+    .fetch_all(&st.db)
     .await?;
-    if files > 0 {
+    if known.iter().any(|(_, _, is_dir)| !is_dir) {
         return Err(conflict("a file with that name already exists"));
     }
     if !m.is_hashed() {
@@ -761,29 +827,114 @@ pub async fn mkdir_in(st: &AppState, m: &Mount, rel: &str) -> ApiResult<()> {
         check_no_file_above(m, &op, rel).await?;
         let dir = backend_path(m, rel, true);
         if op.info().capability().write {
-            op.create_dir(&dir).await?;
+            if has_no_folders(m) {
+                // (Those above that are cached exist; `rel` is always checked.)
+                let known: std::collections::HashSet<String> = known
+                    .iter()
+                    .map(|(parent, name, _)| paths::join(parent, name))
+                    .filter(|known| known != rel)
+                    .collect();
+                for (parent, name) in parents.iter().zip(&names) {
+                    let folder = paths::join(parent, name);
+                    if !known.contains(&folder) {
+                        make_folder(m, &op, &folder).await?;
+                    }
+                }
+            } else {
+                op.create_dir(&dir).await?;
+            }
         } else if !op.stat(&dir).await.is_ok_and(|md| md.is_dir()) {
             // Walking existing folders (e.g. to place a mount below one) is
             // fine; creating one is not.
             return Err(ApiError::ReadOnly);
         }
     }
+    let changes = cache_folders(st, m, &parents, &names).await?;
+    journal::record_volume(st, m.volume_id, changes).await?;
+    lock.release().await
+}
+
+/// The parent and name of every folder on the way to `rel`, itself included.
+fn with_ancestors(rel: &str) -> (Vec<String>, Vec<String>) {
+    let parts: Vec<&str> = rel.split('/').collect();
+    (0..parts.len())
+        .map(|i| (parts[..i].join("/"), parts[i].to_string()))
+        .unzip()
+}
+
+/// Rows for folders that have none yet. Returns those, for the journal.
+async fn cache_folders(
+    st: &AppState,
+    m: &Mount,
+    parents: &[String],
+    names: &[String],
+) -> ApiResult<Vec<Change>> {
     let created: Vec<(String, String)> = sqlx::query_as(
         "INSERT INTO nodes (volume_id, parent, name, is_dir)
          SELECT $1, * , TRUE FROM unnest($2::text[], $3::text[])
          ON CONFLICT (volume_id, parent, name) DO NOTHING RETURNING parent, name",
     )
     .bind(m.volume_id)
-    .bind(&parents)
-    .bind(&names)
+    .bind(parents)
+    .bind(names)
     .fetch_all(&st.db)
     .await?;
-    let changes = created
+    Ok(created
         .iter()
         .map(|(p, n)| Change::create(&paths::join(p, n), true))
-        .collect();
-    journal::record_volume(st, m.volume_id, changes).await?;
-    lock.release().await
+        .collect())
+}
+
+/// Object storage has no folders, only keys: one without a marker object of
+/// its own (`folder/`) is gone with its last item.
+fn has_no_folders(m: &Mount) -> bool {
+    m.connection_kind == "s3"
+}
+
+/// The first key of a folder on object storage: its marker if it has one
+/// (that sorts first), `None` if there is no such folder.
+async fn first_key(op: &opendal::Operator, dir: &str) -> ApiResult<Option<String>> {
+    let mut l = op.lister_with(dir).limit(1).await?;
+    Ok(l.next().await.transpose()?.map(|e| e.path().to_string()))
+}
+
+/// Make a folder on object storage, unless it is there: one that others
+/// filled is left as it is.
+async fn make_folder(m: &Mount, op: &opendal::Operator, rel: &str) -> ApiResult<()> {
+    let dir = backend_path(m, rel, true);
+    if first_key(op, &dir).await?.is_none() {
+        op.create_dir(&dir).await?;
+    }
+    Ok(())
+}
+
+/// The new folders an upload to object storage brings along become folders
+/// of their own, like `mkdir`'s (elsewhere the backend makes them, for
+/// real). Nothing to do in a folder that is known already. The upload is
+/// what counts: where markers can't be written, it goes on without.
+/// (Caller holds the volume lock.)
+async fn make_new_parents(
+    st: &AppState,
+    m: &Mount,
+    op: &opendal::Operator,
+    rel: &str,
+) -> ApiResult<()> {
+    let (parent, _) = paths::split(rel).unwrap_or_default();
+    if !has_no_folders(m) || parent.is_empty() || get_node(st, m.volume_id, parent).await?.is_some()
+    {
+        return Ok(());
+    }
+    let (parents, names) = with_ancestors(parent);
+    for (above, name) in parents.iter().zip(&names) {
+        if let Err(e) = make_folder(m, op, &paths::join(above, name)).await {
+            tracing::warn!("volume {}: no marker for a new folder", m.volume_id);
+            e.log_internal();
+            return Ok(());
+        }
+    }
+    // (In the journal at once: they stay if the upload fails after this.)
+    let changes = cache_folders(st, m, &parents, &names).await?;
+    journal::record_volume(st, m.volume_id, changes).await
 }
 
 // ---------------------------------------------------------------- reading
@@ -866,10 +1017,8 @@ pub async fn read_stream(
         static WARNED: std::sync::LazyLock<dashmap::DashSet<i64>> =
             std::sync::LazyLock::new(dashmap::DashSet::new);
         if start > 0 && WARNED.insert(m.connection_id) {
-            tracing::warn!(
-                "connection {}: no range reads; ranges are read from the start",
-                m.connection_id
-            );
+            let id = m.connection_id;
+            tracing::warn!("connection {id}: no range reads; ranges are read from the start");
         }
         let reader = reader(false).await?;
         let s = reader.into_bytes_stream(..).await?;
@@ -1077,13 +1226,8 @@ async fn digest_node(st: &AppState, m: &Mount, rel: &str, node: &Node) -> ApiRes
 /// against metadata, and that a raw `If-Match` carries a base hash (raw
 /// metadata can be too coarse to see every change, so one without is
 /// refused with 428 rather than trusted). The content itself is compared
-/// once, under the lock (`recheck_raw_base`). Returns the version seen.
-async fn verify_raw_base(
-    st: &AppState,
-    m: &Mount,
-    rel: &str,
-    expect: &Expect,
-) -> ApiResult<Option<Node>> {
+/// once, under the lock (`recheck_raw_base`).
+async fn verify_raw_base(st: &AppState, m: &Mount, rel: &str, expect: &Expect) -> ApiResult<()> {
     let current = current_file(st, m, rel).await?;
     check_expect(expect, current.as_ref())?;
     if let (Expect::Etag { base, .. }, Some(n)) = (expect, &current) {
@@ -1098,39 +1242,28 @@ async fn verify_raw_base(
             return Err(ApiError::PreconditionFailed(Some(etag_for(n))));
         }
     }
-    Ok(current)
+    Ok(())
 }
 
-/// Under the lock: the version must still be the one `verify_raw_base`
-/// checked, and the content still the base. Metadata alone can miss a
+/// Under the lock: the version must still be the expected one, and the
+/// content still the base. Metadata alone can miss a
 /// same-size rewrite within the backend's timestamp granularity (a second,
 /// or a kernel tick), so the content is hashed again (at most 5 MB).
-async fn recheck_raw_base(
-    st: &AppState,
-    m: &Mount,
-    rel: &str,
-    expect: &Expect,
-    verified: &Option<Node>,
-) -> ApiResult<()> {
+async fn recheck_raw_base(st: &AppState, m: &Mount, rel: &str, expect: &Expect) -> ApiResult<()> {
     let now = current_file(st, m, rel).await?;
     check_expect(expect, now.as_ref())?;
-    if let (Some(a), Some(b)) = (verified, &now) {
-        let same = etag_for(a) == etag_for(b);
-        if !same {
-            return Err(ApiError::PreconditionFailed(Some(etag_for(b))));
-        }
-        if let Expect::Etag {
+    if let Some(b) = &now
+        && let Expect::Etag {
             base: Some(base), ..
         } = expect
-            && match digest_node(st, m, rel, b).await {
-                Ok(h) => h != *base,
-                // It changed again while being read: not the base either.
-                Err(ApiError::Conflict(_)) => true,
-                Err(e) => return Err(e),
-            }
-        {
-            return Err(ApiError::PreconditionFailed(Some(etag_for(b))));
+        && match digest_node(st, m, rel, b).await {
+            Ok(h) => h != *base,
+            // It changed again while being read: not the base either.
+            Err(ApiError::Conflict(_)) => true,
+            Err(e) => return Err(e),
         }
+    {
+        return Err(ApiError::PreconditionFailed(Some(etag_for(b))));
     }
     Ok(())
 }
@@ -1140,7 +1273,8 @@ async fn recheck_raw_base(
 /// meanwhile is locked too.
 async fn lock_overlapping_raw(st: &AppState, m: &Mount) -> ApiResult<VolumeLock> {
     let mut ids = overlapping_raw_volumes(st, m).await?;
-    for _ in 0..3 {
+    // (Goes round only when another volume was just put there.)
+    loop {
         let l = lock_volumes(st, &ids).await?;
         let now = overlapping_raw_volumes(st, m).await?;
         if now.iter().all(|v| ids.contains(v)) {
@@ -1149,7 +1283,6 @@ async fn lock_overlapping_raw(st: &AppState, m: &Mount) -> ApiResult<VolumeLock>
         l.release().await?;
         ids = now;
     }
-    Err(conflict("the storage layout kept changing; try again"))
 }
 
 /// Raw volumes whose folders overlap this one's on the same storage
@@ -1235,11 +1368,8 @@ fn skip_bytes(
     })
 }
 
-/// Current state of a file for a precondition check (None if missing).
+/// Current state of a raw file for a precondition check (None if missing).
 async fn current_file(st: &AppState, m: &Mount, rel: &str) -> ApiResult<Option<Node>> {
-    if m.is_hashed() {
-        return get_node(st, m.volume_id, rel).await;
-    }
     match stat(st, m, rel).await {
         Ok(n) => Ok(Some(n)),
         Err(ApiError::NotFound) => Ok(None),
@@ -1445,9 +1575,9 @@ pub async fn write_stream_if(
         let early = if *expect != Expect::Any {
             // Metadata checks run before the lock; the (up to 5 MB) content
             // comparison against the base runs once, under the lock.
-            let verified = verify_raw_base(st, m, rel, expect).await?;
+            verify_raw_base(st, m, rel, expect).await?;
             let l = lock_overlapping_raw(st, m).await?;
-            recheck_raw_base(st, m, rel, expect, &verified).await?;
+            recheck_raw_base(st, m, rel, expect).await?;
             Some(l)
         } else {
             None
@@ -1478,7 +1608,11 @@ pub async fn write_stream_if(
             },
         };
         // Again under the lock: a file may have appeared above since.
-        if let Err(e) = check_no_file_above(m, &op, rel).await {
+        let ready = match check_no_file_above(m, &op, rel).await {
+            Ok(()) => make_new_parents(st, m, &op, rel).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = ready {
             let _ = w.abort().await;
             return Err(e);
         }
@@ -1531,6 +1665,9 @@ pub async fn delete(st: &AppState, user_id: i64, path: &str, to_trash: bool) -> 
         ));
     }
     let (m, rel) = mounts::resolve(st, user_id, path).await?;
+    if holds_connection(st, &m, &rel).await? {
+        return Err(holds_connection_error());
+    }
     if to_trash && crate::trash::enabled(st) && crate::trash::supports_trash(&m) {
         return crate::trash::trash(st, user_id, path, &m, &rel)
             .await
@@ -1558,29 +1695,66 @@ pub async fn delete_if_unchanged(
 ) -> ApiResult<bool> {
     ensure_writable(st, m).await?;
     let lock = lock_volume(st, m.volume_id).await?;
-    let now = stat(st, m, rel).await?;
-    if (now.size, &now.etag) != (expected.size, &expected.etag) {
+    let same = |now: &Node| (now.size, &now.etag) == (expected.size, &expected.etag);
+    let mut now = stat(st, m, rel).await?;
+    if !same(&now) {
         return Ok(false);
     }
-    delete_locked(st, m, rel, &now).await?;
+    let mut kept = true;
+    if has_no_folders(m) && !m.is_hashed() {
+        // Writing the parent's marker takes a while: look again after it, so
+        // the delete follows the check directly.
+        kept = keep_parent(m, &op(st, m).await?, rel).await;
+        now = stat(st, m, rel).await?;
+        if !same(&now) {
+            return Ok(false);
+        }
+    }
+    delete_kept(st, m, rel, &now, kept).await?;
     lock.release().await?;
     Ok(true)
 }
 
-/// Storage without real folders (S3) drops a folder with its last item:
-/// keep the parent of what went (a folder marker; a no-op where folders are
-/// real).
-async fn keep_parent(m: &Mount, op: &opendal::Operator, rel: &str) -> ApiResult<()> {
-    if let Some((parent, _)) = paths::split(rel)
-        && !parent.is_empty()
-        && op.info().capability().create_dir
-    {
-        op.create_dir(&backend_path(m, parent, true)).await?;
+/// Object storage drops a folder with its last item: give the parent of what
+/// is about to go a marker. Before the delete, so a crash in between can't
+/// lose the folder. The volume's own folder counts too: a mount of a folder
+/// above shows it. Returns false when it couldn't be done: that never stops
+/// a delete (a full bucket refuses the marker), it is tried again after.
+async fn keep_parent(m: &Mount, op: &opendal::Operator, rel: &str) -> bool {
+    let (parent, _) = paths::split(rel).unwrap_or_default();
+    if !has_no_folders(m) || (parent.is_empty() && m.base_path.is_empty()) {
+        return true;
     }
-    Ok(())
+    let dir = backend_path(m, parent, true);
+    let marked = async {
+        if first_key(op, &dir).await?.as_deref() != Some(dir.as_str()) {
+            op.create_dir(&dir).await?;
+        }
+        Ok::<_, ApiError>(())
+    };
+    match marked.await {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!("volume {}: no marker for a folder", m.volume_id);
+            e.log_internal();
+            false
+        }
+    }
 }
 
 async fn delete_locked(st: &AppState, m: &Mount, rel: &str, node: &Node) -> ApiResult<()> {
+    let kept = m.is_hashed() || keep_parent(m, &op(st, m).await?, rel).await;
+    delete_kept(st, m, rel, node, kept).await
+}
+
+/// `delete_locked` after `keep_parent`, with its answer.
+async fn delete_kept(
+    st: &AppState,
+    m: &Mount,
+    rel: &str,
+    node: &Node,
+    kept: bool,
+) -> ApiResult<()> {
     if !m.is_hashed() {
         let op = op(st, m).await?;
         if node.is_dir {
@@ -1590,7 +1764,9 @@ async fn delete_locked(st: &AppState, m: &Mount, rel: &str, node: &Node) -> ApiR
         } else {
             op.delete(&backend_path(m, rel, false)).await?;
         }
-        keep_parent(m, &op, rel).await?;
+        if !kept {
+            keep_parent(m, &op, rel).await;
+        }
     }
     // Hashed blobs are reclaimed later by GC.
     delete_subtree_rows(st, m.volume_id, rel).await?;
@@ -1598,6 +1774,16 @@ async fn delete_locked(st: &AppState, m: &Mount, rel: &str, node: &Node) -> ApiR
 }
 
 // ---------------------------------------------------------------- move / copy
+
+/// The destination of a move or copy must be free. Only a clear "not found"
+/// says so: a storage error is no reason to write over what may be there.
+async fn refuse_taken(st: &AppState, m: &Mount, rel: &str) -> ApiResult<()> {
+    match stat(st, m, rel).await {
+        Err(ApiError::NotFound) => Ok(()),
+        Err(e) => Err(e),
+        Ok(_) => Err(conflict("destination already exists")),
+    }
+}
 
 /// Move (or rename) `from` to `to` in the user's tree.
 ///
@@ -1612,9 +1798,7 @@ pub async fn move_path(st: &AppState, user_id: i64, from: &str, to: &str) -> Api
         return Err(conflict("something is mounted at the destination"));
     }
     let (dm, drel) = mounts::resolve(st, user_id, to).await?;
-    if stat(st, &dm, &drel).await.is_ok() {
-        return Err(conflict("destination already exists"));
-    }
+    refuse_taken(st, &dm, &drel).await?;
     let is_mount_point = all.iter().any(|m| m.path == from);
     let source = if is_mount_point {
         None
@@ -1622,6 +1806,9 @@ pub async fn move_path(st: &AppState, user_id: i64, from: &str, to: &str) -> Api
         let (sm, srel) = mounts::resolve(st, user_id, from).await?;
         let node = stat(st, &sm, &srel).await?;
         check_not_into_itself(&sm, &srel, &dm, &drel)?;
+        if holds_connection(st, &sm, &srel).await? {
+            return Err(holds_connection_error());
+        }
         // A move out of a read-only folder would copy everything and then
         // fail to remove the source, leaving a full duplicate behind.
         ensure_writable(st, &sm).await?;
@@ -1668,11 +1855,8 @@ async fn children(st: &AppState, m: &Mount, rel: &str) -> ApiResult<Vec<Node>> {
     .await?)
 }
 
-/// Is a folder empty on its storage (backend for raw, tree for hashed)?
+/// Is a raw folder empty on its storage?
 async fn is_empty_dir(st: &AppState, m: &Mount, rel: &str) -> ApiResult<bool> {
-    if m.is_hashed() {
-        return Ok(children(st, m, rel).await?.is_empty());
-    }
     let dir = backend_path(m, rel, true);
     let entries = op(st, m).await?.list(&dir).await?;
     let me = dir.trim_start_matches('/');
@@ -1719,19 +1903,21 @@ async fn remove_empty_dir(st: &AppState, m: &Mount, rel: &str) -> ApiResult<bool
     .bind(rel)
     .fetch_one(&st.db)
     .await?;
-    if has_rows || (!m.is_hashed() && !is_empty_dir(st, m, rel).await?) {
+    if has_rows {
         return Ok(false);
     }
     if !m.is_hashed() {
         let op = op(st, m).await?;
-        match op.delete(&backend_path(m, rel, true)).await {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+        // (Checked after the parent's marker is written, right before the
+        // delete. A parent that now has a marker is fine either way.)
+        let kept = keep_parent(m, &op, rel).await;
+        if !is_empty_dir(st, m, rel).await? {
+            return Ok(false);
         }
-        // (Gone already: a parent marker not put back is only logged.)
-        if let Err(e) = keep_parent(m, &op, rel).await {
-            e.log_internal();
+        // (Deleting what is gone already is no error, on any backend.)
+        op.delete(&backend_path(m, rel, true)).await?;
+        if !kept {
+            keep_parent(m, &op, rel).await;
         }
     }
     let (parent, name) = paths::split(rel).ok_or_else(|| bad("cannot delete the root"))?;
@@ -1858,14 +2044,7 @@ async fn move_within(
     } else {
         None
     };
-    let op = if m.is_hashed() {
-        None
-    } else {
-        Some(op(st, m).await?)
-    };
-    let native_rename = local_dir.is_some()
-        || (!is_dir && op.as_ref().is_some_and(|o| o.info().capability().rename));
-    if !m.is_hashed() && !native_rename {
+    if !m.is_hashed() && local_dir.is_none() {
         // No native rename (e.g. S3): copy then delete, still in one volume.
         let left = move_tree(st, m, from, m, to, is_dir).await?;
         if left > 0 {
@@ -1878,22 +2057,19 @@ async fn move_within(
     // Backend rename, cache update and journal entry under one volume lock.
     let lock = lock_volume(st, m.volume_id).await?;
     // The destination was free when the move started; make sure it still is.
-    if stat(st, m, to).await.is_ok() {
-        return Err(conflict("destination already exists"));
-    }
-    if !m.is_hashed() {
-        if let Some(root) = local_dir {
-            // Local folders: a real rename(2), also for directories.
-            let a = root.join(paths::join(&m.base_path, from));
-            let b = root.join(paths::join(&m.base_path, to));
-            if let Some(p) = b.parent() {
-                tokio::fs::create_dir_all(p).await.map_err(io_error)?;
-            }
-            tokio::fs::rename(&a, &b).await.map_err(io_error)?;
-        } else if let Some(op) = &op {
-            op.rename(&backend_path(m, from, false), &backend_path(m, to, false))
-                .await?;
-        }
+    refuse_taken(st, m, to).await?;
+    if let Some(root) = local_dir {
+        // Local folders: a real rename(2), also for directories.
+        // (Asking for the operator checks that the disk is there.)
+        op(st, m).await?;
+        let (parent, _) = paths::split(to).unwrap();
+        let base = root.join(&m.base_path);
+        tokio::fs::create_dir_all(base.join(parent))
+            .await
+            .map_err(io_error)?;
+        tokio::fs::rename(base.join(from), base.join(to))
+            .await
+            .map_err(io_error)?;
     }
     let (op_, on) = paths::split(from).unwrap();
     let (np, nn) = paths::split(to).unwrap();
@@ -1996,9 +2172,7 @@ pub async fn copy_path(st: &AppState, user_id: i64, from: &str, to: &str) -> Api
     check_move_target(from, to)?;
     let (sm, srel) = mounts::resolve(st, user_id, from).await?;
     let (dm, drel) = mounts::resolve(st, user_id, to).await?;
-    if drel.is_empty() || stat(st, &dm, &drel).await.is_ok() {
-        return Err(conflict("destination already exists"));
-    }
+    refuse_taken(st, &dm, &drel).await?;
     check_not_into_itself(&sm, &srel, &dm, &drel)?;
     // Refuse before a partial copy into read-only storage.
     ensure_writable(st, &dm).await?;

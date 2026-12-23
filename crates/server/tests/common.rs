@@ -277,6 +277,18 @@ impl TestApp {
     }
 }
 
+/// Until `n` tasks queue for `lock`, which the caller holds. (Each one, and
+/// the holder, keeps a handle of its own; so do the server and this.)
+pub async fn queued(lock: std::sync::Arc<tokio::sync::Mutex<()>>, n: usize) {
+    for _ in 0..1500 {
+        if std::sync::Arc::strong_count(&lock) >= 3 + n {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("nobody waits for the lock");
+}
+
 pub fn enc(s: &str) -> String {
     percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string()
 }

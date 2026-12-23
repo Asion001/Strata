@@ -45,12 +45,15 @@ pub struct Config {
     pub preview_cache_mb: u64,
 }
 
-fn env(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|v| !v.is_empty())
-}
-
 impl Config {
     pub fn from_env() -> Result<Self> {
+        Self::read(|name| std::env::var(name).ok())
+    }
+
+    /// The configuration from the variables `var` looks up (empty ones
+    /// count as not set).
+    pub fn read(var: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let env = |name: &str| var(name).filter(|v| !v.is_empty());
         let data_dir = PathBuf::from(env("STRATA_DATA_DIR").unwrap_or_else(|| "./data".into()));
         Self {
             database_url: env("DATABASE_URL").context("DATABASE_URL is required")?,
@@ -131,5 +134,81 @@ impl Config {
             );
         }
         Ok(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(vars: &[(&str, &str)]) -> Result<Config> {
+        let needed = [
+            ("DATABASE_URL", "postgres://db"),
+            ("STRATA_SECRET_KEY", "s"),
+        ];
+        Config::read(|name| {
+            let all = vars.iter().chain(&needed);
+            all.into_iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| v.to_string())
+        })
+    }
+
+    #[test]
+    fn defaults() {
+        let c = read(&[("STRATA_BIND", ""), ("STRATA_TRASH_DAYS", "many")]).unwrap();
+        assert_eq!(c.bind, "0.0.0.0:8080");
+        assert_eq!(c.data_dir, PathBuf::from("./data"));
+        assert_eq!(c.local_base, PathBuf::from("./data/local"));
+        assert_eq!(
+            (c.default_store.as_str(), c.files_dir.as_str()),
+            ("blobs", "files")
+        );
+        assert!(c.cookie_secure && c.raw_background_rescan);
+        assert_eq!(
+            (c.session_days, c.gc_grace_hours, c.trash_days),
+            (30, 24, 30)
+        );
+        assert_eq!(
+            (c.raw_ttl_secs, c.probe_secs, c.busy_wait_ms),
+            (30, 60, 60_000)
+        );
+        assert_eq!((c.admin_user, c.admin_password), (None, None));
+    }
+
+    #[test]
+    fn values_are_read_and_kept_in_range() {
+        let c = read(&[
+            ("STRATA_DATA_DIR", "/state"),
+            ("STRATA_LOCAL_BASE", "/storage"),
+            ("STRATA_COOKIE_SECURE", "false"),
+            ("STRATA_RAW_BACKGROUND_RESCAN", "0"),
+            ("STRATA_PROBE_SECS", "1"),
+            ("STRATA_TRASH_DAYS", "-5"),
+            ("STRATA_BUSY_WAIT_MS", "99999999"),
+            ("STRATA_ADMIN_USER", "admin"),
+        ])
+        .unwrap();
+        assert_eq!(c.local_base, PathBuf::from("/storage"));
+        assert!(!c.cookie_secure && !c.raw_background_rescan);
+        assert_eq!(
+            (c.probe_secs, c.trash_days, c.busy_wait_ms),
+            (5, 0, 3_600_000)
+        );
+        assert_eq!(c.admin_user.as_deref(), Some("admin"));
+    }
+
+    #[test]
+    fn what_is_missing_or_overlaps_is_refused() {
+        for (var, says) in [
+            (("DATABASE_URL", ""), "DATABASE_URL"),
+            (("STRATA_SECRET_KEY", ""), "STRATA_SECRET_KEY"),
+            (("STRATA_DEFAULT_STORE", "a/../b"), "STRATA_DEFAULT_STORE"),
+            (("STRATA_FILES_DIR", "blobs/in"), "separate"),
+            (("STRATA_DATA_DIR", "/s/data"), "inside STRATA_LOCAL_BASE"),
+        ] {
+            let e = read(&[var, ("STRATA_LOCAL_BASE", "/s")]).unwrap_err();
+            assert!(e.to_string().contains(says), "{var:?}: {e}");
+        }
     }
 }

@@ -343,8 +343,21 @@ async fn allowing_during_a_password_reset_fails() {
     ] {
         sqlx::query(q).execute(&mut *tx).await.unwrap();
     }
+    // Committed once all three requests below wait for it.
     let commit = async {
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        for _ in 0..500 {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            )
+            .fetch_one(&t.st.db)
+            .await
+            .unwrap();
+            if waiting >= 3 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         tx.commit().await.unwrap();
     };
     // Nor does signing in with, or changing, the old password.

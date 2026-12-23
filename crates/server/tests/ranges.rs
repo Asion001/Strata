@@ -210,11 +210,12 @@ async fn raw_on_minio() {
         .exec(ExecCommand::new([
             "sh",
             "-c",
-            "mc alias set l http://127.0.0.1:9000 minioadmin minioadmin && mc mb l/media",
+            "until mc alias set l http://127.0.0.1:9000 minioadmin minioadmin; do sleep 0.2; done; mc mb l/media",
         ]))
         .await
         .unwrap()
-        // (read to the end: the bucket exists once the command is done)
+        // (read to the end: the bucket exists once the command is done;
+        // on a busy machine the server may not answer right away)
         .stdout_to_vec()
         .await
         .unwrap();

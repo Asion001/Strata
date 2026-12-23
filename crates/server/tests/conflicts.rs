@@ -4,6 +4,8 @@
 //! overwrite nobody asked for.
 
 mod common;
+#[path = "common/hook.rs"]
+mod hook;
 
 use axum::http::StatusCode;
 use common::*;
@@ -1088,4 +1090,84 @@ async fn vfs_itself_refuses_what_the_routes_catch_first() {
     assert_eq!(t.download("b.txt").await, b"b");
     assert!(t.names("").await.contains(&"box".to_string()));
     assert_eq!(t.names("box").await, vec!["Disk".to_string()]);
+}
+
+/// The connection of the mount at `path`.
+async fn connection_at(t: &TestApp, path: &str) -> i64 {
+    let all = strata_server::mounts::user_mounts(&t.st, 1).await.unwrap();
+    all.iter().find(|m| m.path == path).unwrap().connection_id
+}
+
+#[tokio::test]
+async fn part_of_a_move_that_fails_is_shown_beside_the_old_item() {
+    let Some(t) = app().await else { return };
+    let disk = local_mount(&t, "raw").await;
+    t.upload("src/f/good", b"good").await;
+    t.upload("src/f/bad", b"bad").await;
+    t.upload("Disk/dst/f/old", b"old").await;
+    let c = connection_at(&t, "Disk").await;
+    // One file of the folder can't be written on the disk.
+    let layer = hook::failing("write", |p| p.contains("bad"));
+    hook::hook(&t.st, c, layer).await;
+    let (s, v) = op(&t, "move", "src/f", "Disk/dst/f", "replace").await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let e = v["error"].as_str().unwrap();
+    assert!(e.contains("what was moved is in Disk/dst/f (2)"), "{e}");
+    assert_eq!(t.names("Disk/dst").await, ["f", "f (2)"]);
+    assert_eq!(std::fs::read(disk.join("dst/f/old")).unwrap(), b"old");
+    assert_eq!(std::fs::read(disk.join("dst/f (2)/good")).unwrap(), b"good");
+    assert_eq!(t.download("src/f/bad").await, b"bad");
+}
+
+#[tokio::test]
+async fn a_move_that_cant_go_back_is_kept_beside_the_old_item() {
+    let Some(t) = app().await else { return };
+    let disk = local_mount(&t, "raw").await;
+    t.upload("Disk/src/f", b"new").await;
+    t.upload("Disk/dst/f", b"old").await;
+    // The old one can't go to the trash (a file is where the trash would
+    // be), and by then the source's place can't be read.
+    let trash = disk.join(strata_storage::backend::TRASH_DIR);
+    let _ = std::fs::remove_dir_all(&trash);
+    std::fs::write(&trash, b"in the way").unwrap();
+    let c = connection_at(&t, "Disk").await;
+    let src = disk.join("src/f");
+    let layer = hook::failing("stat", move |p| p == "src/f" && !src.exists());
+    hook::hook(&t.st, c, layer).await;
+    let (s, v) = op(&t, "move", "Disk/src/f", "Disk/dst/f", "replace").await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let e = v["error"].as_str().unwrap();
+    assert!(e.contains("the item is kept as Disk/dst/f (2)"), "{e}");
+    assert_eq!(std::fs::read(disk.join("dst/f")).unwrap(), b"old");
+    assert_eq!(std::fs::read(disk.join("dst/f (2)")).unwrap(), b"new");
+}
+
+#[tokio::test]
+async fn a_new_item_that_cant_take_the_name_is_settled_later() {
+    let Some(t) = app().await else { return };
+    let disk = local_mount(&t, "raw").await;
+    t.upload("Disk/src/f", b"new").await;
+    t.upload("Disk/dst/f", b"old").await;
+    let c = connection_at(&t, "Disk").await;
+    // Once the old one is gone, the storage fails.
+    let dst = disk.join("dst/f");
+    let layer = hook::failing("stat", move |p| p.starts_with("dst/") && !dst.exists());
+    hook::hook(&t.st, c, layer).await;
+    let (s, v) = op(&t, "copy", "Disk/src/f", "Disk/dst/f", "replace").await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let e = v["error"].as_str().unwrap();
+    assert!(e.contains("couldn't take its name"), "{e}");
+    assert!(e.contains("will appear beside “f” within the hour"), "{e}");
+    // Left alone while the storage fails, shown once it works again.
+    sqlx::query("UPDATE staged_items SET alive_at = now() - interval '1 hour'")
+        .execute(&t.st.db)
+        .await
+        .unwrap();
+    let settled = strata_server::conflicts::reconcile(&t.st).await.unwrap();
+    assert_eq!(settled, 0);
+    t.st.ops.clear();
+    let settled = strata_server::conflicts::reconcile(&t.st).await.unwrap();
+    assert_eq!(settled, 1);
+    assert_eq!(t.names("Disk/dst").await, ["f"]);
+    assert_eq!(std::fs::read(disk.join("dst/f")).unwrap(), b"new");
 }
