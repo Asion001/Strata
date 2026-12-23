@@ -78,6 +78,8 @@ Set these in `deploy/strata.env` (or the environment):
 | `STRATA_RAW_BACKGROUND_RESCAN` | `true` | Answer a stale raw folder from the cache and rescan it in the background (`false`: the request waits for the rescan) |
 | `STRATA_TRASH_DAYS` | `30` | Days deleted items stay in the trash; `0` makes new deletes permanent (items already in the trash keep their date) |
 | `STRATA_BUSY_WAIT_MS` | `60000` | How long a move, copy or upload waits for another one writing the same name before giving up |
+| `STRATA_PREVIEW_WORKERS` | CPU cores | Image and RAW previews made at once |
+| `STRATA_PREVIEW_CACHE_MB` | `10240` | Size cap of the preview cache in the state folder; the least recently used previews go first |
 
 The container image sets its own defaults for the paths; see
 `deploy/strata.env.example`.

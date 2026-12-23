@@ -77,6 +77,8 @@ pub struct Inner {
     /// Server-local folder for chunks of uploads into raw volumes
     /// (`<staging>/<upload id>/<chunk hash>`).
     pub staging: std::path::PathBuf,
+    /// Preview generation limits (see `previews`).
+    pub previews: crate::previews::Limits,
 }
 
 impl std::ops::Deref for AppState {
@@ -113,6 +115,7 @@ impl AppState {
         let staging = cfg.data_dir.join("staging");
         std::fs::create_dir_all(&staging)?;
         let (events, _) = broadcast::channel(1024);
+        let cfg_workers = cfg.preview_workers;
         let st = AppState(Arc::new(Inner {
             secrets: SecretBox::from_secret(&cfg.secret_key),
             db,
@@ -134,6 +137,7 @@ impl AppState {
             lock_permits: Arc::new(tokio::sync::Semaphore::new(8)),
             rescans: DashMap::new(),
             rescan_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            previews: crate::previews::Limits::new(cfg_workers),
             instance,
             staging,
         }));

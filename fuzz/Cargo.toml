@@ -66,6 +66,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "raw_preview"
+path = "fuzz_targets/raw_preview.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "dav_request"
 path = "fuzz_targets/dav_request.rs"
 test = false
