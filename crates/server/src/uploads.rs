@@ -422,6 +422,7 @@ async fn commit_detached(
     )
     .await?;
     // (Saved: whatever fails from here, the answer says so, and is kept.)
+    crate::previews::warm(&st, uid, path.clone());
     let node = match mounts::resolve(&st, uid, &path).await {
         Ok((m, rel)) => vfs::stat(&st, &m, &rel).await.ok(),
         Err(_) => None,

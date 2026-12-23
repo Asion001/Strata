@@ -13,7 +13,7 @@ use crate::auth::{AuthUser, hash_password, random_token, verify_password_async};
 use crate::error::{ApiError, ApiResult, bad};
 use crate::mounts::{self, Mount};
 use crate::state::AppState;
-use crate::{files, thumbs, vfs};
+use crate::{files, previews, vfs};
 
 #[derive(Serialize, sqlx::FromRow, utoipa::ToSchema)]
 pub struct Share {
@@ -120,6 +120,9 @@ pub struct PublicQuery {
     /// Access key returned by `unlock` for password-protected shares.
     pub k: Option<String>,
     pub size: Option<u32>,
+    /// Preview tier (`s` or `m`) and version, as for `/api/files/thumb`.
+    pub tier: Option<String>,
+    pub v: Option<String>,
     pub download: Option<String>,
 }
 
@@ -271,7 +274,17 @@ pub async fn thumb(
 ) -> ApiResult<Response> {
     let (_, m, rel, _) = open(&st, &token, &q).await?;
     let node = vfs::stat(&st, &m, &rel).await?;
-    thumbs::thumbnail(&st, &m, &rel, &node, q.size.unwrap_or(256), &headers).await
+    let tier = previews::Tier::from_query(q.tier.as_deref(), q.size)?;
+    previews::respond(
+        &st,
+        &m,
+        &rel,
+        &node,
+        (tier, previews::Format::WebP),
+        q.v.as_deref(),
+        &headers,
+    )
+    .await
 }
 
 #[cfg(test)]

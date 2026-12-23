@@ -1,7 +1,8 @@
 # Strata design (summary)
 
 Strata is a self-hosted file cloud. It borrows ideas from Nextcloud but shares
-no code with it and offers no Nextcloud API compatibility (yet).
+no code with it. A small files-only compatible API lets the official Nextcloud
+phone apps connect (see "Phone apps").
 
 ## Stack
 
@@ -9,7 +10,8 @@ no code with it and offers no Nextcloud API compatibility (yet).
   Apache OpenDAL for storage backends, BLAKE3 hashing, FastCDC chunking.
 * **Web UI**: SvelteKit + TypeScript, built as a static single-page app, served
   by the Rust binary and installable as a PWA.
-* **Workspace**: `crates/server` (HTTP API), `crates/storage` (connections,
+* **Workspace**: `crates/server` (HTTP API), `crates/nc-compat` (wire formats
+  for the phone apps), `crates/storage` (connections,
   hashed store, chunker), `crates/sync` (placeholder for the sync client),
   `web/`, `docs/`.
 
@@ -290,6 +292,72 @@ CI against `web/bundle-baseline.json`).
 * **Viewer features.** Thumbnails render as they scroll into view. Find uses
   pdf.js's find controller. Print renders the pages to images and prints
   those.
+
+## Previews
+`crates/server/src/previews/` makes image previews in two tiers: **S** for
+grid and list tiles (short edge 320 px, long edge at most 960) and **M** for
+the viewer (fits 2048 px), WebP for the web app (JPEG for clients that need
+it), never upscaled, EXIF orientation applied.
+* **RAW files** (CR2, CR3, NEF, NRW, ARW, SRF, SR2, RAF, ORF, RW2, RWL, PEF,
+  DNG, SRW) are never decoded: `previews/raw.rs` finds the JPEG the camera
+  embedded (TIFF IFDs and SubIFDs, the RAF header, CR3's first track and PRVW
+  box, else a scan of the first 64 MB), accepts only baseline or progressive
+  JPEGs (never the lossless-JPEG sensor data), and reads only the one that
+  best fits the tier, through byte-range reads, so a remote mount sends a few
+  MB, not the whole file. The container's orientation is used when the JPEG
+  has none.
+* **Cache:** on local disk under `<data dir>/previews/`, keyed by content
+  where it has a reliable identity (the file hash in a hashed volume, a strong
+  backend ETag), so moves and renames keep previews; otherwise (our own
+  size-and-mtime tag) the path is in the key too. Pruned hourly,
+  least recently used first, under `STRATA_PREVIEW_CACHE_MB`.
+* **Bounded work:** at most `STRATA_PREVIEW_WORKERS` previews are made at
+  once, two requests for the same preview decode once, and an upload's S
+  preview is made in the background one at a time.
+* **HTTP caching:** the web app asks with `v=<the file's ETag>`; when that is
+  the current, reliable version, the answer is `immutable` for a year (a
+  changed file gets a new URL); otherwise `no-cache` with an ETag.
+`render` is the entry point for other front ends (the Nextcloud-compatible
+preview endpoint).
+
+## Phone apps
+
+The official Nextcloud apps for iOS and Android connect through a files-only
+compatible API, written from the published client API documentation
+(`crates/server/src/nc`; pure wire formats in `crates/nc-compat`). Full
+compatibility is not a goal: the capabilities list only what works. Signing in,
+browsing, previews and downloads work; uploads and changes come next.
+
+* **App passwords.** Each app gets its own random password, stored hashed and
+  revocable under Settings. The compatible routes accept nothing else: not the
+  account's password and not the web session, so there is nothing to guess and
+  no cross-site request to forge. An admin's password reset revokes them.
+* **Login Flow v2.** The app gets a poll token and a page to open. The page
+  (`/login/v2/flow/<token>`, which leads to `/connect`) is the web app's: the
+  user signs in and allows the app by name. The poll then answers once with a
+  password made at that moment. A started sign-in lasts 20 minutes. Anyone can
+  start one, so nothing is stored until a user allows it: the page token
+  carries the app's name and expiry, signed with a key made at each start.
+* **Addresses.** The app is told to use the address it reached, so a reverse
+  proxy must pass on the `Host` header (or send `X-Forwarded-Host`).
+* **WebDAV** (`/remote.php/dav/files/<user>/`, and the older
+  `/remote.php/webdav/`) is the user's own tree, mounts included. A listing is
+  the same single query the web app's is.
+  * *File ids* are the database's, which stay with a file through renames, moves
+    in its volume and saves. Mount points and the root have ids in ranges above.
+  * *A file's ETag* is its version, the same in listings and downloads: the apps
+    compare the two.
+  * *A folder's ETag* changes with anything below it: it is a hash of the journal
+    positions of all volumes at or below it, read before the listing. So a change
+    elsewhere in the volume costs an extra listing, but none is ever missed. Raw
+    folders are looked at for outside changes when they are asked for.
+  * Requests are parsed without DTDs or entities, and a whole tree at once
+    (`Depth: infinity`) is refused.
+* **Behind an identity proxy** (one that signs people in before the site is
+  reachable) the apps' own requests need a way past it: `/status.php`,
+  `/index.php/*`, `/login/v2/poll`, `/remote.php/*` and `/ocs/*`. The page the
+  user opens can stay behind it.
+
 ## Security notes
 * Argon2id passwords; sessions are random tokens stored as BLAKE3 hashes.
 * Cookie sessions require an `X-Strata` header on mutating requests (CSRF).

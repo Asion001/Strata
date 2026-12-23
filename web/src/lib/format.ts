@@ -26,7 +26,9 @@ export function parent(p: string) {
   return i < 0 ? '' : p.slice(0, i);
 }
 
-const IMG = /\.(jpe?g|png|gif|webp|bmp|tiff?)$/i;
+/** Camera RAW formats the server makes previews of (crates/server/src/previews). */
+export const RAW = /\.(cr2|cr3|nef|nrw|arw|srf|sr2|raf|orf|rw2|rwl|pef|dng|srw)$/i;
+const IMG = /\.(jpe?g|png|gif|webp|bmp|tiff?|cr2|cr3|nef|nrw|arw|srf|sr2|raf|orf|rw2|rwl|pef|dng|srw)$/i;
 export const isImage = (n: string) => IMG.test(n);
 /** Images every current browser decodes itself (SVG only through the image
  *  route, as a plain picture). The rest of `isImage` shows a thumbnail. */

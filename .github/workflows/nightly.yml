@@ -33,6 +33,9 @@ jobs:
           tool: cargo-deny
       - name: Rust advisories
         run: cargo deny --locked check advisories
+      # (Its own workspace and lockfile. Not every ignored advisory applies.)
+      - name: Rust advisories (fuzz targets)
+        run: cargo deny --manifest-path fuzz/Cargo.toml --config "$PWD/deny.toml" --locked check advisories
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version-file: .nvmrc
@@ -92,7 +95,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [path_normalize, range_header, upload_protocol, token_decode, content_disposition]
+        target: [path_normalize, range_header, upload_protocol, token_decode, content_disposition, raw_preview, dav_request]
     services:
       postgres:
         image: postgres:18-alpine
