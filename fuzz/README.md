@@ -10,6 +10,7 @@
 | `token_decode` | Share tokens and change-feed cursors: no panic, malformed input refused, decoded cursors round-trip. |
 | `raw_preview` | The RAW preview extractor (TIFF, RAF, CR3 and the fallback scan) on any bytes: no panic, every returned preview is a JPEG it validated, scan results stay inside the file. |
 | `content_disposition` | The `Content-Disposition` header for any file name: no CR, LF or NUL, and nothing in the quoted name can end it early. |
+| `dav_request` | The phone apps' XML requests: any body is parsed or refused, and every property asked for by name is in the answer, which is valid XML. |
 
 Run one (nightly Rust; `upload_protocol` also needs `STRATA_TEST_DATABASE_URL`, a Postgres it may create a database in):
 

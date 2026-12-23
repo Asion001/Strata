@@ -275,7 +275,16 @@ pub async fn thumb(
     let (_, m, rel, _) = open(&st, &token, &q).await?;
     let node = vfs::stat(&st, &m, &rel).await?;
     let tier = previews::Tier::from_query(q.tier.as_deref(), q.size)?;
-    previews::respond(&st, &m, &rel, &node, tier, q.v.as_deref(), &headers).await
+    previews::respond(
+        &st,
+        &m,
+        &rel,
+        &node,
+        (tier, previews::Format::WebP),
+        q.v.as_deref(),
+        &headers,
+    )
+    .await
 }
 
 #[cfg(test)]

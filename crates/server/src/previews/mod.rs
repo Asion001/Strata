@@ -66,6 +66,12 @@ pub fn is_previewable(name: &str) -> bool {
     IMAGE_EXTS.contains(&e.as_str()) || RAW_EXTS.contains(&e.as_str())
 }
 
+/// Whether a file of this name and size can get a preview (a listing can
+/// say so without reading it).
+pub fn can_preview(name: &str, size: i64) -> bool {
+    is_previewable(name) && size <= if is_raw(name) { MAX_RAW } else { MAX_SOURCE }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tier {
     S,
@@ -251,7 +257,7 @@ pub async fn render(
         return Err(bad("no preview for this file"));
     }
     let raw = is_raw(&node.name);
-    if node.size > if raw { MAX_RAW } else { MAX_SOURCE } {
+    if !can_preview(&node.name, node.size) {
         return Err(bad("file too large for a preview"));
     }
     let key = cache_key(m.volume_id, rel, node, tier, format);
@@ -420,14 +426,13 @@ pub async fn respond(
     m: &Mount,
     rel: &str,
     node: &Node,
-    tier: Tier,
+    (tier, format): (Tier, Format),
     v: Option<&str>,
     headers: &HeaderMap,
 ) -> ApiResult<Response> {
     if node.is_dir || !is_previewable(&node.name) {
         return Err(bad("no preview for this file"));
     }
-    let format = Format::WebP;
     let key = cache_key(m.volume_id, rel, node, tier, format);
     let etag = format!("\"p{}\"", &key[..24]);
     let immutable = v.is_some() && v == node.etag.as_deref() && !vfs::is_coarse(node);
@@ -479,7 +484,16 @@ pub async fn get(
     let path = paths::normalize(&q.path)?;
     let (m, rel) = mounts::resolve(&st, u.id, &path).await?;
     let node = vfs::stat(&st, &m, &rel).await?;
-    respond(&st, &m, &rel, &node, tier, q.v.as_deref(), &headers).await
+    respond(
+        &st,
+        &m,
+        &rel,
+        &node,
+        (tier, Format::WebP),
+        q.v.as_deref(),
+        &headers,
+    )
+    .await
 }
 
 /// Make the S preview of a file a user just saved, in the background (one
