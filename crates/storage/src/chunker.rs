@@ -228,4 +228,22 @@ mod tests {
         assert_eq!(gear, PARITY_GEAR);
         assert_eq!(lens, PARITY_LENGTHS);
     }
+
+    /// The sizes are part of the storage format (and the web client's).
+    #[test]
+    fn sizes() {
+        assert_eq!(
+            [SINGLE_BLOB_MAX, MIN_SIZE, AVG_SIZE, MAX_SIZE],
+            [4_194_304, 524_288, 2_097_152, 8_388_608]
+        );
+    }
+
+    /// Big inputs are cut as they come in, not kept until the end.
+    #[test]
+    fn chunks_come_out_while_streaming() {
+        let mut s = StreamChunker::new();
+        assert!(s.push(&pseudo(SINGLE_BLOB_MAX)).is_empty());
+        assert!(!s.push(&pseudo(2 * MAX_SIZE)).is_empty());
+        assert!(s.buf.len() < MAX_SIZE);
+    }
 }

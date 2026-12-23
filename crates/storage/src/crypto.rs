@@ -53,4 +53,13 @@ mod tests {
         assert_eq!(b.decrypt(&c).unwrap(), b"hello");
         assert!(super::SecretBox::from_secret("other").decrypt(&c).is_err());
     }
+
+    #[test]
+    fn too_short_to_hold_a_nonce() {
+        let b = super::SecretBox::from_secret("k");
+        let err = |n: usize| format!("{:#}", b.decrypt(&vec![0; n]).unwrap_err());
+        assert_eq!(err(0), "ciphertext too short");
+        assert_eq!(err(23), "ciphertext too short");
+        assert!(err(24).contains("decryption failed"), "{}", err(24));
+    }
 }
