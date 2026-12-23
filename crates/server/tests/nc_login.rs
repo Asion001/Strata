@@ -347,15 +347,18 @@ async fn allowing_during_a_password_reset_fails() {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         tx.commit().await.unwrap();
     };
-    // Nor does signing in with the old password.
+    // Nor does signing in with, or changing, the old password.
     let login = json!({ "username": "admin", "password": "password123" });
-    let ((), s, (l, _)) = tokio::join!(
+    let change = json!({ "old_password": "password123", "new_password": "password456" });
+    let ((), (c, _), s, (l, _)) = tokio::join!(
         commit,
+        t.json("POST", "/api/auth/password", change),
         try_allow(&t, &f),
         t.json("POST", "/api/auth/login", login)
     );
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     assert_eq!(l, StatusCode::BAD_REQUEST);
+    assert_eq!(c, StatusCode::BAD_REQUEST);
     assert_eq!(flows(&t).await, 0);
 }
 

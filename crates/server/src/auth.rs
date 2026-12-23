@@ -215,16 +215,21 @@ pub async fn change_password(
         .bind(u.id)
         .fetch_one(&st.db)
         .await?;
-    if !verify_password_async(req.old_password, hash).await {
+    if !verify_password_async(req.old_password, hash.clone()).await {
         return Err(bad("current password is wrong"));
     }
     check_password(&req.new_password)?;
     let h = hash_password(&req.new_password)?;
-    sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1")
+    // (Never over one an admin set meanwhile.)
+    let r = sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1 AND password_hash = $3")
         .bind(u.id)
         .bind(h)
+        .bind(&hash)
         .execute(&st.db)
         .await?;
+    if r.rows_affected() == 0 {
+        return Err(bad("current password is wrong"));
+    }
     Ok(Json(json!({})))
 }
 

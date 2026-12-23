@@ -99,7 +99,7 @@ pub async fn capabilities(f: Format, headers: HeaderMap, auth: Auth) -> Response
             "edition": "", "extendedSupport": false,
         },
         "capabilities": {
-            "core": { "pollinterval": 60, "webdav-root": "remote.php/webdav" },
+            "core": { "pollinterval": 60 },
             "files": {
                 "bigfilechunking": false, "undelete": false, "versioning": false,
                 "comments": false, "blacklisted_files": [],

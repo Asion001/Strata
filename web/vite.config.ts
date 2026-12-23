@@ -7,8 +7,9 @@ export default defineConfig({
   server: {
     proxy: {
       '/api': { target: 'http://localhost:8080', ws: true },
-      // What the phone apps use.
-      '^/(status\\.php|index\\.php|remote\\.php|ocs|login/v2)': 'http://localhost:8080'
+      // What the phone apps use. (An object, not just the address: that keeps
+      // the Host they used, which they are sent back to.)
+      '^/(status\\.php|index\\.php|remote\\.php|ocs|login/v2)': { target: 'http://localhost:8080' }
     }
   },
   // Component tests mount the client build of Svelte (in jsdom).
