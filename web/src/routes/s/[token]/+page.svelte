@@ -2,6 +2,7 @@
   import { page } from '$app/state';
   import { api, pickPreview, type Entry } from '$lib/api';
   import { bytes, when, join, isImage, isBrowserImage, isSvg } from '$lib/format';
+  import { ORIGINAL_MAX } from '$lib/image/source';
   import { cn } from '$lib/utils';
   import Viewer from '$lib/Viewer.svelte';
   import Button, { buttonClass } from '$lib/components/ui/button/button.svelte';
@@ -67,7 +68,7 @@
           <p class={mutedClass}>{bytes(info.size)} · {when(info.mtime)}</p>
         </div>
       </div>
-      {#if isImage(info.name) || isSvg(info.name)}<img class="max-h-[60vh] max-w-full rounded-lg object-contain" src={imgUrl('')} alt={info.name} />{/if}
+      {#if isImage(info.name) || isSvg(info.name)}<img class="max-h-[60vh] max-w-full rounded-lg object-contain" src={isBrowserImage(info.name) && info.size <= ORIGINAL_MAX ? imgUrl('') : isSvg(info.name) ? imgUrl('') : shareUrl('thumb', '', '&tier=m')} alt={info.name} />{/if}
       <div><a class={buttonClass()} href={fileUrl('', true)}><DownloadIcon />Download</a></div>
     </div>
   {:else if info}
@@ -103,8 +104,8 @@
     return {
       name: f.name, size: f.size, mtime: f.mtime,
       src: pickPreview(f.name, fileUrl(p), imgUrl(p)), download: fileUrl(p, true),
-      thumb: isImage(f.name) ? shareUrl('thumb', p, '&size=128') : undefined,
-      poster: isImage(f.name) && !isBrowserImage(f.name) ? shareUrl('thumb', p, '&size=1024') : undefined
+      thumb: isImage(f.name) ? shareUrl('thumb', p, '&tier=s') : undefined,
+      poster: isImage(f.name) ? shareUrl('thumb', p, '&tier=m') : undefined
     };
   })}
     bind:index={viewerIndex} onclose={() => (viewerIndex = -1)} />
