@@ -507,4 +507,109 @@ mod tests {
             "the probe recreated a missing root"
         );
     }
+
+    #[test]
+    fn reasons_in_words() {
+        use Reason::*;
+        let words = [
+            Unreachable,
+            TimedOut,
+            AccessDenied,
+            NotFound,
+            Misconfigured,
+            WriteFailed,
+            Failed,
+        ]
+        .map(Reason::as_str);
+        assert_eq!(
+            words,
+            [
+                "unreachable",
+                "timed out",
+                "access denied",
+                "not found",
+                "misconfigured",
+                "write test failed",
+                "failed"
+            ]
+        );
+    }
+
+    #[test]
+    fn classification_by_kind_and_status() {
+        assert_eq!(classify(ErrorKind::NotFound, ""), Reason::NotFound);
+        assert_eq!(
+            classify(ErrorKind::ConfigInvalid, ""),
+            Reason::Misconfigured
+        );
+        for text in [
+            "AccessDenied",
+            "Forbidden",
+            "status: 403",
+            "status code: 403",
+        ] {
+            assert_eq!(
+                classify(ErrorKind::Unexpected, text),
+                Reason::AccessDenied,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn scrubbing_removes_exactly_the_secrets() {
+        for (text, want) in [
+            ("s3://user:pw@host/p", "s3://host/p"),
+            ("https://host?sig=1", "https://host?[redacted]"),
+            ("at token=abc, then", "at token=[redacted], then"),
+            ("a token:   abc&b", "a token:   [redacted]&b"),
+            ("(token=abc\"x", "(token=[redacted]\"x"),
+            ("é secret=abc;x", "é secret=[redacted];x"),
+            (
+                "password=a password=b",
+                "password=[redacted] password=[redacted]",
+            ),
+            ("tokens are fine", "tokens are fine"),
+            ("one\ntwo\tthree", "onetwothree"),
+        ] {
+            assert_eq!(sanitize(text, &[]), want);
+        }
+        let max = "x".repeat(300);
+        assert_eq!(sanitize(&max, &[]), max);
+        assert_eq!(sanitize(&format!("{max}y"), &[]), format!("{max}…"));
+    }
+
+    fn local(dir: &Path) -> Operator {
+        crate::ConnectionConfig::Local { path: "".into() }
+            .operator(dir)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_file_as_the_root_is_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f");
+        std::fs::write(&file, b"x").unwrap();
+        let p = probe(&local(dir.path()), Some(&file), false, &[]).await;
+        let Outcome::Down(f) = p.outcome else {
+            panic!("{:?}", p.outcome)
+        };
+        assert_eq!(f.reason, Reason::NotFound);
+        assert_eq!(f.detail, "the connection's folder is not a folder");
+    }
+
+    #[tokio::test]
+    async fn write_checks_say_what_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let op = local(dir.path());
+        // Local folders read from any offset.
+        assert_eq!(write_check(&op, &[]).await, Ok(Some(true)));
+        // A known reason is kept; anything else is a failed write test.
+        let denied = op.clone().layer(crate::readonly::ReadOnlyLayer);
+        let f = write_check(&denied, &[]).await.unwrap_err();
+        assert_eq!(f.reason, Reason::AccessDenied);
+        std::fs::write(dir.path().join(PROBE_DIR), b"a file in the way").unwrap();
+        let f = write_check(&op, &[]).await.unwrap_err();
+        assert_eq!(f.reason, Reason::WriteFailed, "{}", f.detail);
+    }
 }

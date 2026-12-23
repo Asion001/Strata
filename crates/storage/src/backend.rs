@@ -469,4 +469,57 @@ mod tests {
             s3("a", Some("data")).location(base).unwrap()
         );
     }
+
+    #[test]
+    fn reserved_folders_at_any_depth() {
+        assert!(has_reserved_component(".strata-tmp"));
+        assert!(has_reserved_component("a/.strata-trash/b"));
+        assert!(!has_reserved_component("a/strata-trash"));
+        assert!(has_probe_component("a/.strata-probe"));
+        assert!(has_probe_component("a\\.strata-probe\\b"));
+        assert!(!has_probe_component("a/probe"));
+        for path in ["a/.strata-tmp", ".strata-trash", "a/.strata-probe"] {
+            let c = ConnectionConfig::Local { path: path.into() };
+            assert!(c.local_dir(Path::new("/data")).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn kinds_and_new_secrets() {
+        let s3 = |secret: &str| ConnectionConfig::S3 {
+            bucket: "b".into(),
+            region: None,
+            endpoint: None,
+            access_key_id: "k".into(),
+            secret_access_key: secret.into(),
+            root: None,
+        };
+        let ftp = ConnectionConfig::Ftp {
+            endpoint: "ftp://h".into(),
+            user: None,
+            password: None,
+            root: None,
+        };
+        let local = ConnectionConfig::Local { path: "".into() };
+        assert_eq!(
+            [local.kind(), s3("x").kind(), ftp.kind()],
+            ["local", "s3", "ftp"]
+        );
+        // A secret typed in the form replaces the old one.
+        let mut new = s3("new");
+        new.merge_secrets(&s3("old"));
+        assert_eq!(new, s3("new"));
+    }
+
+    #[test]
+    fn only_default_ports_are_dropped() {
+        assert_eq!(
+            endpoint_host("https://H.example:443/x", &[443]),
+            "h.example"
+        );
+        assert_eq!(
+            endpoint_host("https://h.example:9000", &[443]),
+            "h.example:9000"
+        );
+    }
 }
