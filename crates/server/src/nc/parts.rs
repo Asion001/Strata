@@ -485,13 +485,14 @@ async fn assemble(st: &AppState, u: &User, name: &str, headers: &HeaderMap) -> A
         Ok(r) => Ok(r),
         Err(_) => record().await,
     };
-    match recorded {
-        Ok(_) => {
-            let _ = tokio::fs::remove_dir_all(&dir).await;
-        }
-        // (The parts stay, and asked again it is seen that they are saved.)
-        Err(e) => tracing::warn!("an upload in parts is saved, but not recorded: {e}"),
+    // (Asked again, it is seen that they are saved.)
+    if let Err(e) = recorded {
+        tracing::warn!("an upload in parts is saved, but not recorded: {e}");
+        return Err(ApiError::Unavailable(
+            "the file is saved, but not all is done; try again".into(),
+        ));
     }
+    let _ = tokio::fs::remove_dir_all(&dir).await;
     Ok(resp)
 }
 
