@@ -403,7 +403,7 @@ async fn a_restore_goes_only_into_the_same_file() {
                 &rel,
                 &hashes,
                 &[1],
-                None,
+                strata_server::vfs::How::dated(None),
                 &strata_server::vfs::Expect::Node { id, etag },
             )
             .await

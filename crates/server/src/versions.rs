@@ -198,8 +198,20 @@ pub async fn restore(
         .iter()
         .map(|c| Hash::from_slice(c).ok_or_else(|| conflict("this version is damaged")))
         .collect::<ApiResult<_>>()?;
-    let (_, node) =
-        vfs::put_hashed_file_if(&st, &m, &rel, &chunks, &row.chunk_sizes, None, &expect).await?;
+    let (_, node) = vfs::put_hashed_file_if(
+        &st,
+        &m,
+        &rel,
+        &chunks,
+        &row.chunk_sizes,
+        // (Into the file where it is: never a folder made again.)
+        vfs::How {
+            mtime: None,
+            make_parent: false,
+        },
+        &expect,
+    )
+    .await?;
     let etag = vfs::etag_for(&node);
     let path = paths::normalize(&q.path)?;
     let mut resp = Json(json!({
