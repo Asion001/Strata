@@ -7,7 +7,8 @@
     rowHeight = 52,
     row,
     first = $bindable(0),
-    last = $bindable(0)
+    last = $bindable(0),
+    shown = $bindable(0)
   }: {
     items: T[];
     rowHeight?: number;
@@ -15,6 +16,8 @@
     /** The rendered rows, from `first` up to (not including) `last`. */
     first?: number;
     last?: number;
+    /** The first row in view (rendered rows above it are out of sight). */
+    shown?: number;
   } = $props();
   let viewport: HTMLDivElement;
   let scrollTop = $state(0);
@@ -25,6 +28,7 @@
   $effect(() => {
     first = start;
     last = end;
+    shown = Math.min(Math.max(0, items.length - 1), Math.round(scrollTop / rowHeight));
   });
 
   /** Scroll just enough to show the row at `i` (rendered on the next tick). */

@@ -200,6 +200,25 @@ describe('keyboard', () => {
     c.selection.anchor = null;
     c.onListKeys(key('ArrowUp', { shiftKey: true }));
     expect([...c.selection.names].sort()).toEqual(['a', 'b', 'c']);
+    // (A run starts where focus is, not at an old anchor left by a plain move.)
+    c.selection.clear();
+    c.focusAt(0);
+    c.onListKeys(key(' '));
+    c.onListKeys(key('End'));
+    c.onListKeys(key('ArrowUp', { shiftKey: true }));
+    expect([...c.selection.names].sort()).toEqual(['a', 'b', 'c']);
+    c.selection.clear();
+    c.onListKeys(key('End'));
+    c.onListKeys(key(' '));
+    c.onListKeys(key('ArrowUp', { shiftKey: true }));
+    c.onListKeys(key('ArrowUp', { shiftKey: true }));
+    expect([...c.selection.names].sort()).toEqual(['a', 'b', 'c']);
+    // (Space twice leaves the item unselected; Shift then still selects.)
+    c.selection.clear();
+    c.onListKeys(key(' '));
+    c.onListKeys(key(' '));
+    c.onListKeys(key('ArrowDown', { shiftKey: true }));
+    expect([...c.selection.names].sort()).toEqual(['a', 'b']);
     stop();
   });
 
@@ -294,6 +313,13 @@ describe('keyboard', () => {
     expect(goto).toHaveBeenCalledWith('/?p=');
     c.onKeys(key('ArrowUp', { altKey: true }));
     expect(goto).toHaveBeenCalledTimes(2);
+    // (Not from a button elsewhere on the page, like the details panel's.)
+    const button = document.createElement('button');
+    document.body.append(button);
+    button.addEventListener('keydown', c.onKeys);
+    button.dispatchEvent(key('Backspace', { bubbles: true }));
+    expect(goto).toHaveBeenCalledTimes(2);
+    button.remove();
     // (Escape closes a menu that hasn't shown yet.)
     c.openMenuAt(null, { x: 1, y: 1 });
     c.onKeys(key('Escape'));
@@ -309,6 +335,22 @@ describe('keyboard', () => {
     expect(c.focus).toBe('a');
     expect(c.isTabStop('a', ['a', 'b'])).toBe(true);
     expect(c.isTabStop('b', ['b', 'c'])).toBe(true);
+    expect(c.isTabStop('c', ['b', 'c'], 'c')).toBe(true);
+    stop();
+  });
+
+  it('a right-click opens the menu, but not the event that follows the Menu key', async () => {
+    const { c, stop } = await ready();
+    const ev = new MouseEvent('contextmenu', { cancelable: true, clientX: 3, clientY: 4 });
+    c.onContextMenu(c.byName.get('b')!, ev);
+    expect(ev.defaultPrevented).toBe(true);
+    expect(c.menu).toMatchObject({ kind: 'entry', e: { name: 'b' }, x: 3, y: 4 });
+    c.closeMenu();
+    c.onListKeys(key('ContextMenu'));
+    expect(c.menu).toMatchObject({ kind: 'entry', e: { name: 'b' } });
+    c.closeMenu();
+    c.onContextMenu(c.byName.get('b')!, new MouseEvent('contextmenu', { cancelable: true }));
+    expect(c.menu).toBeNull();
     stop();
   });
 });

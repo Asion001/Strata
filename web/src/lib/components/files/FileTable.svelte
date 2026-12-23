@@ -19,17 +19,14 @@
   let list = $state<VirtualList<Entry>>();
   let first = $state(0);
   let last = $state(0);
+  let shown = $state(0);
   const rendered = $derived(c.order.slice(first, last));
   $effect(() => {
     c.cols = 1;
     c.scrollTo = (i) => list?.scrollToIndex(i);
     return () => (c.scrollTo = null);
   });
-  const menuAt = (e: Entry | null, ev: MouseEvent) => {
-    ev.preventDefault();
-    ev.stopPropagation();
-    c.openMenuAt(e, { x: ev.clientX, y: ev.clientY });
-  };
+  const menuAt = (e: Entry | null, ev: MouseEvent) => c.onContextMenu(e, ev);
 </script>
 
 {#snippet sortHead(key: SortKey, label: string, cls: string)}
@@ -60,12 +57,12 @@
     {#if !c.loading && c.entries.length === 0}
       <p class="absolute inset-x-0 top-10 text-center text-muted-foreground">This folder is empty. Drop files here or press Upload.</p>
     {/if}
-    <VirtualList bind:this={list} bind:first bind:last items={c.sorted} rowHeight={52}>
+    <VirtualList bind:this={list} bind:first bind:last bind:shown items={c.sorted} rowHeight={52}>
       {#snippet row(e: Entry, i: number)}
         {@const on = c.selection.has(e.name)}
         <!-- Keys are on the list (onListKeys); this is the mouse's way in. -->
         <!-- svelte-ignore a11y_click_events_have_key_events -->
-        <div role="row" data-entry={e.name} tabindex={c.isTabStop(e.name, rendered) ? 0 : -1} aria-rowindex={i + 2} aria-selected={on}
+        <div role="row" data-entry={e.name} tabindex={c.isTabStop(e.name, rendered, c.order[shown]) ? 0 : -1} aria-rowindex={i + 2} aria-selected={on}
           class={cn('group flex h-[52px] cursor-default items-center gap-3 border-b border-border px-4 outline-none select-none [-webkit-touch-callout:none] hover:bg-accent/70 focus-visible:bg-accent/70 focus-visible:shadow-[inset_0_0_0_2px_var(--ring)]', on && 'bg-primary/10 hover:bg-primary/15 focus-visible:bg-primary/15', e.offline && 'opacity-50', c.menu?.kind === 'entry' && c.menu.e.name === e.name && 'bg-accent')}
           onfocusin={() => (c.focus = e.name)}
           onclick={(ev) => c.activate(e, ev)}

@@ -58,6 +58,7 @@
     else if (ev.key === 'Home') go(0);
     else if (ev.key === 'End') go(-1);
     else if (ev.key === 'Escape' || ev.key === 'Tab' || (ev.key === 'F10' && ev.shiftKey) || ev.key === 'ContextMenu') {
+      if (ev.key !== 'Escape' && ev.key !== 'Tab') c.menuKeyAt = performance.now();
       ev.preventDefault();
       c.closeMenu();
     } else if (ev.key.length === 1 && ev.key !== ' ' && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {

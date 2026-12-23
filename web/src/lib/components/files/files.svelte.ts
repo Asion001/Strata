@@ -49,6 +49,9 @@ export type Menu = ({ kind: 'entry'; e: Entry } | { kind: 'selection' } | { kind
 
 /** The element showing an entry (a row or a card), when rendered. */
 const entryEl = (name: string) => document.querySelector<HTMLElement>(`[data-entry="${CSS.escape(name)}"]`);
+/** The page itself or the file list (not a button or panel elsewhere). */
+const inList = (t: HTMLElement | null) =>
+  t === null || t === document.body || !!t.closest('[data-entry]') || (!!t.closest('[role=grid]') && !t.closest('input, button, a, select, textarea'));
 
 export const names = (items: Entry[]) => (items.length === 1 ? `“${items[0].name}”` : `${items.length} items`);
 
@@ -83,6 +86,8 @@ export class FilesController {
   chooseFiles: (() => void) | null = null;
   chooseFolder: (() => void) | null = null;
   #typeAhead = new TypeAhead();
+  /** Where the last Shift move ended, and the anchor it left. */
+  #run: { at: number; anchor: string | null } | null = null;
   viewerIndex = $state(-1);
   viewerItems = $state<ViewerItem[]>([]);
   // The details panel, by entry name in the listed folder.
@@ -281,7 +286,8 @@ export class FilesController {
       void this.removeItems(this.picked, true, ev.shiftKey);
     }
     // Up a folder: Backspace (as in a file manager) or Alt+Up.
-    else if (((ev.key === 'Backspace' && !ev.metaKey && !ev.ctrlKey) || (ev.key === 'ArrowUp' && ev.altKey)) && this.path) {
+    // (Only from the list or the page, not from a button or panel elsewhere.)
+    else if (((ev.key === 'Backspace' && !ev.metaKey && !ev.ctrlKey) || (ev.key === 'ArrowUp' && ev.altKey)) && this.path && inList(t)) {
       ev.preventDefault();
       void goto(`/?p=${encodeURIComponent(parent(this.path))}`);
     } else if (ev.key === '?' && !ev.ctrlKey && !ev.metaKey) {
@@ -312,17 +318,21 @@ export class FilesController {
       ev.preventDefault();
       // Shift extends the selection from where it started.
       if (ev.shiftKey && to !== at) {
-        // (A range starts at the focused item, selected.)
-        if (this.selection.anchor === null && e) {
-          if (this.selection.has(e.name)) this.selection.anchor = e.name;
-          else this.selection.toggle(e.name);
+        // (A new run starts at the focused item, selected; a run goes on
+        // while each Shift move starts where the last one ended.)
+        const goingOn = this.#run !== null && this.#run.at === at && this.selection.anchor === this.#run.anchor;
+        if (!goingOn && e) {
+          if (!this.selection.has(e.name)) this.selection.toggle(e.name);
+          this.selection.anchor = e.name;
         }
         this.selection.range(this.order[to], this.order);
+        this.#run = { at: to, anchor: this.selection.anchor };
       }
       return this.focusAt(to);
     }
     if (ev.key === 'ContextMenu' || (ev.key === 'F10' && ev.shiftKey)) {
       ev.preventDefault();
+      this.menuKeyAt = performance.now();
       return this.openMenuAt(e ?? null, null);
     }
     if (!e) {
@@ -367,9 +377,10 @@ export class FilesController {
   }
 
   /** The tab stop when the list is entered: the focused item if it is
-   *  rendered, else the first one that is. */
-  isTabStop(name: string, rendered: string[]) {
-    return this.focus !== null && rendered.includes(this.focus) ? name === this.focus : name === rendered[0];
+   *  rendered, else the first one in view (`shown`; rendered rows above it
+   *  are out of sight). */
+  isTabStop(name: string, rendered: string[], shown = rendered[0]) {
+    return this.focus !== null && rendered.includes(this.focus) ? name === this.focus : name === shown;
   }
 
   /** Open the menu for `e` (null: for the folder), at a pointer's position
@@ -386,6 +397,18 @@ export class FilesController {
     if (e && !only && this.selection.size > 1 && this.selection.has(e.name)) this.menu = { kind: 'selection', ...point };
     else if (e) this.menu = { kind: 'entry', e, ...point };
     else this.menu = { kind: 'empty', ...point };
+  }
+
+  /** When the Menu key or Shift+F10 last opened or closed the menu: the
+   *  browser's own contextmenu event can follow it (on key up, on Windows),
+   *  and must not open the menu again. */
+  menuKeyAt = -Infinity;
+  /** A right-click or the browser's own menu event on `e` (null: the folder). */
+  onContextMenu(e: Entry | null, ev: MouseEvent) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (performance.now() - this.menuKeyAt < 700) return;
+    this.openMenuAt(e, { x: ev.clientX, y: ev.clientY });
   }
 
   /** Close the menu and give focus back to the item it was for. */

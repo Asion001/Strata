@@ -16,6 +16,7 @@
   let list = $state<VirtualList<Entry[]>>();
   let first = $state(0);
   let last = $state(0);
+  let shown = $state(0);
   // As many columns as fit, rendered as virtual rows.
   let width = $state(0);
   const cols = $derived(Math.max(2, Math.floor((width - 16) / 172)));
@@ -30,11 +31,7 @@
       c.cols = 1;
     };
   });
-  const menuAt = (e: Entry | null, ev: MouseEvent) => {
-    ev.preventDefault();
-    ev.stopPropagation();
-    c.openMenuAt(e, { x: ev.clientX, y: ev.clientY });
-  };
+  const menuAt = (e: Entry | null, ev: MouseEvent) => c.onContextMenu(e, ev);
 </script>
 
 <div class="flex h-9 shrink-0 items-center gap-3 border-b border-border px-4 text-xs font-medium text-muted-foreground">
@@ -49,14 +46,14 @@
   {#if !c.loading && c.entries.length === 0}
     <p class="absolute inset-x-0 top-10 text-center text-muted-foreground">This folder is empty. Drop files here or press Upload.</p>
   {/if}
-  <VirtualList bind:this={list} bind:first bind:last items={rows} rowHeight={196}>
+  <VirtualList bind:this={list} bind:first bind:last bind:shown items={rows} rowHeight={196}>
     {#snippet row(items: Entry[], r: number)}
       <div role="row" aria-rowindex={r + 1} class="grid gap-3 px-4 pt-3" style:grid-template-columns="repeat({cols}, minmax(0, 1fr))">
         {#each items as e (e.name)}
           {@const on = c.selection.has(e.name)}
           <!-- Keys are on the grid (onListKeys); this is the mouse's way in. -->
           <!-- svelte-ignore a11y_click_events_have_key_events -->
-          <div role="gridcell" data-entry={e.name} tabindex={c.isTabStop(e.name, rendered) ? 0 : -1} aria-selected={on} aria-label={e.name}
+          <div role="gridcell" data-entry={e.name} tabindex={c.isTabStop(e.name, rendered, c.order[shown * cols]) ? 0 : -1} aria-selected={on} aria-label={e.name}
             class={cn('group relative flex h-[184px] flex-col overflow-hidden rounded-lg border border-border bg-card outline-none select-none [-webkit-touch-callout:none] hover:border-ring/60 focus-visible:ring-2 focus-visible:ring-ring', on && 'border-primary ring-2 ring-primary/40', c.menu?.kind === 'entry' && c.menu.e.name === e.name && 'border-ring')}
             onfocusin={() => (c.focus = e.name)}
             onclick={(ev) => c.activate(e, ev)}
