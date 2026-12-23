@@ -341,6 +341,16 @@ pub enum Content {
     Files(Vec<std::path::PathBuf>),
 }
 
+/// The content of files on this server, in order.
+pub fn one_after_another(files: &[std::path::PathBuf]) -> vfs::ByteStream {
+    Box::pin(
+        futures::stream::iter(files.to_vec())
+            .then(tokio::fs::File::open)
+            .map_ok(|f| tokio_util::io::ReaderStream::with_capacity(f, 256 * 1024))
+            .try_flatten(),
+    )
+}
+
 pub struct Arrival {
     /// The volume it was received for.
     pub volume: i64,
@@ -394,11 +404,7 @@ pub async fn save(
                         .map(|(_, node)| node)
                 }
                 Content::Files(files) => {
-                    let parts = futures::stream::iter(files.clone())
-                        .then(tokio::fs::File::open)
-                        .map_ok(|f| tokio_util::io::ReaderStream::with_capacity(f, 256 * 1024))
-                        .try_flatten();
-                    vfs::write_stream_if(st, &m, &rel, Box::pin(parts), how, &expect)
+                    vfs::write_stream_if(st, &m, &rel, one_after_another(files), how, &expect)
                         .await
                         .map(|(_, node)| node)
                 }

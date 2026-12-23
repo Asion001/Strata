@@ -9,6 +9,7 @@
 mod dav;
 mod login;
 mod ocs;
+pub mod parts;
 mod preview;
 mod write;
 
