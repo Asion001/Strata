@@ -163,6 +163,14 @@ async fn answer(
             found(st, u, base, &path, search::favorites(ask)).await
         }
         "PUT" => write::put(st, u, &path, headers, body).await,
+        // (No kind of body means anything here.)
+        "MKCOL"
+            if !axum::body::to_bytes(body, 0)
+                .await
+                .is_ok_and(|b| b.is_empty()) =>
+        {
+            Ok(StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response())
+        }
         "MKCOL" => write::mkcol(st, u, &path).await,
         "DELETE" => write::delete(st, u, &path, headers).await,
         "MOVE" => write::transfer(st, u, &path, headers, false).await,

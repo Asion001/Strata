@@ -20,7 +20,7 @@ use utoipa::openapi::security::{
 use utoipa::openapi::{ContentBuilder, OpenApi as Doc, RefOr, ResponseBuilder};
 use utoipa::{Modify, OpenApi, ToSchema};
 
-use crate::app_passwords::{AllowReq, AppPassword};
+use crate::app_passwords::{AllowReq, AppCode, AppPassword};
 use crate::auth::{ChangePasswordReq, CreateUserReq, LoginReq, SetPasswordReq, User};
 use crate::connections::{ConnectionView, TestReq, UpsertReq};
 use crate::error::Existing;
@@ -155,6 +155,13 @@ pub struct ConnectionDeletedBody {
     /// folder couldn't be reached, or removing failed); they stay in its
     /// `.strata-trash` folder.
     pub left_on_storage: usize,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct PlaceholdersBody {
+    /// ThumbHash (base64) by file name, for the folder's images that have one
+    /// (made with their small preview).
+    pub hashes: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -309,7 +316,11 @@ fn change_password() {}
 
 #[utoipa::path(get, path = "/api/app-passwords", tag = "auth", responses((status = 200, body = Vec<AppPassword>)))]
 fn list_app_passwords() {}
-#[utoipa::path(delete, path = "/api/app-passwords/{id}", tag = "auth", params(("id" = i64, Path)), responses(
+#[utoipa::path(post, path = "/api/app-passwords", tag = "auth", responses(
+    (status = 200, description = "A password for a phone app, to show as a QR code", body = AppCode)))]
+fn create_app_password() {}
+#[utoipa::path(delete, path = "/api/app-passwords/{id}", tag = "auth", params(("id" = i64, Path),
+    ("unused" = Option<bool>, Query, description = "Only if it is a QR code no app has used")), responses(
     (status = 200, description = "That app is signed out", body = EmptyBody)))]
 fn delete_app_password() {}
 #[utoipa::path(get, path = "/api/connect/{flow}", tag = "auth", params(("flow" = String, Path)), responses(
@@ -406,6 +417,11 @@ fn put_content() {}
     responses((status = 200, content_type = "image/webp", body = Binary), (status = 304, description = "Not modified"),
         (status = 503, body = ErrorBody)))]
 fn thumbnail() {}
+#[utoipa::path(get, path = "/api/files/placeholders", tag = "files",
+    params(("path" = String, Query, description = "A folder")),
+    responses((status = 200, description = "Placeholders of the folder's images that have one; never makes previews", body = PlaceholdersBody),
+        (status = 304, description = "Not modified"), (status = 404, body = ErrorBody), (status = 503, body = ErrorBody)))]
+fn placeholders() {}
 #[utoipa::path(get, path = "/api/files/image", tag = "files", params(("path" = Option<String>, Query)), responses((status = 409, description = "The file changed while being read", body = ErrorBody), 
     (status = 200, description = "The file, as an image (SVG too)", content_type = "image/*", body = Binary),
     (status = 304, description = "Not modified"), (status = 503, body = ErrorBody)))]
@@ -680,11 +696,11 @@ fn links(id: &str, op: &mut Operation) {
     info(title = "Strata API", description = "The HTTP API of Strata, a self-hosted file cloud.", license(name = "AGPL-3.0-or-later")),
     paths(
         healthz, health, openapi_json,
-        login, logout, me, change_password, list_app_passwords, delete_app_password, connect_info, connect_allow,
+        login, logout, me, change_password, list_app_passwords, create_app_password, delete_app_password, connect_info, connect_allow,
         list_users, create_user, delete_user, set_user_password,
         list_connections, create_connection, test_connection, get_connection, update_connection, delete_connection, probe_connection,
         list_mounts, create_mount, delete_mount, scan_mount,
-        list_files, stat_file, get_content, put_content, thumbnail, get_image, mkdir, move_file, copy_file, delete_files, search,
+        list_files, stat_file, get_content, put_content, thumbnail, placeholders, get_image, mkdir, move_file, copy_file, delete_files, search,
         list_trash, restore_trash_item, purge_trash_item, empty_trash,
         list_versions, get_version_content, restore_version, delete_version,
         create_upload, upload_status, cancel_upload, put_chunk, commit_upload,

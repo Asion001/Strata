@@ -14,6 +14,35 @@
         ],
         "type": "object"
       },
+      "AppCode": {
+        "description": "A new app password, for a QR code.",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "expires_at": {
+            "description": "It ends then, unless an app has used it by that time.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "link": {
+            "description": "What the code says: the server, the user and the password.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "link",
+          "created_at",
+          "expires_at"
+        ],
+        "type": "object"
+      },
       "AppPassword": {
         "description": "An app connected with its own password (never the password itself).",
         "properties": {
@@ -969,6 +998,24 @@
         },
         "required": [
           "path"
+        ],
+        "type": "object"
+      },
+      "PlaceholdersBody": {
+        "properties": {
+          "hashes": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "ThumbHash (base64) by file name, for the folder's images that have one\n(made with their small preview).",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "hashes"
         ],
         "type": "object"
       },
@@ -2132,6 +2179,92 @@
         "tags": [
           "auth"
         ]
+      },
+      "post": {
+        "operationId": "create_app_password",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppCode"
+                }
+              }
+            },
+            "description": "A password for a phone app, to show as a QR code"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Bad request (a parameter or the body)"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not signed in"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not allowed (or a cookie request without X-Strata, or a read-only folder or storage)"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "In conflict with what is there"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Internal error (details are only logged)"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "tags": [
+          "auth"
+        ]
       }
     },
     "/api/app-passwords/{id}": {
@@ -2145,6 +2278,15 @@
             "schema": {
               "format": "int64",
               "type": "integer"
+            }
+          },
+          {
+            "description": "Only if it is a QR code no app has used",
+            "in": "query",
+            "name": "unused",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -4900,6 +5042,118 @@
               }
             },
             "description": "The body doesn't match the schema"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Internal error (details are only logged)"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": ""
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "tags": [
+          "files"
+        ]
+      }
+    },
+    "/api/files/placeholders": {
+      "get": {
+        "operationId": "placeholders",
+        "parameters": [
+          {
+            "description": "A folder",
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlaceholdersBody"
+                }
+              }
+            },
+            "description": "Placeholders of the folder's images that have one; never makes previews"
+          },
+          "304": {
+            "description": "Not modified"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Bad request (a parameter or the body)"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not signed in"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not allowed (or a cookie request without X-Strata, or a read-only folder or storage)"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": ""
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "In conflict with what is there"
           },
           "500": {
             "content": {

@@ -45,8 +45,9 @@ written in Rust with a SvelteKit web app that installs as a PWA.
   Apache OpenDAL ---- local disk | S3 | FTP
 ```
 
-See [docs/DESIGN.md](docs/DESIGN.md) for how it works and
-[docs/DEPLOY.md](docs/DEPLOY.md) for deployment.
+See [docs/DESIGN.md](docs/DESIGN.md) for how it works,
+[docs/DEPLOY.md](docs/DEPLOY.md) for deployment and
+[docs/MOBILE.md](docs/MOBILE.md) for connecting a phone.
 
 ## Quick start (Docker)
 

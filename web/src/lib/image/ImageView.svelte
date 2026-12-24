@@ -14,7 +14,8 @@
     name,
     view = $bindable(fit),
     onswipe,
-    onsize
+    onsize,
+    saver = false
   }: {
     /** The full image (or, for a format the browser can't show, a large thumbnail). */
     src: string;
@@ -27,6 +28,8 @@
     onswipe?: (dir: 1 | -1) => void;
     /** The image's natural size, once known. */
     onsize?: (w: number, h: number) => void;
+    /** Data saver: offer the original instead of fetching it on zoom. */
+    saver?: boolean;
   } = $props();
 
   let stage: HTMLDivElement;
@@ -175,11 +178,16 @@
   // it stays.
   let wantOriginal = $state(false);
   let originalLoaded = $state(false);
+  // (With data saver on, it is offered instead: a button fetches it.)
+  let offerOriginal = $state(false);
   $effect(() => {
     if (!original || wantOriginal || !loaded || !natural || !stage) return;
     const s = view.s;
     void stageW;
-    if (needsOriginal(shown().w, s, window.devicePixelRatio || 1, natural.w)) wantOriginal = true;
+    if (needsOriginal(shown().w, s, window.devicePixelRatio || 1, natural.w)) {
+      if (saver) offerOriginal = true;
+      else wantOriginal = true;
+    }
   });
 
   function full(e: Event) {
@@ -210,10 +218,14 @@
   </div>
   {#if failed}
     <div class="failed" role="status">This image couldn't be shown.</div>
+  {:else if offerOriginal && !wantOriginal}
+    <button type="button" class="load-original" onpointerdown={(e) => e.stopPropagation()} onclick={() => (wantOriginal = true)}>Load original</button>
   {/if}
 </div>
 
 <style>
+  .load-original { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); padding: 6px 14px; border-radius: 999px;
+    background: rgb(0 0 0 / .6); color: #fff; font-size: .875rem; cursor: pointer; }
   .stage { position: relative; flex: 1; min-height: 0; overflow: hidden; touch-action: none; user-select: none; cursor: zoom-in; }
   .frame { position: absolute; inset: 8px; transform-origin: center; }
   .frame.still { transition: transform .18s ease-out; }

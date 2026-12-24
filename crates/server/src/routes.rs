@@ -84,7 +84,10 @@ pub fn router(st: AppState) -> Router {
         .route("/auth/logout", post(auth::logout))
         .route("/auth/me", get(auth::me))
         .route("/auth/password", post(auth::change_password))
-        .route("/app-passwords", get(app_passwords::list))
+        .route(
+            "/app-passwords",
+            get(app_passwords::list).post(app_passwords::create),
+        )
         .route(
             "/app-passwords/{id}",
             axum::routing::delete(app_passwords::delete),
@@ -126,6 +129,7 @@ pub fn router(st: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(files::MAX_EDIT_BYTES + 1)),
         )
         .route("/files/thumb", get(previews::get))
+        .route("/files/placeholders", get(previews::placeholders))
         .route("/files/image", get(files::image))
         .route("/files/mkdir", post(files::mkdir))
         .route("/files/move", post(files::move_))
