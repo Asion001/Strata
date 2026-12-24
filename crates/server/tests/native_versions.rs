@@ -457,8 +457,14 @@ async fn s3_object_versions() {
         ]))
         .await
         .unwrap();
-    let stat: Value = serde_json::from_slice(&r.stdout_to_vec().await.unwrap()).unwrap();
-    let now = stat["versionID"].as_str().expect("a version id");
+    // (One JSON document per line.)
+    let out = String::from_utf8(r.stdout_to_vec().await.unwrap()).unwrap();
+    let stat: Value = out
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["versionID"].is_string())
+        .unwrap_or_else(|| panic!("no version id in {out}"));
+    let now = stat["versionID"].as_str().unwrap();
     assert_eq!(
         bytes_of(&t, "versioned/f.txt", &format!("s3:{now}"), None)
             .await
