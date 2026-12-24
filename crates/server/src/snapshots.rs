@@ -211,7 +211,7 @@ pub async fn list(
         all.sort_by(|a, b| b.taken.cmp(&a.taken).then_with(|| b.id.cmp(&a.id)));
     }
     let mut seen = std::collections::HashSet::new();
-    seen.insert((current.size, current.mtime.timestamp()));
+    seen.insert((current.size, current.mtime));
     let mut tags = std::collections::HashSet::new();
     tags.extend(current.etag.as_deref().map(bare_etag));
     let kept = all
@@ -219,7 +219,7 @@ pub async fn list(
         .filter(|v| match (v.source, v.etag.as_deref()) {
             (Source::S3, Some(t)) => tags.insert(bare_etag(t)),
             (Source::S3, None) => true,
-            _ => seen.insert((v.size, v.mtime.timestamp())),
+            _ => seen.insert((v.size, v.mtime)),
         })
         .take(MAX_VERSIONS)
         .collect();
