@@ -22,7 +22,7 @@
 <section
     aria-label="Notifications"
     aria-live="polite"
-    class="pointer-events-none fixed inset-x-0 bottom-[calc(72px+env(safe-area-inset-bottom))] z-[70] flex flex-col items-center gap-2 px-4 md:right-[max(1.5rem,env(safe-area-inset-right))] md:bottom-[max(1.5rem,env(safe-area-inset-bottom))] md:left-auto md:items-end md:px-0"
+    class="pointer-events-none fixed inset-x-0 bottom-[calc(72px+5rem+env(safe-area-inset-bottom))] z-[70] sm:bottom-[calc(72px+env(safe-area-inset-bottom))] flex flex-col items-center gap-2 px-4 md:right-[max(1.5rem,env(safe-area-inset-right))] md:bottom-[max(1.5rem,env(safe-area-inset-bottom))] md:left-auto md:items-end md:px-0"
   >
     {#each mounted ? toasts.list : [] as t (t.id)}
       {@const Icon = icons[t.kind]}

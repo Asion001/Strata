@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import type { Entry } from '$lib/api';
   import { thumbUrl } from '$lib/api';
   import { placeholderStyle } from '$lib/image/placeholders';
@@ -9,6 +10,7 @@
   import ArrowDownIcon from '@lucide/svelte/icons/arrow-down';
   import FileIcon from './FileIcon.svelte';
   import SelectAll from './SelectAll.svelte';
+  import EmptyState from './EmptyState.svelte';
   import SortMenu from './SortMenu.svelte';
   import EntryCheck from './EntryCheck.svelte';
   import MoreButton from './MoreButton.svelte';
@@ -38,6 +40,18 @@
     c.noteFocus();
   });
   $effect(() => c.keepFocus());
+  // A folder opens where it was left.
+  // (Once it has rows: an empty list can't hold the offset.)
+  const filled = $derived(c.entries.length > 0);
+  $effect(() => {
+    const at = c.scrollKey;
+    if (filled)
+      untrack(() => {
+        const y = c.scrolls.get(at) ?? 0;
+        list?.setScroll(y);
+        c.scrolledTo(Math.ceil(y / 52));
+      });
+  });
 </script>
 
 <svelte:document onpointerdown={c.onPointerDown} />
@@ -57,9 +71,11 @@
      Shift+F10 or a right-click for its menu; see `?`). -->
 <div class="flex min-h-0 flex-1 flex-col" role="grid" aria-label="Files" aria-multiselectable="true" aria-rowcount={c.sorted.length + 1}>
   <div role="row" aria-rowindex={1} class="flex h-9 shrink-0 items-center gap-3 border-b border-border px-4 text-xs font-medium text-muted-foreground">
-    <div role="columnheader" class="flex w-4 justify-center"><SelectAll {c} /></div>
-    <div class="w-7" aria-hidden="true"></div>
-    {@render sortHead('name', 'Name', 'flex-1')}
+    <div role="columnheader" class={cn('flex w-4 justify-center', !c.selection.size && '[@media(hover:none)]:hidden')}><SelectAll {c} /></div>
+    <div class="w-7 max-sm:hidden" aria-hidden="true"></div>
+    <!-- (On a phone the sort menu says it, once.) -->
+    {@render sortHead('name', 'Name', 'flex-1 max-sm:hidden')}
+    <div class="flex-1 sm:hidden" aria-hidden="true"></div>
     {@render sortHead('size', 'Size', 'hidden w-20 justify-end text-right sm:flex')}
     {@render sortHead('mtime', 'Modified', 'hidden w-28 justify-end text-right md:flex')}
     <SortMenu {c} class="sm:hidden" />
@@ -68,10 +84,10 @@
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <!-- (Focusable, as the grid is: a click on blank space keeps the keys here.) -->
   <div class="relative min-h-0 flex-1 outline-none" tabindex="-1" onkeydown={c.onListKeys} oncontextmenu={(ev) => menuAt(null, ev)} onfocusin={() => (c.listFocused = true)} onfocusout={c.onListFocusOut}>
-    {#if !c.loading && c.entries.length === 0}
-      <p class="absolute inset-x-0 top-10 text-center text-muted-foreground">This folder is empty. Drop files here or press Upload.</p>
+    {#if c.entries.length === 0}
+      <EmptyState {c} />
     {/if}
-    <VirtualList bind:this={list} bind:first bind:last bind:shown bind:perScreen items={c.sorted} key={(e) => e.name} rowHeight={52}>
+    <VirtualList bind:this={list} bind:first bind:last bind:shown bind:perScreen items={c.sorted} key={(e) => e.name} rowHeight={52} class="max-sm:pb-24" onscrolled={(y) => c.scrolls.set(c.scrollKey, y)}>
       {#snippet row(e: Entry, i: number)}
         {@const on = c.selection.has(e.name)}
         <!-- Keys are on the list (onListKeys); this is the mouse's way in. -->
@@ -82,7 +98,8 @@
           onclick={(ev) => c.activate(e, ev)}
           oncontextmenu={(ev) => menuAt(e, ev)}
           use:longPress={(x, y) => c.openMenuAt(e, { x, y })}>
-          <div role="cell" class="flex w-4 justify-center"><EntryCheck {c} {e} /></div>
+          <!-- (On touch, checkboxes show once something is selected: long-press for Select.) -->
+          <div role="cell" class={cn('flex w-4 justify-center', !c.selection.size && '[@media(hover:none)]:hidden')}><EntryCheck {c} {e} /></div>
           <div role="cell" class="grid size-7 place-items-center">
             {#if !e.is_dir && isImage(e.name)}
               <img loading="lazy" src={thumbUrl(join(c.listedPath, e.name), e.etag)} alt="" class="size-7 rounded object-cover"

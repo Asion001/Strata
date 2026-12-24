@@ -70,6 +70,48 @@ beforeEach(() => {
 });
 
 describe('files controller', () => {
+  it('tells a missing folder apart from a failed load, and a retry clears both', async () => {
+    const base = handler;
+    handler = (call) => {
+      if (call.url.includes('path=Gone')) throw new ApiError(404, 'not found');
+      if (call.url.includes('path=Down')) throw new ApiError(502, 'bad gateway');
+      return base(call);
+    };
+    const { c, stop } = setup('/?p=Gone');
+    await vi.waitFor(() => expect(c.error).toBe('not found'));
+    expect(c.missing).toBe(true);
+    await c.load('Down');
+    expect([c.error, c.missing]).toEqual(['bad gateway', false]);
+    await c.load('A');
+    expect([c.error, c.missing]).toEqual(['', false]);
+    stop();
+  });
+
+  it('keyboard focus that lands in a folder follows its restored scroll, once', async () => {
+    const { c, stop } = setup();
+    await vi.waitFor(() => expect(c.listedPath).toBe('A'));
+    c.listFocused = true;
+    c.focus = 'a';
+    listing.B = [file('x'), file('y'), file('z')];
+    await c.load('B');
+    expect(c.focus).toBe('x');
+    c.scrolledTo(2);
+    expect(c.focus).toBe('z');
+    c.focus = 'x';
+    c.scrolledTo(1);
+    expect(c.focus).toBe('x');
+    stop();
+  });
+
+  it('keeps each folder\'s scroll by view and path', async () => {
+    const { c, stop } = setup();
+    await vi.waitFor(() => expect(c.listedPath).toBe('A'));
+    expect(c.scrollKey).toBe(`${c.view}:A`);
+    await c.load('B');
+    expect(c.scrollKey).toBe(`${c.view}:B`);
+    stop();
+  });
+
   it('never lets a stale listing replace a newer one', async () => {
     const { c, stop } = setup();
     await vi.waitFor(() => expect(c.listedPath).toBe('A'));

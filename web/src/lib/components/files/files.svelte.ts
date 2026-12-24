@@ -75,6 +75,8 @@ export class FilesController {
   editing = $state<string | null>(null);
   loading = $state(false);
   error = $state('');
+  /** The folder isn't there (moved, deleted, a stale link): no retry. */
+  missing = $state(false);
   /** The listing shown came from the offline cache, saved at this time. */
   offlineAt = $state<string | null>(null);
   /** Paths kept offline ("Keep offline"). */
@@ -93,6 +95,23 @@ export class FilesController {
   /** The upload pickers (set by the toolbar). */
   chooseFiles: (() => void) | null = null;
   chooseFolder: (() => void) | null = null;
+  takePhoto: (() => void) | null = null;
+  /** Where each folder was scrolled to (by view and path): it opens there
+   *  again, back from a subfolder say. */
+  readonly scrolls = new Map<string, number>();
+  // Keyboard focus went to a new folder's first item by default (not to the
+  // folder we came out of): `scrolledTo` may move it to where the view is.
+  #landed = false;
+  get scrollKey() {
+    return `${this.view}:${this.listedPath}`;
+  }
+  /** The view put a folder back at its saved offset, with the item at
+   *  `index` first in view: focus that came with the folder starts there
+   *  (not back at the top, which would scroll the view away again). */
+  scrolledTo(index: number) {
+    if (this.#landed && this.focus === this.sorted[0]?.name) this.focus = this.order[index] ?? this.focus;
+    this.#landed = false;
+  }
   #typeAhead = new TypeAhead();
   /** Where the last Shift move ended, and the anchor it left. */
   #run: { at: number; anchor: string; to: number; before: Set<string> } | null = null;
@@ -212,6 +231,7 @@ export class FilesController {
     const my = ++this.#seq;
     this.loading = true;
     this.error = '';
+    this.missing = false;
     try {
       const meta: { offlineAt?: string | null } = {};
       const r = await api('GET', `/api/files/list?path=${encodeURIComponent(p)}`, undefined, meta);
@@ -228,7 +248,9 @@ export class FilesController {
         const from = this.#cameFrom;
         this.#cameFrom = null;
         const was = this.focus !== null || from !== null;
-        this.focus = this.listFocused && was ? (from !== null && this.byName.has(from) ? from : (this.sorted[0]?.name ?? null)) : null;
+        const back = from !== null && this.byName.has(from);
+        this.focus = this.listFocused && was ? (back ? from : (this.sorted[0]?.name ?? null)) : null;
+        this.#landed = this.focus !== null && !back;
         this.#run = null;
       }
       // (Not for a listing from the offline cache: nothing would answer.)
@@ -247,6 +269,7 @@ export class FilesController {
     } catch (e) {
       if (my === this.#seq) {
         this.error = (e as Error).message;
+        this.missing = (e as { status?: number }).status === 404;
         this.entries = [];
         this.offlineAt = null;
       }

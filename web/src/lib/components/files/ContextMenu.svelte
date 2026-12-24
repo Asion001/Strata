@@ -21,6 +21,8 @@
   // When it opened: a long press can bring the browser's own menu event
   // right after, which must not close it again.
   let openedAt = 0;
+  // (Phones mostly can't pick a folder to upload.)
+  const folderUpload = typeof document !== 'undefined' && 'webkitdirectory' in document.createElement('input') && !/iPhone|iPad|Android/.test(navigator.userAgent);
   const items = () => [...(el?.querySelectorAll<HTMLElement>('[role^="menuitem"]') ?? [])];
 
   // Placed once its size is known, then the first item takes focus.
@@ -100,6 +102,8 @@
       {@const e = m.e}
       {#if sheet}<div class="flex items-center gap-2 px-2.5 pt-1.5 pb-2.5"><FileIcon entry={e} class="size-5" /><b class="truncate">{e.name}</b></div>{/if}
       {@render item('Open', () => c.open(e), 'Enter')}
+      <!-- (On touch, where rows show no checkbox until something is selected.) -->
+      {#if sheet}{@render item(c.selection.has(e.name) ? 'Unselect' : 'Select', () => c.selection.toggle(e.name))}{/if}
       {#if !e.is_dir}
         <a role="menuitem" tabindex="-1" class="item" href={contentUrl(join(c.listedPath, e.name), true)} onclick={() => c.closeMenu()}><span>Download</span></a>
       {/if}
@@ -139,9 +143,10 @@
         {#if c.mount?.trash}{@render item('Delete permanently', () => c.removeItems(c.picked, true, true), mac ? '⇧⌘⌫' : '⇧Del', true)}{/if}
       {/if}
     {:else}
-      {@render item('New folder', c.newFolder)}
       {@render item('Upload files…', () => c.chooseFiles?.())}
-      {@render item('Upload a folder…', () => c.chooseFolder?.())}
+      {#if sheet}{@render item('Take a photo or video…', () => c.takePhoto?.())}{/if}
+      {#if folderUpload}{@render item('Upload a folder…', () => c.chooseFolder?.())}{/if}
+      {@render item('New folder', c.newFolder)}
       {#if c.sorted.length}
         {@render sep()}
         <!-- (The keys clear a full selection: no hint then.) -->
