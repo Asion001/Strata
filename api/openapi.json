@@ -653,6 +653,17 @@
               "string",
               "null"
             ]
+          },
+          "trash_ids": {
+            "description": "A delete (without `keep_going`) that failed part-way: the trash ids\nof the items it had already moved to the trash, for an undo.",
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [

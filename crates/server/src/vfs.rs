@@ -125,20 +125,94 @@ impl VolumeLock {
     }
 }
 
-/// A raw local mount never exposes `.strata-tmp` folders (where atomic writes
-/// are staged), at any depth; no local connection or mount may point into
-/// one either. No raw mount exposes a `.strata-probe` folder (the health
-/// probes' folder, at any connection's root). The server's own state lives outside the
-/// storage base.
-pub fn is_reserved(m: &Mount, rel: &str) -> bool {
+/// No raw mount exposes a `.strata-probe` folder (the health probes'
+/// folder, at any connection's root), at any depth: another connection's
+/// root, with its probe folder, can lie inside this one. A raw local mount
+/// doesn't expose the folders where local connections stage atomic writes
+/// (`.strata-tmp`) and keep deleted items (`.strata-trash`), but only those
+/// right inside a local connection's folder (this one's, or one below it):
+/// the same name deeper down is someone's own folder and stays theirs. The
+/// server's own state lives outside the storage base.
+pub async fn is_reserved(st: &AppState, m: &Mount, rel: &str) -> ApiResult<bool> {
     if m.is_hashed() {
-        return false;
+        return Ok(false);
     }
+    reserved_in(
+        st,
+        m.connection_id,
+        &m.connection_kind,
+        &paths::join(&m.base_path, rel),
+    )
+    .await
+}
+
+/// `is_reserved` for a path inside connection `connection_id` (of kind
+/// `kind`), such as a mount's base folder.
+pub async fn reserved_in(
+    st: &AppState,
+    connection_id: i64,
+    kind: &str,
+    full: &str,
+) -> ApiResult<bool> {
+    if strata_storage::backend::has_probe_component(full) {
+        return Ok(true);
+    }
+    if kind != "local" || !strata_storage::backend::has_reserved_component(full) {
+        return Ok(false);
+    }
+    // The folders the reserved names are in, relative to this connection.
+    let parts: Vec<&str> = full.split('/').collect();
+    let holders: Vec<String> = (0..parts.len())
+        .filter(|&i| strata_storage::backend::is_reserved_name(parts[i]))
+        .map(|i| parts[..i].join("/"))
+        .collect();
+    if holders.iter().any(|h| h.is_empty()) {
+        return Ok(true);
+    }
+    // Below the root: only where another local connection has its folder.
+    // (Not cached: the names are rare, and connections change.)
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1 FROM connections c JOIN connections o
+             ON o.storage_id = c.storage_id AND o.kind = 'local'
+           WHERE c.id = $1 AND o.storage_folder IN (
+             SELECT CASE WHEN c.storage_folder = '' THEN h ELSE c.storage_folder || '/' || h END
+             FROM unnest($2::text[]) AS h))",
+    )
+    .bind(connection_id)
+    .bind(&holders)
+    .fetch_one(&st.db)
+    .await?)
+}
+
+/// Does a raw local folder hold another local connection's folder (is it
+/// one, or above one)? Such a folder isn't moved or deleted through this
+/// connection: the other one would lose its files, and its trash and
+/// staging folders would no longer be right inside a connection's folder,
+/// so nothing would hide them (see `is_reserved`).
+pub async fn holds_connection(st: &AppState, m: &Mount, rel: &str) -> ApiResult<bool> {
     let full = paths::join(&m.base_path, rel);
-    // The health probes' folder, on any backend and at any depth (another
-    // connection's root, with its marker, can be inside this one).
-    strata_storage::backend::has_probe_component(&full)
-        || (m.connection_kind == "local" && strata_storage::backend::has_reserved_component(&full))
+    if m.is_hashed() || m.connection_kind != "local" || full.is_empty() {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1 FROM connections c JOIN connections o
+             ON o.storage_id = c.storage_id AND o.kind = 'local' AND o.id <> c.id
+           CROSS JOIN LATERAL (SELECT CASE WHEN c.storage_folder = '' THEN $2
+                                           ELSE c.storage_folder || '/' || $2 END AS f) AS x
+           WHERE c.id = $1 AND (o.storage_folder = x.f OR starts_with(o.storage_folder, x.f || '/')))",
+    )
+    .bind(m.connection_id)
+    .bind(&full)
+    .fetch_one(&st.db)
+    .await?)
+}
+
+fn holds_connection_error() -> ApiError {
+    conflict(
+        "another storage connection has its folder in here; it can't be moved or deleted this way",
+    )
 }
 
 pub async fn hashed_store(st: &AppState, m: &Mount) -> ApiResult<HashedStore> {
@@ -483,7 +557,9 @@ async fn scan_dir_inner(
             continue;
         }
         let name = e.name().trim_end_matches('/').to_string();
-        if paths::validate_name(&name).is_err() || is_reserved(m, &paths::join(rel, &name)) {
+        if paths::validate_name(&name).is_err()
+            || is_reserved(st, m, &paths::join(rel, &name)).await?
+        {
             continue;
         }
         let meta = e.metadata();
@@ -786,12 +862,23 @@ async fn check_no_file_above(m: &Mount, op: &opendal::Operator, rel: &str) -> Ap
 }
 
 pub async fn mkdir_in(st: &AppState, m: &Mount, rel: &str) -> ApiResult<()> {
+    mkdir_if(st, m, rel, true).await.map(drop)
+}
+
+/// `mkdir_in`, saying which folders this call made (nearest the root
+/// first): not those that were there, or that another writer made first.
+pub async fn mkdir_made(st: &AppState, m: &Mount, rel: &str) -> ApiResult<Vec<String>> {
     mkdir_if(st, m, rel, true).await
 }
 
 /// `mkdir_in`; without `make_parent`, the folder it goes in must be there
 /// (409, checked under the volume lock).
-pub async fn mkdir_if(st: &AppState, m: &Mount, rel: &str, make_parent: bool) -> ApiResult<()> {
+pub async fn mkdir_if(
+    st: &AppState,
+    m: &Mount,
+    rel: &str,
+    make_parent: bool,
+) -> ApiResult<Vec<String>> {
     // Offline storage refuses even walking (read-only storage may be walked,
     // see below).
     st.ensure_online(m.connection_id)?;
@@ -843,8 +930,10 @@ pub async fn mkdir_if(st: &AppState, m: &Mount, rel: &str, make_parent: bool) ->
         }
     }
     let changes = cache_folders(st, m, &parents, &names).await?;
+    let made = changes.iter().map(|c| c.path.clone()).collect();
     journal::record_volume(st, m.volume_id, changes).await?;
-    lock.release().await
+    lock.release().await?;
+    Ok(made)
 }
 
 /// The parent and name of every folder on the way to `rel`, itself included.
@@ -1947,6 +2036,9 @@ pub async fn delete_version(
         ));
     }
     let (m, rel) = mounts::resolve(st, user_id, path).await?;
+    if holds_connection(st, &m, &rel).await? {
+        return Err(holds_connection_error());
+    }
     if to_trash && crate::trash::enabled(st) && crate::trash::supports_trash(&m) {
         return crate::trash::trash(st, user_id, path, &m, &rel, only)
             .await
@@ -2084,6 +2176,9 @@ pub async fn move_path(st: &AppState, user_id: i64, from: &str, to: &str) -> Api
         let (sm, srel) = mounts::resolve(st, user_id, from).await?;
         let node = stat(st, &sm, &srel).await?;
         check_not_into_itself(&sm, &srel, &dm, &drel)?;
+        if holds_connection(st, &sm, &srel).await? {
+            return Err(holds_connection_error());
+        }
         // A move out of a read-only folder would copy everything and then
         // fail to remove the source, leaving a full duplicate behind.
         ensure_writable(st, &sm).await?;
