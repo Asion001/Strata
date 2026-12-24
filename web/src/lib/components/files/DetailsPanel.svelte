@@ -1,6 +1,6 @@
 <script lang="ts">
   // The right-hand details panel for one file or folder: what it is, where it
-  // lives, and its share links. Loaded on first use.
+  // lives, its share links and (files) its earlier versions. Loaded on first use.
   import { api, thumbUrl, type Entry, type Schemas } from '$lib/api';
   import { bytes, isImage, kindOf, when } from '$lib/format';
   import { cn } from '$lib/utils';
@@ -8,6 +8,7 @@
   import { toast, toastError } from '$lib/toast.svelte';
   import Button from '$lib/components/ui/button/button.svelte';
   import FileIcon from './FileIcon.svelte';
+  import VersionsTab from './VersionsTab.svelte';
   import XIcon from '@lucide/svelte/icons/x';
   import LinkIcon from '@lucide/svelte/icons/link';
   import LockIcon from '@lucide/svelte/icons/lock';
@@ -33,7 +34,11 @@
     onshare: () => Promise<unknown>;
   } = $props();
 
-  let tab = $state<'details' | 'sharing'>('details');
+  let tab = $state<'details' | 'sharing' | 'versions'>('details');
+  // A folder has no versions tab: back to details if it was open.
+  $effect(() => {
+    if (entry.is_dir && tab === 'versions') tab = 'details';
+  });
   let shares = $state<Share[] | null>(null);
   let seq = 0;
 
@@ -111,6 +116,9 @@
     <button type="button" role="tab" aria-selected={tab === 'sharing'} class={tabClass(tab === 'sharing')} onclick={() => (tab = 'sharing')}>
       Sharing{#if shares?.length}<span class="ml-1.5 rounded-full bg-accent px-1.5 text-xs">{shares.length}</span>{/if}
     </button>
+    {#if !entry.is_dir}
+      <button type="button" role="tab" aria-selected={tab === 'versions'} class={tabClass(tab === 'versions')} onclick={() => (tab = 'versions')}>Versions</button>
+    {/if}
   </div>
 
   <div class="min-h-0 flex-1 overflow-y-auto p-4" role="tabpanel">
@@ -122,6 +130,8 @@
         <dt class="text-muted-foreground">Location</dt><dd class="break-all">{location}</dd>
         {#if storage}<dt class="text-muted-foreground">Storage</dt><dd>{storage}</dd>{/if}
       </dl>
+    {:else if tab === 'versions'}
+      <VersionsTab {path} etag={entry.etag} />
     {:else}
       <Button variant="outline" class="w-full" onclick={create}><LinkIcon />Create share link</Button>
       {#if shares === null}

@@ -11,6 +11,7 @@ use tower_http::trace::TraceLayer;
 use crate::state::AppState;
 use crate::{
     app_passwords, auth, connections, files, journal, mounts, previews, shares, trash, uploads,
+    versions,
 };
 
 /// Marks a response that must not be compressed on the fly: file contents,
@@ -131,6 +132,13 @@ pub fn router(st: AppState) -> Router {
         .route("/files/move", post(files::move_))
         .route("/files/copy", post(files::copy))
         .route("/files/delete", post(files::delete))
+        .route("/files/versions", get(versions::list))
+        .route(
+            "/files/versions/{id}",
+            axum::routing::delete(versions::delete),
+        )
+        .route("/files/versions/{id}/content", get(versions::content))
+        .route("/files/versions/{id}/restore", post(versions::restore))
         .route("/search", get(files::search))
         .route("/uploads", post(uploads::create))
         .route(
