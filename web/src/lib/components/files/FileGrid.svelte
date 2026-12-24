@@ -2,6 +2,7 @@
   import { untrack } from 'svelte';
   import type { Entry } from '$lib/api';
   import { thumbUrl } from '$lib/api';
+  import { placeholderStyle } from '$lib/image/placeholders';
   import { bytes, join, isImage } from '$lib/format';
   import { cn } from '$lib/utils';
   import VirtualList from '$lib/VirtualList.svelte';
@@ -89,7 +90,8 @@
             use:longPress={(x, y) => c.openMenuAt(e, { x, y })}>
             <div class="grid min-h-0 flex-1 place-items-center bg-muted/60">
               {#if !e.is_dir && isImage(e.name)}
-                <img loading="lazy" src={thumbUrl(join(c.listedPath, e.name), e.etag)} alt="" class="size-full object-cover" />
+                <img loading="lazy" src={thumbUrl(join(c.listedPath, e.name), e.etag)} alt="" class="size-full object-cover"
+                  style={placeholderStyle(c.placeholders.get(e.name))} />
               {:else}<FileIcon entry={e} class="size-14" />{/if}
             </div>
             <div class="flex items-center gap-1 px-2.5 py-2">

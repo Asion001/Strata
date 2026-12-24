@@ -317,6 +317,10 @@ it), never upscaled, EXIF orientation applied.
 * **HTTP caching:** the web app asks with `v=<the file's ETag>`; when that is
   the current, reliable version, the answer is `immutable` for a year (a
   changed file gets a new URL); otherwise `no-cache` with an ETag.
+* **Placeholders:** making an S preview also keeps the image's ThumbHash
+  (about 25 bytes) beside it; `GET /api/files/placeholders?path=<folder>`
+  returns a folder's hashes from the cache alone, and the web app paints them
+  under the tiles until the tile images load.
 `render` is the entry point for other front ends (the Nextcloud-compatible
 preview endpoint).
 

@@ -129,6 +129,20 @@ describe('files controller', () => {
     stop();
   });
 
+  it('fetches the placeholders of a folder with images, once, and keeps them per folder', async () => {
+    listing.P = [file('p.jpg'), file('notes.txt')];
+    const base = handler;
+    handler = (call) => (call.url.startsWith('/api/files/placeholders') ? { hashes: { 'p.jpg': 'YJqGPQw7sFlslqhFafSE+Q6oJ1h2iHB2Rw' } } : base(call));
+    const { c, stop } = setup('/?p=P');
+    await vi.waitFor(() => expect(c.placeholders.get('p.jpg')).toMatch(/^data:image\/png/));
+    expect(calls.filter((x) => x.url.startsWith('/api/files/placeholders')).map((x) => x.url)).toEqual(['/api/files/placeholders?path=P']);
+    // A folder without images asks for none, and drops the last folder's.
+    await c.load('A');
+    expect(c.placeholders.size).toBe(0);
+    expect(calls.filter((x) => x.url.startsWith('/api/files/placeholders'))).toHaveLength(1);
+    stop();
+  });
+
   it('clears the selection when the folder changes', async () => {
     const { c, go, stop } = setup();
     await vi.waitFor(() => expect(c.listedPath).toBe('A'));
