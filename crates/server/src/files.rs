@@ -445,8 +445,8 @@ pub async fn delete(
     State(st): State<AppState>,
     AuthUser(u): AuthUser,
     Json(b): Json<DeleteBody>,
-) -> ApiResult<Json<serde_json::Value>> {
-    let mut results = Vec::new();
+) -> ApiResult<Response> {
+    let mut results: Vec<DeleteResult> = Vec::new();
     for raw in &b.paths {
         let done = match paths::normalize(raw) {
             // (The root and mount points get vfs::delete's own answer.)
@@ -494,7 +494,18 @@ pub async fn delete(
                     error: Some(e.public_message()),
                 }
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                // The first failure is the answer. What went to the trash
+                // before it stays there: its ids come along, so an undo can
+                // still restore it.
+                let done: Vec<i64> = results.iter().filter_map(|r| r.trash_id).collect();
+                if done.is_empty() {
+                    return Err(e);
+                }
+                e.log_internal();
+                let body = json!({ "error": e.public_message(), "trash_ids": done });
+                return Ok((e.status(), Json(body)).into_response());
+            }
         };
         results.push(r);
     }
@@ -506,7 +517,8 @@ pub async fn delete(
         "trashed": trashed,
         "trash_ids": trash_ids,
         "results": results,
-    })))
+    }))
+    .into_response())
 }
 
 #[derive(Deserialize)]

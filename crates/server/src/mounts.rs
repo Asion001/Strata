@@ -98,7 +98,7 @@ pub async fn resolve(st: &AppState, user_id: i64, path: &str) -> ApiResult<(Moun
     let mounts = user_mounts(st, user_id).await?;
     for m in mounts.iter() {
         if let Some(rest) = paths::strip_prefix(path, &m.path) {
-            if crate::vfs::is_reserved(m, rest) {
+            if crate::vfs::is_reserved(st, m, rest).await? {
                 return Err(ApiError::NotFound);
             }
             return Ok((m.clone(), rest.to_string()));
@@ -166,10 +166,8 @@ pub async fn create(
     }
     let base = paths::normalize(&req.base_path)?;
     check_access(&st, &u, req.connection_id).await?;
-    if strata_storage::backend::has_probe_component(&base)
-        || (strata_storage::backend::has_reserved_component(&base)
-            && st.connection_config(req.connection_id).await?.kind() == "local")
-    {
+    let kind = st.connection_config(req.connection_id).await?.kind();
+    if vfs::reserved_in(&st, req.connection_id, kind, &base).await? {
         return Err(bad("that folder is reserved"));
     }
     if !vfs::connection_writable(&st, req.connection_id).await? {

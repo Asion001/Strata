@@ -38,8 +38,12 @@ jobs:
     env:
       STRATA_TEST_DATABASE_URL: postgres://strata:strata@localhost:5432/strata
       CARGO_TERM_COLOR: always
-      # Base and head share one target dir (and so target/criterion).
+      # Results of base and head go to one place (target/criterion). Their
+      # builds don't share a target dir: the base's build of a workspace
+      # crate (whose dep-info names the base's files) would pass for the
+      # head's, and the other way round.
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CRITERION_HOME: ${{ github.workspace }}/target/criterion
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -84,7 +88,10 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           git worktree add "$RUNNER_TEMP/base" "$BASE"
+          # (Its own target dir, starting from the cached dependencies.)
+          cp -a target "$RUNNER_TEMP/base-target" 2>/dev/null || mkdir -p "$RUNNER_TEMP/base-target"
           cd "$RUNNER_TEMP/base"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/base-target"
           # (A base from before the benches existed has nothing to compare.)
           if cargo bench --workspace --bench '*' --no-run; then
             cargo bench --workspace --bench '*' -- --save-baseline base
@@ -111,7 +118,7 @@ jobs:
           [ -s "$RUNNER_TEMP/regressed" ] || exit 1
           filter="^($(sed 's/[][\.*^$+?(){}|]/\\&/g' "$RUNNER_TEMP/regressed" | paste -sd'|' -))\$"
           echo "Measuring again: $(paste -sd' ' "$RUNNER_TEMP/regressed")"
-          (cd "$RUNNER_TEMP/base" && cargo bench --workspace --bench '*' -- --save-baseline base2 "$filter")
+          (cd "$RUNNER_TEMP/base" && CARGO_TARGET_DIR="$RUNNER_TEMP/base-target" cargo bench --workspace --bench '*' -- --save-baseline base2 "$filter")
           cargo bench --workspace --bench '*' -- --save-baseline head2 "$filter"
           python3 $check compare base2 head2 --only "$RUNNER_TEMP/regressed" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

@@ -161,6 +161,39 @@ async fn restore_takes_a_free_name_and_recreates_parents() {
     assert_eq!(restore(&t, id).await, "v1.2 (restored)");
 }
 
+/// One volume mounted twice (`a` and `work/a`): an item goes back through
+/// the mount it was deleted from, and through another one once that is gone.
+#[tokio::test]
+async fn restore_goes_back_through_the_mount_it_was_deleted_from() {
+    let Some(t) = app().await else { return };
+    let cid = local_conn(&t, "Disk", "disk").await;
+    t.ok("POST", "/api/files/mkdir", json!({"path": "work"}))
+        .await;
+    let mut ids = Vec::new();
+    for p in ["a", "work/a"] {
+        let m = t
+            .ok(
+                "POST",
+                "/api/mounts",
+                json!({"path": p, "connection_id": cid, "mode": "raw"}),
+            )
+            .await;
+        ids.push(m["id"].as_i64().unwrap());
+    }
+    t.upload("work/a/x.txt", b"x").await;
+    t.upload("work/a/y.txt", b"y").await;
+    delete(&t, &["work/a/x.txt", "work/a/y.txt"]).await;
+    let id = id_of(&items(&t).await, "work/a/x.txt");
+    assert_eq!(restore(&t, id).await, "work/a/x.txt");
+    assert_eq!(t.download("work/a/x.txt").await, b"x");
+
+    t.ok("DELETE", &format!("/api/mounts/{}", ids[1]), json!({}))
+        .await;
+    let id = id_of(&items(&t).await, "work/a/y.txt");
+    assert_eq!(restore(&t, id).await, "a/y.txt");
+    assert_eq!(t.download("a/y.txt").await, b"y");
+}
+
 #[tokio::test]
 async fn purge_and_empty_free_blobs_and_permanent_skips_trash() {
     let Some(t) = app().await else { return };
@@ -471,6 +504,65 @@ async fn trash_folder_is_reserved_for_local_connections_and_mounts() {
             "POST",
             "/api/mounts",
             json!({"path": "T", "connection_id": f, "base_path": ".strata-trash", "mode": "raw"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+/// Only the folders right inside a local connection's folder are reserved.
+/// The same names deeper down are someone's own folders (made before
+/// Strata, or by another program) and stay reachable, unless another local
+/// connection has its folder right above them.
+#[tokio::test]
+async fn only_reserved_folders_at_a_connection_root_are_hidden() {
+    let Some(t) = app().await else { return };
+    let outer = local_conn(&t, "Outer", "outer").await;
+    let disk = t.dir.path().join("local/outer");
+    std::fs::create_dir_all(disk.join("projects/.strata-trash")).unwrap();
+    std::fs::create_dir_all(disk.join("projects/.strata-tmp")).unwrap();
+    std::fs::write(disk.join("projects/.strata-trash/notes.txt"), b"mine").unwrap();
+    t.ok(
+        "POST",
+        "/api/mounts",
+        json!({"path": "O", "connection_id": outer, "mode": "raw"}),
+    )
+    .await;
+    let mut names = t.names("O/projects").await;
+    names.sort();
+    assert_eq!(names, [".strata-tmp", ".strata-trash"]);
+    assert_eq!(
+        t.download("O/projects/.strata-trash/notes.txt").await,
+        b"mine"
+    );
+    // A mount of one is fine too.
+    t.ok(
+        "POST",
+        "/api/mounts",
+        json!({"path": "P", "connection_id": outer, "base_path": "projects/.strata-trash", "mode": "raw"}),
+    )
+    .await;
+    assert_eq!(t.names("P").await, ["notes.txt"]);
+
+    // The connection's own trash stays hidden and out of reach.
+    let v = delete(&t, &["O/projects/.strata-trash/notes.txt"]).await;
+    assert_eq!(v["trashed"], 1);
+    assert!(disk.join(".strata-trash").is_dir());
+    assert!(!t.names("O").await.contains(&".strata-trash".to_string()));
+    let (s, _) = t.get("/api/files/list?path=O/.strata-trash").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // So is the trash of a local connection inside this one.
+    local_conn(&t, "Inner", "outer/inner").await;
+    std::fs::create_dir_all(disk.join("inner/.strata-trash/7")).unwrap();
+    std::fs::create_dir_all(disk.join("inner/keep")).unwrap();
+    assert_eq!(t.names("O/inner").await, ["keep"]);
+    let (s, _) = t.get("/api/files/list?path=O/inner/.strata-trash").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = t
+        .json(
+            "POST",
+            "/api/mounts",
+            json!({"path": "Q", "connection_id": outer, "base_path": "inner/.strata-trash", "mode": "raw"}),
         )
         .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
@@ -912,6 +1004,184 @@ async fn restore_never_lands_under_or_on_a_new_mount() {
     assert_eq!(items(&t).await.len(), 1, "the item stays in the trash");
 }
 
+/// Two local connections to one folder share its trash: one sweep looks at
+/// it once, so an unknown folder still waits for a second sweep.
+/// An item in a folder that can't be written can't go to the trash, and a
+/// permanent delete would be refused too: the answer doesn't offer one.
+#[tokio::test]
+async fn an_item_in_a_folder_that_cant_be_written_is_not_offered_a_permanent_delete() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(t) = app().await else { return };
+    let cid = local_conn(&t, "Disk", "disk").await;
+    let locked = t.dir.path().join("local/disk/locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::write(locked.join("a.txt"), b"a").unwrap();
+    t.ok(
+        "POST",
+        "/api/mounts",
+        json!({"path": "Disk", "connection_id": cid, "mode": "raw"}),
+    )
+    .await;
+    assert_eq!(t.names("Disk/locked").await, ["a.txt"]);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::File::create(locked.join("probe")).is_ok() {
+        // (Running as root: permissions don't stop renames.)
+        let _ = std::fs::remove_file(locked.join("probe"));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let (s, v) = t
+        .json(
+            "POST",
+            "/api/files/delete",
+            json!({"paths": ["Disk/locked/a.txt"]}),
+        )
+        .await;
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert!(!v.to_string().contains("delete it permanently"), "{v}");
+    assert!(locked.join("a.txt").exists());
+    assert!(items(&t).await.is_empty());
+}
+
+/// Without `keep_going` the first failure is the answer. What went to the
+/// trash before it stays there, and its ids come along for an undo.
+#[tokio::test]
+async fn a_delete_that_fails_part_way_still_gives_the_trash_ids() {
+    let Some(t) = app().await else { return };
+    t.upload("a.txt", b"a").await;
+    let (s, v) = t
+        .json(
+            "POST",
+            "/api/files/delete",
+            json!({"paths": ["a.txt", "missing.txt"]}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    let ids = v["trash_ids"].as_array().unwrap();
+    assert_eq!(ids.len(), 1, "{v}");
+    assert_eq!(restore(&t, ids[0].as_i64().unwrap()).await, "a.txt");
+    assert_eq!(t.download("a.txt").await, b"a");
+    // Nothing done before the failure: the plain error, as before.
+    let (s, v) = t
+        .json(
+            "POST",
+            "/api/files/delete",
+            json!({"paths": ["missing.txt", "a.txt"]}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert!(v.get("trash_ids").is_none(), "{v}");
+    assert_eq!(t.download("a.txt").await, b"a");
+}
+
+/// A restore that fails after making the missing folders on the way
+/// removes them again (while empty).
+#[tokio::test]
+async fn a_failed_restore_leaves_no_folders_behind() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(t) = app().await else { return };
+    let cid = local_conn(&t, "Disk", "disk").await;
+    let disk = t.dir.path().join("local/disk");
+    std::fs::create_dir_all(disk.join("deep/er")).unwrap();
+    std::fs::write(disk.join("deep/er/x.txt"), b"x").unwrap();
+    t.ok(
+        "POST",
+        "/api/mounts",
+        json!({"path": "Disk", "connection_id": cid, "mode": "raw"}),
+    )
+    .await;
+    assert_eq!(t.names("Disk/deep/er").await, ["x.txt"]);
+    delete(&t, &["Disk/deep/er/x.txt"]).await;
+    t.ok(
+        "POST",
+        "/api/files/delete",
+        json!({"paths": ["Disk/deep"], "permanent": true}),
+    )
+    .await;
+    let id = id_of(&items(&t).await, "Disk/deep/er/x.txt");
+    // The move back can't happen: its trash folder can't be written.
+    let held = disk.join(format!(".strata-trash/{id}"));
+    std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::File::create(held.join("probe")).is_ok() {
+        // (Running as root: permissions don't stop renames.)
+        let _ = std::fs::remove_file(held.join("probe"));
+        std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let (s, v) = t
+        .json("POST", &format!("/api/trash/{id}/restore"), json!({}))
+        .await;
+    std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!s.is_success(), "{v}");
+    assert!(!disk.join("deep").exists());
+    assert!(!t.names("Disk").await.contains(&"deep".to_string()));
+    // Once it can, it comes back, folders and all.
+    assert_eq!(restore(&t, id).await, "Disk/deep/er/x.txt");
+    assert_eq!(t.download("Disk/deep/er/x.txt").await, b"x");
+}
+
+/// A folder that is (or holds) another local connection's folder isn't
+/// moved or deleted through this one: that connection would lose its files,
+/// and its trash would show up wherever the folder went.
+#[tokio::test]
+async fn folders_of_other_connections_are_not_moved_or_deleted() {
+    let Some(t) = app().await else { return };
+    let outer = local_conn(&t, "Outer", "data").await;
+    local_conn(&t, "Team", "data/team").await;
+    local_conn(&t, "Deep", "data/up/deep").await;
+    std::fs::create_dir_all(t.dir.path().join("local/data/other")).unwrap();
+    t.ok(
+        "POST",
+        "/api/mounts",
+        json!({"path": "A", "connection_id": outer, "mode": "raw"}),
+    )
+    .await;
+    for p in ["A/team", "A/up"] {
+        let (s, v) = t
+            .json(
+                "POST",
+                "/api/files/move",
+                json!({"from": p, "to": "A/moved"}),
+            )
+            .await;
+        assert_eq!(s, StatusCode::CONFLICT, "{p}: {v}");
+        for permanent in [false, true] {
+            let (s, v) = t
+                .json(
+                    "POST",
+                    "/api/files/delete",
+                    json!({"paths": [p], "permanent": permanent}),
+                )
+                .await;
+            assert_eq!(s, StatusCode::CONFLICT, "{p}: {v}");
+        }
+    }
+    assert!(t.dir.path().join("local/data/team").is_dir());
+    assert!(t.dir.path().join("local/data/up/deep").is_dir());
+    // Other folders as usual.
+    t.ok(
+        "POST",
+        "/api/files/move",
+        json!({"from": "A/other", "to": "A/moved"}),
+    )
+    .await;
+    delete(&t, &["A/moved"]).await;
+}
+
+#[tokio::test]
+async fn a_shared_trash_folder_is_swept_once_per_sweep() {
+    let Some(t) = app().await else { return };
+    local_conn(&t, "One", "shared").await;
+    local_conn(&t, "Two", "shared").await;
+    let orphan = t.dir.path().join("local/shared/.strata-trash/876543");
+    std::fs::create_dir_all(&orphan).unwrap();
+    assert_eq!(strata_server::trash::reconcile(&t.st).await.unwrap(), 0);
+    assert!(orphan.exists());
+    assert_eq!(strata_server::trash::reconcile(&t.st).await.unwrap(), 1);
+    assert!(!orphan.exists());
+}
+
 #[tokio::test]
 async fn orphan_trash_folders_are_set_aside_and_doomed_ones_removed() {
     let Some(t) = app().await else { return };
@@ -1225,4 +1495,22 @@ async fn keep_going_reports_each_path_of_a_batch_delete() {
         .await;
     assert_eq!(status, 404);
     assert_eq!(t.download("B/d.txt").await, b"d");
+}
+
+/// A restore removes, when it fails, only the folders it made itself: so
+/// `mkdir_made` names those, never one that was there or another writer made.
+#[tokio::test]
+async fn mkdir_made_names_only_the_folders_it_made() {
+    let Some(t) = app().await else { return };
+    let mounts = strata_server::mounts::user_mounts(&t.st, 1).await.unwrap();
+    let m = &mounts[0];
+    t.ok("POST", "/api/files/mkdir", json!({"path": "A"})).await;
+    let made = strata_server::vfs::mkdir_made(&t.st, m, "A/B/C")
+        .await
+        .unwrap();
+    assert_eq!(made, vec!["A/B".to_string(), "A/B/C".to_string()]);
+    let again = strata_server::vfs::mkdir_made(&t.st, m, "A/B/C")
+        .await
+        .unwrap();
+    assert!(again.is_empty());
 }

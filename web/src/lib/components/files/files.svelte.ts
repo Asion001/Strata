@@ -590,10 +590,12 @@ export class FilesController {
     void this.removeItems([e], false, permanent);
   }
 
+  // A pin whose newest version couldn't be stored has no copy to open
+  // offline: it shows as not kept, and ticking it again tries once more.
   async loadPins() {
     if (!session.user) return;
     try {
-      this.pinned = new Set((await (await Recent()).list(session.user.id)).filter((r) => r.pinned).map((r) => r.path));
+      this.pinned = new Set((await (await Recent()).list(session.user.id)).filter((r) => r.pinned && !r.stale).map((r) => r.path));
     } catch {}
   }
   // Uploads go through the offline queue (they survive going offline, a
