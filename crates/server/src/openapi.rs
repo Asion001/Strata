@@ -30,6 +30,7 @@ use crate::mounts::{CreateReq as MountInput, Mount};
 use crate::shares::{CreateReq as ShareInput, Share, UnlockReq};
 use crate::trash::Item as TrashItem;
 use crate::uploads::{ChunkSpec, CommitReq, CreateReq as UploadInput};
+use crate::versions::Version;
 use crate::vfs::{Entry, SearchHit};
 
 // ---------------------------------------------------------------- schemas
@@ -199,6 +200,15 @@ pub struct SavedBody {
     pub size: i64,
     pub mtime: DateTime<Utc>,
     pub etag: String,
+}
+
+/// A file's earlier versions.
+#[derive(Serialize, ToSchema)]
+pub struct VersionsBody {
+    /// Newest first.
+    pub versions: Vec<Version>,
+    /// False where the storage keeps no versions (raw folders).
+    pub supported: bool,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -426,6 +436,34 @@ fn purge_trash_item() {}
 #[utoipa::path(post, path = "/api/trash/empty", tag = "trash", responses(
     (status = 200, body = PurgedBody), (status = 409, body = ErrorBody)))]
 fn empty_trash() {}
+#[utoipa::path(get, path = "/api/files/versions", tag = "versions",
+    params(("path" = String, Query)),
+    responses((status = 200, body = VersionsBody), (status = 400, description = "A folder", body = ErrorBody),
+        (status = 404, body = ErrorBody), (status = 503, body = ErrorBody)))]
+fn list_versions() {}
+#[utoipa::path(get, path = "/api/files/versions/{id}/content", tag = "versions",
+    params(("id" = i64, Path), ("path" = String, Query), ("download" = Option<String>, Query, description = "1: as an attachment"),
+        ("Range" = Option<String>, Header, description = "One byte range (bytes=a-b, a-, -n)"),
+        ("If-Range" = Option<String>, Header), ("If-None-Match" = Option<String>, Header)),
+    responses((status = 200, description = "The version's bytes, as their sniffed type", content_type = "*/*", body = Binary),
+        (status = 206, description = "A byte range", content_type = "*/*", body = Binary),
+        (status = 304, description = "Not modified"),
+        (status = 404, body = ErrorBody),
+        (status = 416, description = "Range not satisfiable"),
+        (status = 503, body = ErrorBody)))]
+fn get_version_content() {}
+#[utoipa::path(post, path = "/api/files/versions/{id}/restore", tag = "versions",
+    params(("id" = i64, Path), ("path" = String, Query),
+        ("If-Match" = Option<String>, Header, description = "Only if the file is still at this version")),
+    responses((status = 200, description = "The file's new version (the old content is now a version)", body = SavedBody),
+        (status = 403, description = "Read-only storage", body = ErrorBody), (status = 404, body = ErrorBody),
+        (status = 409, body = ErrorBody), (status = 412, body = ErrorBody), (status = 503, body = ErrorBody)))]
+fn restore_version() {}
+#[utoipa::path(delete, path = "/api/files/versions/{id}", tag = "versions",
+    params(("id" = i64, Path), ("path" = String, Query)),
+    responses((status = 200, body = EmptyBody), (status = 403, description = "Read-only storage", body = ErrorBody),
+        (status = 404, body = ErrorBody), (status = 503, body = ErrorBody)))]
+fn delete_version() {}
 #[utoipa::path(get, path = "/api/search", tag = "files",
     params(("q" = String, Query), ("limit" = Option<i64>, Query)), responses((status = 200, body = SearchBody)))]
 fn search() {}
@@ -643,6 +681,7 @@ fn links(id: &str, op: &mut Operation) {
         list_mounts, create_mount, delete_mount, scan_mount,
         list_files, stat_file, get_content, put_content, thumbnail, get_image, mkdir, move_file, copy_file, delete_files, search,
         list_trash, restore_trash_item, purge_trash_item, empty_trash,
+        list_versions, get_version_content, restore_version, delete_version,
         create_upload, upload_status, cancel_upload, put_chunk, commit_upload,
         changes, websocket,
         list_shares, create_share, delete_share,
@@ -654,6 +693,7 @@ fn links(id: &str, op: &mut Operation) {
         (name = "health"), (name = "auth"), (name = "admin", description = "Administrators only"),
         (name = "connections", description = "Storage connections"), (name = "mounts"), (name = "files"),
         (name = "trash", description = "Deleted items, kept for a while"),
+        (name = "versions", description = "Earlier contents of files on hashed storage (kept across renames, moves within the same storage and the trash)"),
         (name = "uploads", description = "Resumable, chunked uploads"), (name = "changes"), (name = "shares"),
         (name = "public", description = "Share links (no session)"),
     )

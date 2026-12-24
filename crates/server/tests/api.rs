@@ -1163,6 +1163,7 @@ fn state_dir_inside_storage_base_is_refused() {
         raw_background_rescan: true,
         probe_secs: 60,
         trash_days: 30,
+        versions_max_days: 365,
         busy_wait_ms: 60_000,
         preview_workers: 2,
         preview_cache_mb: 1024,

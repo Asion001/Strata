@@ -545,7 +545,7 @@ pub const MAX_EDIT_BYTES: usize = 5 * 1024 * 1024;
 
 /// One ETag from an If-Match / If-None-Match value (`W/` and lists are not
 /// meaningful for our strong, single-version tags).
-fn single_etag(v: &HeaderValue) -> ApiResult<String> {
+pub(crate) fn single_etag(v: &HeaderValue) -> ApiResult<String> {
     let s = v
         .to_str()
         .map_err(|_| bad("invalid precondition header"))?
