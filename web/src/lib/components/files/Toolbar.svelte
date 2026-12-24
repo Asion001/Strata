@@ -14,10 +14,12 @@
   let { c }: { c: FilesController } = $props();
   let fileInput: HTMLInputElement;
   let folderInput: HTMLInputElement;
-  // (Also from the folder's right-click menu.)
+  let photoInput: HTMLInputElement;
+  // (Also from the folder's menu, and on a phone its "+" button.)
   $effect(() => {
     c.chooseFiles = () => fileInput.click();
     c.chooseFolder = () => folderInput.click();
+    c.takePhoto = () => photoInput.click();
   });
 </script>
 
@@ -34,10 +36,12 @@
       <button type="button" class={cn(buttonClass('ghost', 'icon'), 'size-7', c.view === 'list' && 'bg-accent text-foreground')} aria-pressed={c.view === 'list'} aria-label="List view" onclick={() => c.setView('list')}><ListIcon /></button>
       <button type="button" class={cn(buttonClass('ghost', 'icon'), 'size-7', c.view === 'grid' && 'bg-accent text-foreground')} aria-pressed={c.view === 'grid'} aria-label="Grid view" onclick={() => c.setView('grid')}><LayoutGridIcon /></button>
     </div>
-    <Button variant="outline" size="icon" aria-label="New folder" title="New folder" onclick={c.newFolder}><FolderPlusIcon /></Button>
-    <Button variant="outline" size="icon" aria-label="Upload a folder" title="Upload a folder" onclick={() => folderInput.click()}><FolderUpIcon /></Button>
-    <Button onclick={() => fileInput.click()}><UploadIcon /><span class="max-sm:sr-only">Upload</span></Button>
+    <!-- (On a phone these are on the "+" button, in reach of a thumb.) -->
+    <Button variant="outline" size="icon" class="max-sm:hidden" aria-label="New folder" title="New folder" onclick={c.newFolder}><FolderPlusIcon /></Button>
+    <Button variant="outline" size="icon" class="max-sm:hidden" aria-label="Upload a folder" title="Upload a folder" onclick={() => folderInput.click()}><FolderUpIcon /></Button>
+    <Button class="max-sm:hidden" onclick={() => fileInput.click()}><UploadIcon />Upload</Button>
   </div>
   <input bind:this={fileInput} type="file" multiple hidden onchange={(e) => { c.enqueue(e.currentTarget.files!); e.currentTarget.value = ''; }} />
+  <input bind:this={photoInput} type="file" accept="image/*,video/*" capture="environment" hidden onchange={(e) => { c.enqueue(e.currentTarget.files!); e.currentTarget.value = ''; }} />
   <input bind:this={folderInput} type="file" webkitdirectory hidden onchange={(e) => { c.enqueue(e.currentTarget.files!); e.currentTarget.value = ''; }} />
 </header>

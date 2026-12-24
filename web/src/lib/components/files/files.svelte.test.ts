@@ -70,6 +70,48 @@ beforeEach(() => {
 });
 
 describe('files controller', () => {
+  it('tells a missing folder apart from a failed load, and a retry clears both', async () => {
+    const base = handler;
+    handler = (call) => {
+      if (call.url.includes('path=Gone')) throw new ApiError(404, 'not found');
+      if (call.url.includes('path=Down')) throw new ApiError(502, 'bad gateway');
+      return base(call);
+    };
+    const { c, stop } = setup('/?p=Gone');
+    await vi.waitFor(() => expect(c.error).toBe('not found'));
+    expect(c.missing).toBe(true);
+    await c.load('Down');
+    expect([c.error, c.missing]).toEqual(['bad gateway', false]);
+    await c.load('A');
+    expect([c.error, c.missing]).toEqual(['', false]);
+    stop();
+  });
+
+  it('keyboard focus that lands in a folder follows its restored scroll, once', async () => {
+    const { c, stop } = setup();
+    await vi.waitFor(() => expect(c.listedPath).toBe('A'));
+    c.listFocused = true;
+    c.focus = 'a';
+    listing.B = [file('x'), file('y'), file('z')];
+    await c.load('B');
+    expect(c.focus).toBe('x');
+    c.scrolledTo(2);
+    expect(c.focus).toBe('z');
+    c.focus = 'x';
+    c.scrolledTo(1);
+    expect(c.focus).toBe('x');
+    stop();
+  });
+
+  it('keeps each folder\'s scroll by view and path', async () => {
+    const { c, stop } = setup();
+    await vi.waitFor(() => expect(c.listedPath).toBe('A'));
+    expect(c.scrollKey).toBe(`${c.view}:A`);
+    await c.load('B');
+    expect(c.scrollKey).toBe(`${c.view}:B`);
+    stop();
+  });
+
   it('never lets a stale listing replace a newer one', async () => {
     const { c, stop } = setup();
     await vi.waitFor(() => expect(c.listedPath).toBe('A'));
@@ -84,6 +126,20 @@ describe('files controller', () => {
     await first;
     expect(c.listedPath).toBe('B');
     expect(c.entries.map((e) => e.name)).toEqual(['x']);
+    stop();
+  });
+
+  it('fetches the placeholders of a folder with images, once, and keeps them per folder', async () => {
+    listing.P = [file('p.jpg'), file('notes.txt')];
+    const base = handler;
+    handler = (call) => (call.url.startsWith('/api/files/placeholders') ? { hashes: { 'p.jpg': 'YJqGPQw7sFlslqhFafSE+Q6oJ1h2iHB2Rw' } } : base(call));
+    const { c, stop } = setup('/?p=P');
+    await vi.waitFor(() => expect(c.placeholders.get('p.jpg')).toMatch(/^data:image\/png/));
+    expect(calls.filter((x) => x.url.startsWith('/api/files/placeholders')).map((x) => x.url)).toEqual(['/api/files/placeholders?path=P']);
+    // A folder without images asks for none, and drops the last folder's.
+    await c.load('A');
+    expect(c.placeholders.size).toBe(0);
+    expect(calls.filter((x) => x.url.startsWith('/api/files/placeholders'))).toHaveLength(1);
     stop();
   });
 

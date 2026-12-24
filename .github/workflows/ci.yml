@@ -351,6 +351,11 @@ jobs:
           done
           cat "$RUNNER_TEMP/strata.log"
           exit 1
+      # The WebDAV the phone apps use, against a general conformance suite.
+      - name: WebDAV conformance (litmus)
+        run: |
+          sudo apt-get install -y -qq litmus
+          scripts/webdav-check.sh http://127.0.0.1:8080 admin "$RUNNER_TEMP/e2e-password"
       - name: Playwright (Chromium; WebKit for media playback and offline)
         working-directory: web
         env:
@@ -358,7 +363,7 @@ jobs:
           STRATA_E2E_USER: admin
         run: |
           STRATA_E2E_PASSWORD=$(cat "$RUNNER_TEMP/e2e-password") \
-            npx playwright test --project=chromium --project=webkit-media --project=webkit-offline --trace retain-on-failure --reporter=list,html,github
+            npx playwright test --project=chromium --project=webkit-media --project=webkit-offline --project=webkit-phone --trace retain-on-failure --reporter=list,html,github
       - name: Server log
         if: failure()
         run: cat "$RUNNER_TEMP/strata.log"

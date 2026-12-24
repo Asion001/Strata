@@ -472,3 +472,127 @@ async fn addresses_follow_how_the_site_is_served() {
         .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 }
+
+/// A QR code for the test's user: (its id, the server, user and password in it).
+async fn code(t: &TestApp) -> (i64, String, String, String) {
+    let (s, b, _) = t
+        .raw(
+            "POST",
+            "/api/app-passwords",
+            Body::empty(),
+            &[("host", "cloud.example.com")],
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let v: Value = serde_json::from_slice(&b).unwrap();
+    let link = v["link"].as_str().unwrap();
+    // (The iOS app reads the parts by position.)
+    let rest = link.strip_prefix("nc://login/user:").unwrap();
+    let (user, rest) = rest.split_once("&password:").unwrap();
+    let (password, server) = rest.split_once("&server:").unwrap();
+    (
+        v["id"].as_i64().unwrap(),
+        server.into(),
+        user.into(),
+        password.into(),
+    )
+}
+
+#[tokio::test]
+async fn a_scanned_code_signs_in() {
+    let Some(t) = app().await else { return };
+    let list = async || t.ok("GET", "/api/app-passwords", Value::Null).await;
+    let me = "/ocs/v2.php/cloud/user?format=json";
+    let (id, server, user, pw) = code(&t).await;
+    assert_eq!(
+        (server.as_str(), user.as_str()),
+        ("http://cloud.example.com", "admin")
+    );
+    assert_eq!(list().await, json!([]), "only once an app has it");
+
+    let (s, _, _) = nc(&t, "GET", me, Some(("admin", &pw)), "").await;
+    assert_eq!(s, StatusCode::OK);
+    let v = list().await;
+    assert_eq!((&v[0]["id"], v.as_array().unwrap().len()), (&json!(id), 1));
+    assert_eq!(v[0]["name"], "Nextcloud for iOS");
+    // An app that asks for an app password is told it has one.
+    let ask = "/ocs/v2.php/core/getapppassword";
+    let (s, _, _) = nc(&t, "GET", ask, Some(("admin", &pw)), "").await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _, _) = nc(&t, "GET", ask, None, "").await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    // In use, it lasts, and closing the code leaves it alone.
+    let gone = format!("/api/app-passwords/{id}");
+    t.ok("DELETE", &format!("{gone}?unused=true"), Value::Null)
+        .await;
+    let (s, _, _) = nc(&t, "GET", me, Some(("admin", &pw)), "").await;
+    assert_eq!(s, StatusCode::OK);
+    t.ok("DELETE", &gone, Value::Null).await;
+    let (s, _, _) = nc(&t, "GET", me, Some(("admin", &pw)), "").await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn an_unused_code_ends() {
+    let Some(mut t) = app().await else { return };
+    let me = "/ocs/v2.php/cloud/user?format=json";
+    // Closed.
+    let (id, _, _, pw) = code(&t).await;
+    t.ok(
+        "DELETE",
+        &format!("/api/app-passwords/{id}?unused=true"),
+        Value::Null,
+    )
+    .await;
+    let (s, _, _) = nc(&t, "GET", me, Some(("admin", &pw)), "").await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    // Left open too long, and cleared up by the next one.
+    let (id, _, _, pw) = code(&t).await;
+    sqlx::query("UPDATE app_passwords SET expires_at = now() - interval '1 second' WHERE id = $1")
+        .bind(id)
+        .execute(&t.st.db)
+        .await
+        .unwrap();
+    let (s, _, _) = nc(&t, "GET", me, Some(("admin", &pw)), "").await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    code(&t).await;
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM app_passwords")
+        .fetch_one(&t.st.db)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    // No longer than the session it is made in.
+    sqlx::query("UPDATE sessions SET expires_at = now() + interval '1 minute'")
+        .execute(&t.st.db)
+        .await
+        .unwrap();
+    let (id, _, _, _) = code(&t).await;
+    let same: bool = sqlx::query_scalar(
+        "SELECT p.expires_at = s.expires_at FROM app_passwords p
+         JOIN sessions s ON s.token_hash = p.session_hash WHERE p.id = $1",
+    )
+    .bind(id)
+    .fetch_one(&t.st.db)
+    .await
+    .unwrap();
+    assert!(same);
+    // Signing out ends the codes made in that session, not the apps.
+    let mine = connect(&t).await;
+    let (_, _, _, used) = code(&t).await;
+    let (s, _, _) = nc(&t, "GET", me, Some(("admin", &used)), "").await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, _, _, open) = code(&t).await;
+    t.ok("POST", "/api/auth/logout", Value::Null).await;
+    for (pw, want) in [(&mine, 200), (&used, 200), (&open, 401)] {
+        let (s, _, _) = nc(&t, "GET", me, Some(("admin", pw)), "").await;
+        assert_eq!(s.as_u16(), want);
+    }
+    // An app password can't make more of them.
+    let pw = mine;
+    let (s, _, _) = nc(&t, "POST", "/api/app-passwords", Some(("admin", &pw)), "").await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    t.cookie = None;
+    let (s, _) = t.json("POST", "/api/app-passwords", Value::Null).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}

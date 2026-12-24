@@ -17,7 +17,7 @@ mod write;
 
 use axum::Router;
 use axum::extract::FromRequestParts;
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, HOST, WWW_AUTHENTICATE};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, HOST, USER_AGENT, WWW_AUTHENTICATE};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
@@ -59,6 +59,10 @@ pub fn router() -> Router<AppState> {
                 &format!("{base}/core/apppassword"),
                 delete(ocs::delete_app_password),
             )
+            .route(
+                &format!("{base}/core/getapppassword"),
+                get(ocs::get_app_password),
+            )
             .route(&format!("{base}/{{*rest}}"), any(ocs::unknown));
     }
     r = r
@@ -91,7 +95,11 @@ impl FromRequestParts<AppState> for NcUser {
 
     async fn from_request_parts(parts: &mut Parts, st: &AppState) -> Result<Self, ApiError> {
         let (name, password) = basic(&parts.headers).ok_or(ApiError::Unauthorized)?;
-        app_passwords::verify(st, &name, &password)
+        let client = || {
+            let ua = parts.headers.get(USER_AGENT);
+            app_passwords::client_name(ua.and_then(|v| v.to_str().ok()).unwrap_or(""))
+        };
+        app_passwords::verify(st, &name, &password, client)
             .await?
             .map(|(u, id)| NcUser(u, id))
             .ok_or(ApiError::Unauthorized)
@@ -131,7 +139,7 @@ fn first<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 
 /// The server's own address as the client reached it (`https://host`): the
 /// proxy's word for it if it says, else the Host it passed on.
-fn base_url(st: &AppState, headers: &HeaderMap) -> Result<String, ApiError> {
+pub(crate) fn base_url(st: &AppState, headers: &HeaderMap) -> Result<String, ApiError> {
     let host = first(headers, "x-forwarded-host")
         .or_else(|| first(headers, HOST.as_str()))
         .filter(|h| {

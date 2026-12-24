@@ -25,6 +25,9 @@ written in Rust with a SvelteKit web app that installs as a PWA.
 * **Viewers and editor:** images, video and audio, PDFs with thumbnails and
   search, and a code and text editor whose saves never silently overwrite
   someone else's change.
+* **File history:** hashed mounts keep earlier versions of every file on each
+  save; on raw mounts the Versions tab shows what the storage keeps itself
+  (btrfs and ZFS snapshots, S3 object versions). Download or restore any of them.
 * **Sharing:** share links with password and expiry.
 * **Live updates:** a per-mount change journal pushed to clients over websockets.
 * **Name search**, thumbnails and an installable PWA.
@@ -42,8 +45,9 @@ written in Rust with a SvelteKit web app that installs as a PWA.
   Apache OpenDAL ---- local disk | S3 | FTP
 ```
 
-See [docs/DESIGN.md](docs/DESIGN.md) for how it works and
-[docs/DEPLOY.md](docs/DEPLOY.md) for deployment.
+See [docs/DESIGN.md](docs/DESIGN.md) for how it works,
+[docs/DEPLOY.md](docs/DEPLOY.md) for deployment and
+[docs/MOBILE.md](docs/MOBILE.md) for connecting a phone.
 
 ## Quick start (Docker)
 

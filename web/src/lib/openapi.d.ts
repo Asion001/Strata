@@ -61,7 +61,7 @@ export interface paths {
         };
         get: operations["list_app_passwords"];
         put?: never;
-        post?: never;
+        post: operations["create_app_password"];
         delete?: never;
         options?: never;
         head?: never;
@@ -350,6 +350,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["move_file"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/files/placeholders": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["placeholders"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -832,6 +848,20 @@ export interface components {
              */
             user_id: number;
         };
+        /** @description A new app password, for a QR code. */
+        AppCode: {
+            /** Format: date-time */
+            created_at: string;
+            /**
+             * Format: date-time
+             * @description It ends then, unless an app has used it by that time.
+             */
+            expires_at: string;
+            /** Format: int64 */
+            id: number;
+            /** @description What the code says: the server, the user and the password. */
+            link: string;
+        };
         /** @description An app connected with its own password (never the password itself). */
         AppPassword: {
             /** Format: date-time */
@@ -1158,6 +1188,15 @@ export interface components {
         PathResultBody: {
             path: string;
         };
+        PlaceholdersBody: {
+            /**
+             * @description ThumbHash (base64) by file name, for the folder's images that have one
+             *     (made with their small preview).
+             */
+            hashes: {
+                [key: string]: string;
+            };
+        };
         PurgedBody: {
             /**
              * Format: int64
@@ -1233,6 +1272,11 @@ export interface components {
             password?: string | null;
             path: string;
         };
+        /**
+         * @description Where an earlier version comes from (shown as its label).
+         * @enum {string}
+         */
+        Source: "strata" | "snapshot" | "s3";
         StatBody: {
             etag: string | null;
             is_dir: boolean;
@@ -1307,13 +1351,18 @@ export interface components {
         Version: {
             /**
              * Format: date-time
-             * @description When this content was replaced.
+             * @description When this content was replaced (for a snapshot: when it was taken).
              */
             created_at: string;
-            /** @description The version's ETag, as `/api/files/content` gave it for this content. */
+            /** @description The version's ETag, as its content route gives it. */
             etag: string;
-            /** Format: int64 */
-            id: number;
+            /**
+             * @description Kept by Strata: a number. Kept by the storage: `snap:<set>:<name>` or
+             *     `s3:<version id>`.
+             */
+            id: string;
+            /** @description The snapshot's name, for a snapshot. */
+            label: string | null;
             /**
              * Format: date-time
              * @description The file's modification time while this was its content.
@@ -1321,10 +1370,18 @@ export interface components {
             mtime: string;
             /** Format: int64 */
             size: number;
+            /** @description Who keeps it. Only Strata's own versions can be deleted. */
+            source: components["schemas"]["Source"];
         };
         /** @description A file's earlier versions. */
         VersionsBody: {
-            /** @description False where the storage keeps no versions (raw folders). */
+            /** @description The file's version now (as its content's ETag): a restore's If-Match. */
+            etag: string;
+            keeper: null | components["schemas"]["Source"];
+            /**
+             * @description False where neither Strata nor the storage keeps versions (a raw
+             *     folder without snapshots, a bucket without versioning).
+             */
             supported: boolean;
             /** @description Newest first. */
             versions: components["schemas"]["Version"][];
@@ -1769,9 +1826,86 @@ export interface operations {
             };
         };
     };
-    delete_app_password: {
+    create_app_password: {
         parameters: {
             query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A password for a phone app, to show as a QR code */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppCode"];
+                };
+            };
+            /** @description Bad request (a parameter or the body) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Not allowed (or a cookie request without X-Strata, or a read-only folder or storage) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description In conflict with what is there */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error (details are only logged) */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    delete_app_password: {
+        parameters: {
+            query?: {
+                /** @description Only if it is a QR code no app has used */
+                unused?: boolean;
+            };
             header?: never;
             path: {
                 id: number;
@@ -3938,6 +4072,97 @@ export interface operations {
             };
         };
     };
+    placeholders: {
+        parameters: {
+            query: {
+                /** @description A folder */
+                path: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Placeholders of the folder's images that have one; never makes previews */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlaceholdersBody"];
+                };
+            };
+            /** @description Not modified */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Bad request (a parameter or the body) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Not allowed (or a cookie request without X-Strata, or a read-only folder or storage) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description In conflict with what is there */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error (details are only logged) */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     stat_file: {
         parameters: {
             query?: {
@@ -4206,7 +4431,8 @@ export interface operations {
             };
             header?: never;
             path: {
-                id: number;
+                /** @description A number (Strata's), snap:<set>:<name> or s3:<version id> */
+                id: string;
             };
             cookie?: never;
         };
@@ -4220,7 +4446,7 @@ export interface operations {
                     "application/json": components["schemas"]["EmptyBody"];
                 };
             };
-            /** @description Bad request (a parameter or the body) */
+            /** @description A version the storage keeps (only Strata's own can be removed) */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -4297,7 +4523,8 @@ export interface operations {
                 "If-None-Match"?: string | null;
             };
             path: {
-                id: number;
+                /** @description A number (Strata's), snap:<set>:<name> or s3:<version id> */
+                id: string;
             };
             cookie?: never;
         };
@@ -4404,17 +4631,20 @@ export interface operations {
                 path: string;
             };
             header?: {
-                /** @description Only if the file is still at this version */
+                /** @description Only if the file is still at this version (`*`: as long as it is there). On storage whose dates can miss a change, refused (412) unless X-Strata-Base-Hash is sent too */
                 "If-Match"?: string | null;
+                /** @description BLAKE3 of the bytes being replaced (raw folders) */
+                "X-Strata-Base-Hash"?: string | null;
             };
             path: {
-                id: number;
+                /** @description A number (Strata's), snap:<set>:<name> or s3:<version id> */
+                id: string;
             };
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            /** @description The file's new version (the old content is now a version) */
+            /** @description The file's new version. Strata's own versions and versioned buckets keep the content it replaced; a snapshot restore doesn't */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -4423,7 +4653,6 @@ export interface operations {
                     "application/json": components["schemas"]["SavedBody"];
                 };
             };
-            /** @description Bad request (a parameter or the body) */
             400: {
                 headers: {
                     [name: string]: unknown;

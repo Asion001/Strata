@@ -9,6 +9,7 @@
   import Input from '$lib/components/ui/input/input.svelte';
   import { manageNav, trashNav, visibleNav } from '$lib/components/shell/nav';
   import { trashShown } from '$lib/trash-info.svelte';
+  import { dataSaver, type SaverChoice } from '$lib/data-saver.svelte';
   import { cardClass, h1Class, h2Class, labelClass, listClass, mutedClass, pageClass } from '$lib/components/ui/styles';
   import ChevronRightIcon from '@lucide/svelte/icons/chevron-right';
   import LogOutIcon from '@lucide/svelte/icons/log-out';
@@ -38,7 +39,11 @@
     if (session.user) await r.trim(session.user.id).catch(() => {});
     toast('Saved.', 'success');
   }
-
+  const saverChoices: { value: SaverChoice; label: string }[] = [
+    { value: 'auto', label: 'Auto' },
+    { value: 'on', label: 'On' },
+    { value: 'off', label: 'Off' }
+  ];
 </script>
 
 <div class={pageClass}>
@@ -70,6 +75,23 @@
     <p class={mutedClass}>The 50 most recently opened files under 20 MB, and the ones you keep offline, up to this much. Signing out removes them.</p>
     <div><Button type="submit" variant="outline">Save</Button></div>
   </form>
+
+  <h2 class={h2Class}>Data saver</h2>
+  <div class={cn(cardClass, 'grid gap-3 p-4')}>
+    <div role="radiogroup" aria-label="Data saver" class="flex w-fit rounded-md border border-border p-0.5">
+      {#each saverChoices as c (c.value)}
+        <button type="button" role="radio" aria-checked={dataSaver.choice === c.value}
+          class={cn('rounded px-3 py-1 text-sm', dataSaver.choice === c.value ? 'bg-accent font-medium' : 'text-muted-foreground')}
+          onclick={() => dataSaver.set(c.value)}>{c.label}</button>
+      {/each}
+    </div>
+    <p class={mutedClass}>
+      With data saver on, photos open as previews and their originals load only when you ask, nothing is fetched ahead,
+      and videos wait for you to press play. Auto turns it on when your browser reports a slow or metered connection.
+      This device only.
+      {#if dataSaver.choice === 'auto'}It is {dataSaver.on ? 'on' : 'off'} now.{/if}
+    </p>
+  </div>
 
   <ConnectedApps />
 

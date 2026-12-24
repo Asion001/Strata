@@ -175,7 +175,7 @@ async fn previews_are_immutable_only_for_the_current_version() {
 async fn moved_files_keep_their_previews_and_uploads_warm_them() {
     let Some(t) = app().await else { return };
     t.upload("p/IMG_2.cr2", &cr2(900, 600)).await;
-    let count = |t: &TestApp| walkdir(&t.st.cfg.data_dir.join("previews"));
+    let count = |t: &TestApp| walkdir(&t.st.cfg.data_dir.join("previews"), "webp");
     // the upload made the S preview in the background
     for _ in 0..100 {
         if count(&t) >= 1 {
@@ -184,6 +184,9 @@ async fn moved_files_keep_their_previews_and_uploads_warm_them() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert_eq!(count(&t), 1, "warmed after upload");
+    // with its placeholder beside it
+    let dir = t.st.cfg.data_dir.join("previews");
+    assert_eq!(walkdir(&dir, "th"), 1);
     t.ok(
         "POST",
         "/api/files/move",
@@ -202,16 +205,18 @@ async fn moved_files_keep_their_previews_and_uploads_warm_them() {
     assert_eq!(count(&t), 1, "same content, same cached preview");
 }
 
-fn walkdir(d: &std::path::Path) -> usize {
+/// How many files with extension `ext` are under `d`.
+fn walkdir(d: &std::path::Path, ext: &str) -> usize {
     std::fs::read_dir(d)
         .into_iter()
         .flatten()
         .flatten()
         .map(|e| {
-            if e.path().is_dir() {
-                walkdir(&e.path())
+            let p = e.path();
+            if p.is_dir() {
+                walkdir(&p, ext)
             } else {
-                1
+                usize::from(p.extension().is_some_and(|x| x == ext))
             }
         })
         .sum()
@@ -261,4 +266,62 @@ fn raf() -> Vec<u8> {
     b[88..92].copy_from_slice(&(j.len() as u32).to_be_bytes());
     b.extend(j);
     b
+}
+
+#[tokio::test]
+async fn folders_list_the_placeholders_of_their_images() {
+    use base64::Engine;
+    let Some(mut t) = app().await else { return };
+    t.upload("pics/a.jpg", &jpeg(640, 480)).await;
+    t.upload("pics/notes.txt", b"text").await;
+    let (s, _, _) = t
+        .raw(
+            "GET",
+            "/api/files/thumb?path=pics/a.jpg&tier=s",
+            Body::empty(),
+            &[],
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let uri = "/api/files/placeholders?path=pics";
+    let (s, b, h) = t.raw("GET", uri, Body::empty(), &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h["cache-control"], "private, no-cache");
+    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    let hashes = v["hashes"].as_object().unwrap();
+    let a = base64::engine::general_purpose::STANDARD
+        .decode(hashes["a.jpg"].as_str().unwrap())
+        .unwrap();
+    assert!(
+        (5..=40).contains(&a.len()),
+        "a ThumbHash: {} bytes",
+        a.len()
+    );
+    assert!(!hashes.contains_key("notes.txt"));
+    // Unchanged: 304.
+    let etag = h["etag"].to_str().unwrap().to_string();
+    let (s, b, _) = t
+        .raw("GET", uri, Body::empty(), &[("if-none-match", &etag)])
+        .await;
+    assert_eq!(s, StatusCode::NOT_MODIFIED);
+    assert!(b.is_empty());
+    // Not a folder of this user's.
+    let (s, _, _) = t
+        .raw(
+            "GET",
+            "/api/files/placeholders?path=nope",
+            Body::empty(),
+            &[],
+        )
+        .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    t.ok(
+        "POST",
+        "/api/admin/users",
+        json!({"username": "bob", "password": "bobpassword"}),
+    )
+    .await;
+    t.login("bob", "bobpassword").await;
+    let (s, b, _) = t.raw("GET", uri, Body::empty(), &[]).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{}", String::from_utf8_lossy(&b));
 }

@@ -13,8 +13,13 @@
     src,
     file,
     owner,
-    name
-  }: { kind: 'video' | 'audio'; src: string; file: string | null; owner: number | null; name: string } = $props();
+    name,
+    saver = false
+  }: {
+    kind: 'video' | 'audio'; src: string; file: string | null; owner: number | null; name: string;
+    /** Data saver: nothing is fetched until play is pressed. */
+    saver?: boolean;
+  } = $props();
 
   let el = $state<HTMLMediaElement>();
   let lastSaved = 0;
@@ -49,11 +54,11 @@
 
 {#if kind === 'video'}
   <!-- svelte-ignore a11y_media_has_caption -->
-  <video bind:this={el} {src} controls autoplay playsinline preload="metadata" aria-label={name}
+  <video bind:this={el} {src} controls autoplay={!saver} playsinline preload={saver ? 'none' : 'metadata'} aria-label={name}
     onloadedmetadata={restore} ontimeupdate={() => save()} onpause={() => save(true)}
     onplay={() => (ended = false)} onended={finished}></video>
 {:else}
-  <audio bind:this={el} {src} controls autoplay preload="metadata" aria-label={name}
+  <audio bind:this={el} {src} controls autoplay={!saver} preload={saver ? 'none' : 'metadata'} aria-label={name}
     onloadedmetadata={restore} ontimeupdate={() => save()} onpause={() => save(true)}
     onplay={() => (ended = false)} onended={finished}></audio>
 {/if}

@@ -20,7 +20,7 @@ use utoipa::openapi::security::{
 use utoipa::openapi::{ContentBuilder, OpenApi as Doc, RefOr, ResponseBuilder};
 use utoipa::{Modify, OpenApi, ToSchema};
 
-use crate::app_passwords::{AllowReq, AppPassword};
+use crate::app_passwords::{AllowReq, AppCode, AppPassword};
 use crate::auth::{ChangePasswordReq, CreateUserReq, LoginReq, SetPasswordReq, User};
 use crate::connections::{ConnectionView, TestReq, UpsertReq};
 use crate::error::Existing;
@@ -158,6 +158,13 @@ pub struct ConnectionDeletedBody {
 }
 
 #[derive(Serialize, ToSchema)]
+pub struct PlaceholdersBody {
+    /// ThumbHash (base64) by file name, for the folder's images that have one
+    /// (made with their small preview).
+    pub hashes: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Serialize, ToSchema)]
 pub struct DeletedBody {
     pub deleted: i64,
     /// How many of them went to the trash.
@@ -207,8 +214,13 @@ pub struct SavedBody {
 pub struct VersionsBody {
     /// Newest first.
     pub versions: Vec<Version>,
-    /// False where the storage keeps no versions (raw folders).
+    /// False where neither Strata nor the storage keeps versions (a raw
+    /// folder without snapshots, a bucket without versioning).
     pub supported: bool,
+    /// Who keeps this file's versions (none where `supported` is false).
+    pub keeper: Option<crate::snapshots::Source>,
+    /// The file's version now (as its content's ETag): a restore's If-Match.
+    pub etag: String,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -304,7 +316,11 @@ fn change_password() {}
 
 #[utoipa::path(get, path = "/api/app-passwords", tag = "auth", responses((status = 200, body = Vec<AppPassword>)))]
 fn list_app_passwords() {}
-#[utoipa::path(delete, path = "/api/app-passwords/{id}", tag = "auth", params(("id" = i64, Path)), responses(
+#[utoipa::path(post, path = "/api/app-passwords", tag = "auth", responses(
+    (status = 200, description = "A password for a phone app, to show as a QR code", body = AppCode)))]
+fn create_app_password() {}
+#[utoipa::path(delete, path = "/api/app-passwords/{id}", tag = "auth", params(("id" = i64, Path),
+    ("unused" = Option<bool>, Query, description = "Only if it is a QR code no app has used")), responses(
     (status = 200, description = "That app is signed out", body = EmptyBody)))]
 fn delete_app_password() {}
 #[utoipa::path(get, path = "/api/connect/{flow}", tag = "auth", params(("flow" = String, Path)), responses(
@@ -401,6 +417,11 @@ fn put_content() {}
     responses((status = 200, content_type = "image/webp", body = Binary), (status = 304, description = "Not modified"),
         (status = 503, body = ErrorBody)))]
 fn thumbnail() {}
+#[utoipa::path(get, path = "/api/files/placeholders", tag = "files",
+    params(("path" = String, Query, description = "A folder")),
+    responses((status = 200, description = "Placeholders of the folder's images that have one; never makes previews", body = PlaceholdersBody),
+        (status = 304, description = "Not modified"), (status = 404, body = ErrorBody), (status = 503, body = ErrorBody)))]
+fn placeholders() {}
 #[utoipa::path(get, path = "/api/files/image", tag = "files", params(("path" = Option<String>, Query)), responses((status = 409, description = "The file changed while being read", body = ErrorBody), 
     (status = 200, description = "The file, as an image (SVG too)", content_type = "image/*", body = Binary),
     (status = 304, description = "Not modified"), (status = 503, body = ErrorBody)))]
@@ -438,7 +459,7 @@ fn empty_trash() {}
         (status = 404, body = ErrorBody), (status = 503, body = ErrorBody)))]
 fn list_versions() {}
 #[utoipa::path(get, path = "/api/files/versions/{id}/content", tag = "versions",
-    params(("id" = i64, Path), ("path" = String, Query), ("download" = Option<String>, Query, description = "1: as an attachment"),
+    params(("id" = String, Path, description = "A number (Strata's), snap:<set>:<name> or s3:<version id>"), ("path" = String, Query), ("download" = Option<String>, Query, description = "1: as an attachment"),
         ("Range" = Option<String>, Header, description = "One byte range (bytes=a-b, a-, -n)"),
         ("If-Range" = Option<String>, Header), ("If-None-Match" = Option<String>, Header)),
     responses((status = 200, description = "The version's bytes, as their sniffed type", content_type = "*/*", body = Binary),
@@ -449,15 +470,19 @@ fn list_versions() {}
         (status = 503, body = ErrorBody)))]
 fn get_version_content() {}
 #[utoipa::path(post, path = "/api/files/versions/{id}/restore", tag = "versions",
-    params(("id" = i64, Path), ("path" = String, Query),
-        ("If-Match" = Option<String>, Header, description = "Only if the file is still at this version")),
-    responses((status = 200, description = "The file's new version (the old content is now a version)", body = SavedBody),
+    params(("id" = String, Path, description = "A number (Strata's), snap:<set>:<name> or s3:<version id>"), ("path" = String, Query),
+        ("If-Match" = Option<String>, Header, description = "Only if the file is still at this version (`*`: as long as it is there). On storage whose dates can miss a change, refused (412) unless X-Strata-Base-Hash is sent too"),
+        ("X-Strata-Base-Hash" = Option<String>, Header, description = "BLAKE3 of the bytes being replaced (raw folders)")),
+    responses((status = 200, description = "The file's new version. Strata's own versions and versioned buckets keep the content it replaced; a snapshot restore doesn't", body = SavedBody),
+        (status = 400, body = ErrorBody),
         (status = 403, description = "Read-only storage", body = ErrorBody), (status = 404, body = ErrorBody),
         (status = 409, body = ErrorBody), (status = 412, body = ErrorBody), (status = 503, body = ErrorBody)))]
 fn restore_version() {}
 #[utoipa::path(delete, path = "/api/files/versions/{id}", tag = "versions",
-    params(("id" = i64, Path), ("path" = String, Query)),
-    responses((status = 200, body = EmptyBody), (status = 403, description = "Read-only storage", body = ErrorBody),
+    params(("id" = String, Path, description = "A number (Strata's), snap:<set>:<name> or s3:<version id>"), ("path" = String, Query)),
+    responses((status = 200, body = EmptyBody),
+        (status = 400, description = "A version the storage keeps (only Strata's own can be removed)", body = ErrorBody),
+        (status = 403, description = "Read-only storage", body = ErrorBody),
         (status = 404, body = ErrorBody), (status = 503, body = ErrorBody)))]
 fn delete_version() {}
 #[utoipa::path(get, path = "/api/search", tag = "files",
@@ -671,11 +696,11 @@ fn links(id: &str, op: &mut Operation) {
     info(title = "Strata API", description = "The HTTP API of Strata, a self-hosted file cloud.", license(name = "AGPL-3.0-or-later")),
     paths(
         healthz, health, openapi_json,
-        login, logout, me, change_password, list_app_passwords, delete_app_password, connect_info, connect_allow,
+        login, logout, me, change_password, list_app_passwords, create_app_password, delete_app_password, connect_info, connect_allow,
         list_users, create_user, delete_user, set_user_password,
         list_connections, create_connection, test_connection, get_connection, update_connection, delete_connection, probe_connection,
         list_mounts, create_mount, delete_mount, scan_mount,
-        list_files, stat_file, get_content, put_content, thumbnail, get_image, mkdir, move_file, copy_file, delete_files, search,
+        list_files, stat_file, get_content, put_content, thumbnail, placeholders, get_image, mkdir, move_file, copy_file, delete_files, search,
         list_trash, restore_trash_item, purge_trash_item, empty_trash,
         list_versions, get_version_content, restore_version, delete_version,
         create_upload, upload_status, cancel_upload, put_chunk, commit_upload,
@@ -689,7 +714,7 @@ fn links(id: &str, op: &mut Operation) {
         (name = "health"), (name = "auth"), (name = "admin", description = "Administrators only"),
         (name = "connections", description = "Storage connections"), (name = "mounts"), (name = "files"),
         (name = "trash", description = "Deleted items, kept for a while"),
-        (name = "versions", description = "Earlier contents of files on hashed storage (kept across renames, moves within the same storage and the trash)"),
+        (name = "versions", description = "Earlier contents of files: kept by Strata on hashed storage (across renames, moves within the same storage and the trash), or by the storage itself on raw folders (btrfs/ZFS snapshots, S3 object versions; read-only)"),
         (name = "uploads", description = "Resumable, chunked uploads"), (name = "changes"), (name = "shares"),
         (name = "public", description = "Share links (no session)"),
     )
