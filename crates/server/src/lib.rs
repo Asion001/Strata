@@ -23,6 +23,7 @@ pub mod shares;
 pub mod state;
 pub mod trash;
 pub mod uploads;
+pub mod versions;
 pub mod vfs;
 
 pub use config::Config;

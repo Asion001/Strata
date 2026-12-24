@@ -23,11 +23,12 @@ pub fn spawn(st: AppState) {
 /// The hourly maintenance run (`spawn`), in order: settle trash moves a crash
 /// interrupted, then replaces a crash interrupted (part of a move is shown
 /// again), purge expired trash (before GC, so its blobs can go in this run),
-/// prune the journal, then GC.
+/// thin out file versions (also before GC), prune the journal, then GC.
 pub async fn hourly(st: &AppState) {
     report("trash reconcile", crate::trash::reconcile(st).await);
     report("replace reconcile", crate::conflicts::reconcile(st).await);
     report("trash purge", crate::trash::purge_expired(st).await);
+    report("version prune", crate::versions::prune(st).await);
     report("journal prune", crate::journal::prune(st).await.map(|()| 0));
     report("gc", gc(st, st.cfg.gc_grace_hours).await);
 }
@@ -107,11 +108,12 @@ async fn gc_volume(
     sweep(st, vid, grace_hours, &store, marked).await
 }
 
-/// Old and unreferenced (by files, pending uploads or the trash).
+/// Old and unreferenced (by files, pending uploads, the trash or versions).
 const UNREFERENCED: &str = "b.volume_id = $1 AND b.created_at < now() - make_interval(hours => $2)
        AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.volume_id = $1 AND n.chunks @> ARRAY[b.hash])
        AND NOT EXISTS (SELECT 1 FROM uploads u WHERE u.volume_id = $1 AND u.chunks @> ARRAY[b.hash])
-       AND NOT EXISTS (SELECT 1 FROM trash_nodes t WHERE t.volume_id = $1 AND t.chunks @> ARRAY[b.hash])";
+       AND NOT EXISTS (SELECT 1 FROM trash_nodes t WHERE t.volume_id = $1 AND t.chunks @> ARRAY[b.hash])
+       AND NOT EXISTS (SELECT 1 FROM file_versions v WHERE v.volume_id = $1 AND v.chunks @> ARRAY[b.hash])";
 
 /// GC step 1 for one volume: mark old, unreferenced blobs `deleting` and
 /// commit. Returns their hashes. (Public for tests of what happens between

@@ -1267,6 +1267,9 @@ pub enum Expect {
     Present,
     /// The file must not exist (`If-None-Match: *`).
     Absent,
+    /// Hashed only: the file must still be this one (`nodes.id`; not another
+    /// file moved or created at its path since), and at `etag` if given.
+    Node { id: i64, etag: Option<String> },
 }
 
 /// How a new version of a file is written.
@@ -1301,6 +1304,13 @@ pub fn check_expect(expect: &Expect, current: Option<&Node>) -> ApiResult<()> {
         (Expect::Any, _) | (Expect::Absent, None) | (Expect::Present, Some(_)) => Ok(()),
         (Expect::Etag { etag, .. }, Some(n)) if *etag == etag_for(n) => Ok(()),
         (Expect::Version(etag), Some(n)) if *etag == etag_for(n) && !is_coarse(n) => Ok(()),
+        (Expect::Node { etag: None, .. }, Some(_)) => Ok(()),
+        (
+            Expect::Node {
+                etag: Some(etag), ..
+            },
+            Some(n),
+        ) if *etag == etag_for(n) => Ok(()),
         (_, cur) => Err(ApiError::PreconditionFailed(cur.map(etag_for))),
     }
 }
@@ -1582,7 +1592,7 @@ pub async fn put_hashed_file_if(
         && !parent.is_empty()
         && !matches!(
             expect,
-            Expect::Etag { .. } | Expect::Version(_) | Expect::Present
+            Expect::Etag { .. } | Expect::Version(_) | Expect::Present | Expect::Node { .. }
         )
     {
         mkdir_in(st, m, parent).await?;
@@ -1594,12 +1604,42 @@ pub async fn put_hashed_file_if(
     if *expect != Expect::Any {
         check_expect(expect, get_node(st, m.volume_id, rel).await?.as_ref())?;
     }
+    if let Expect::Node { id, .. } = expect {
+        let now: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM nodes WHERE volume_id = $1 AND parent = $2 AND name = $3",
+        )
+        .bind(m.volume_id)
+        .bind(parent)
+        .bind(name)
+        .fetch_optional(&st.db)
+        .await?;
+        if now != Some(*id) {
+            return Err(conflict(
+                "another file is at this path now; reload and try again",
+            ));
+        }
+    }
     // Again under the lock (GC or another writer may have run since).
     check_chunks_stored(st, m.volume_id, chunks, sizes).await?;
     let content = manifest_hash(chunks);
     let size: i64 = sizes.iter().sum();
     let mtime = how.mtime.unwrap_or_else(Utc::now);
     let etag = content.hex()[..32].to_string();
+    let mut tx = st.db.begin().await?;
+    // The content this write replaces becomes a version (same transaction:
+    // its blobs stay referenced throughout). Same content: no version.
+    sqlx::query(
+        "INSERT INTO file_versions (volume_id, node_id, size, mtime, etag, content_hash, chunks, chunk_sizes)
+         SELECT volume_id, id, size, mtime, etag, content_hash, chunks, chunk_sizes FROM nodes
+         WHERE volume_id = $1 AND parent = $2 AND name = $3 AND NOT is_dir AND chunks IS NOT NULL
+           AND content_hash IS DISTINCT FROM $4",
+    )
+    .bind(m.volume_id)
+    .bind(parent)
+    .bind(name)
+    .bind(content.0.to_vec())
+    .execute(&mut *tx)
+    .await?;
     let inserted: Option<bool> = sqlx::query_scalar(
         "INSERT INTO nodes (volume_id, parent, name, is_dir, size, mtime, etag, content_hash, chunks, chunk_sizes)
          VALUES ($1, $2, $3, FALSE, $4, $5, $6, $7, $8, $9)
@@ -1618,9 +1658,10 @@ pub async fn put_hashed_file_if(
     .bind(content.0.to_vec())
     .bind(chunks.iter().map(|c| c.0.to_vec()).collect::<Vec<_>>())
     .bind(sizes)
-    .fetch_optional(&st.db)
+    .fetch_optional(&mut *tx)
     .await?;
     let inserted = inserted.ok_or_else(|| conflict("a folder with that name already exists"))?;
+    tx.commit().await?;
     journal::record_volume(
         st,
         m.volume_id,
