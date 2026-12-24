@@ -4,10 +4,12 @@
   import { confirmDialog } from '$lib/dialogs.svelte';
   import { when } from '$lib/format';
   import { toastError } from '$lib/toast.svelte';
+  import ConnectPhone from './ConnectPhone.svelte';
   import Button from '$lib/components/ui/button/button.svelte';
   import { h2Class, listClass, mutedClass, rowClass } from '$lib/components/ui/styles';
 
   let apps = $state<Schemas['AppPassword'][] | null>(null);
+  let adding = $state(false);
   const load = () => call('get', '/api/app-passwords').then((a) => (apps = a), toastError);
   $effect(() => void load());
 
@@ -38,3 +40,10 @@
 {:else if apps}
   <p class={mutedClass}>None yet. An app that signs in to this server shows up here.</p>
 {/if}
+<div class="mt-3">
+  {#if adding}
+    <ConnectPhone onclose={() => (adding = false)} onended={load} />
+  {:else}
+    <Button variant="outline" onclick={() => (adding = true)}>Connect a phone</Button>
+  {/if}
+</div>

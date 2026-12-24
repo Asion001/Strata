@@ -51,3 +51,43 @@ test('another account signs in first, then allows it', async ({ page, request })
   await page.getByRole('button', { name: 'Sign in' }).click();
   await expect(page.getByRole('heading', { name: 'Connect Nextcloud for Android?' })).toBeVisible();
 });
+
+test('a QR code connects a phone, and ends when closed', async ({ page, request }) => {
+  await login(page);
+  await page.goto('/settings');
+  const codes: { link: string }[] = [];
+  page.on('response', async (r) => {
+    if (r.request().method() === 'POST' && r.url().endsWith('/api/app-passwords')) codes.push(await r.json());
+  });
+  const open = page.getByRole('button', { name: 'Connect a phone' });
+  const qr = page.getByRole('img', { name: /QR code/ });
+  const me = (link: string) => {
+    const [, user, password, server] = /^nc:\/\/login\/user:(.+)&password:(.+)&server:(.+)$/.exec(link)!;
+    const pair = Buffer.from(`${user}:${password}`).toString('base64');
+    return request.get(`${server}/ocs/v2.php/cloud/user?format=json`, { headers: { 'user-agent': ua, authorization: `Basic ${pair}` } });
+  };
+
+  await open.click();
+  await expect(qr).toBeVisible();
+  await page.getByRole('button', { name: 'Close' }).click();
+  await expect(qr).toBeHidden();
+  await expect.poll(async () => (await me(codes[0].link)).status()).toBe(401);
+
+  // Leaving the page ends it too.
+  await open.click();
+  await expect(qr).toBeVisible();
+  await page.reload();
+  await expect.poll(async () => (await me(codes[1].link)).status()).toBe(401);
+
+  await open.click();
+  await expect(qr).toBeVisible();
+  await expect.poll(() => codes.length).toBe(3);
+  expect((await me(codes[2].link)).status()).toBe(200);
+  await expect(page.getByText('Nextcloud for Android is connected')).toBeVisible();
+  await expect(qr).toBeHidden();
+  // (Still signed in once the code is gone from the page.)
+  expect((await me(codes[2].link)).status()).toBe(200);
+  await page.getByRole('button', { name: /^Disconnect Nextcloud for Android/ }).first().click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Disconnect' }).click();
+  await expect.poll(async () => (await me(codes[2].link)).status()).toBe(401);
+});

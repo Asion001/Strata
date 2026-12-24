@@ -241,6 +241,8 @@ pub async fn transfer(
     };
     let (m, rel) = mounts::resolve(st, u.id, from).await?;
     let is_dir = rel.is_empty() || vfs::stat(st, &m, &rel).await?.is_dir;
+    // Of a folder, the folder alone if asked so.
+    let alone = copy && is_dir && headers.get("depth").is_some_and(|d| d == "0");
     // (Deleted in the instant after this, it is made again, as in the web
     // app: the item is never left without a place.)
     vfs::check_parent(st, u.id, &to).await?;
@@ -262,7 +264,14 @@ pub async fn transfer(
             }
             let (st, from) = (&state, &from);
             async move {
-                if copy {
+                if alone {
+                    let (m, rel) = mounts::resolve(st, user, &place).await?;
+                    vfs::ensure_writable(st, &m).await?;
+                    if rel.is_empty() || is_there(st, &m, &rel).await? {
+                        return Err(conflict("destination already exists"));
+                    }
+                    vfs::mkdir_if(st, &m, &rel, false).await.map(drop)
+                } else if copy {
                     vfs::copy_path(st, user, from, &place).await
                 } else {
                     vfs::move_path(st, user, from, &place).await
