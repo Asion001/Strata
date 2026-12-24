@@ -8,7 +8,7 @@ use axum::http::header::{self, HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use strata_storage::paths;
+use strata_storage::{Hash, paths};
 
 use crate::auth::AuthUser;
 use crate::conflicts::{self, OnConflict, Source};
@@ -47,9 +47,39 @@ pub async fn list(
 }
 
 /// Read the first bytes of a file, for content sniffing.
-async fn head_bytes(st: &AppState, m: &Mount, rel: &str, node: &Node) -> ApiResult<Vec<u8>> {
+/// Where the bytes `serve_from` sends come from.
+#[derive(Clone, Copy)]
+pub enum Origin<'a> {
+    /// The file as it is.
+    Live,
+    /// An earlier version the storage keeps (`snapshots`).
+    Native(&'a crate::snapshots::NativeVersion),
+}
+
+async fn read(
+    st: &AppState,
+    m: &Mount,
+    rel: &str,
+    node: &Node,
+    origin: Origin<'_>,
+    start: u64,
+    end: u64,
+) -> ApiResult<vfs::ByteStream> {
+    match origin {
+        Origin::Live => vfs::read_stream(st, m, rel, node, start, end).await,
+        Origin::Native(v) => v.read(st, m, start, end).await,
+    }
+}
+
+async fn head_bytes(
+    st: &AppState,
+    m: &Mount,
+    rel: &str,
+    node: &Node,
+    origin: Origin<'_>,
+) -> ApiResult<Vec<u8>> {
     let n = (node.size as u64).min(safe::SNIFF_LEN);
-    let mut s = vfs::read_stream(st, m, rel, node, 0, n).await?;
+    let mut s = read(st, m, rel, node, origin, 0, n).await?;
     let mut out = Vec::with_capacity(n as usize);
     while let Some(b) = s.next().await {
         out.extend_from_slice(&b.map_err(crate::error::read_error)?);
@@ -80,9 +110,16 @@ fn remember_class(st: &AppState, m: &Mount, rel: &str, node: &Node, class: safe:
 
 /// Classify a file's head; only a complete head (min(size, SNIFF_LEN)) may
 /// decide, and be cached, for this version.
-fn classify_head(st: &AppState, m: &Mount, rel: &str, node: &Node, head: &[u8]) -> safe::Class {
+fn classify_head(
+    st: &AppState,
+    m: &Mount,
+    rel: &str,
+    node: &Node,
+    head: &[u8],
+    cache: bool,
+) -> safe::Class {
     let class = safe::classify(&node.name, head);
-    if head.len() as u64 == (node.size as u64).min(safe::SNIFF_LEN) {
+    if cache && head.len() as u64 == (node.size as u64).min(safe::SNIFF_LEN) {
         remember_class(st, m, rel, node, class);
     }
     class
@@ -98,6 +135,22 @@ pub async fn serve(
     headers: &HeaderMap,
     purpose: safe::Purpose,
 ) -> ApiResult<Response> {
+    serve_from(st, m, rel, node, headers, purpose, Origin::Live).await
+}
+
+/// `serve`, with the bytes from `origin` (`node` describes them). The type
+/// decided for an earlier version is never cached: the cache is the live
+/// file's.
+pub async fn serve_from(
+    st: &AppState,
+    m: &Mount,
+    rel: &str,
+    node: &Node,
+    headers: &HeaderMap,
+    purpose: safe::Purpose,
+    origin: Origin<'_>,
+) -> ApiResult<Response> {
+    let live = matches!(origin, Origin::Live);
     if node.is_dir {
         return Err(bad("this is a folder"));
     }
@@ -183,12 +236,17 @@ pub async fn serve(
     // external backends a concurrent overwrite can then mislabel that one
     // response, but the type is always a safe, non-executable one.
     let full_head = size.min(safe::SNIFF_LEN);
-    let (class, stream) = match cached_class(st, m, rel, node) {
-        Some(c) => (c, vfs::read_stream(st, m, rel, node, start, end).await?),
+    let cached = if live {
+        cached_class(st, m, rel, node)
+    } else {
+        None
+    };
+    let (class, stream) = match cached {
+        Some(c) => (c, read(st, m, rel, node, origin, start, end).await?),
         None if start == 0 => {
             // Read at least the full head in this one read, even for a tiny
             // probe like bytes=0-1, then serve only what was asked for.
-            let mut stream = vfs::read_stream(st, m, rel, node, 0, end.max(full_head)).await?;
+            let mut stream = read(st, m, rel, node, origin, 0, end.max(full_head)).await?;
             let mut head: Vec<u8> = Vec::new();
             let mut peeked = Vec::new();
             while (head.len() as u64) < full_head {
@@ -202,7 +260,7 @@ pub async fn serve(
                     None => break,
                 }
             }
-            let class = classify_head(st, m, rel, node, &head);
+            let class = classify_head(st, m, rel, node, &head, live);
             if (head.len() as u64) < end.min(full_head) {
                 // Shorter than its stat: it changed since.
                 return Err(ApiError::Conflict(
@@ -219,9 +277,9 @@ pub async fn serve(
             (class, stream)
         }
         None => {
-            let head = head_bytes(st, m, rel, node).await?;
-            let class = classify_head(st, m, rel, node, &head);
-            (class, vfs::read_stream(st, m, rel, node, start, end).await?)
+            let head = head_bytes(st, m, rel, node, origin).await?;
+            let class = classify_head(st, m, rel, node, &head, live);
+            (class, read(st, m, rel, node, origin, start, end).await?)
         }
     };
     let decision = safe::decide_class(class, purpose);
@@ -558,6 +616,20 @@ pub(crate) fn single_etag(v: &HeaderValue) -> ApiResult<String> {
     Ok(s.trim_start_matches("W/").to_string())
 }
 
+/// `X-Strata-Base-Hash`, if sent: BLAKE3 (hex) of the bytes a write is
+/// based on.
+pub fn base_hash(headers: &HeaderMap) -> ApiResult<Option<Hash>> {
+    match headers.get("x-strata-base-hash") {
+        Some(h) => Ok(Some(
+            h.to_str()
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| bad("invalid X-Strata-Base-Hash"))?,
+        )),
+        None => Ok(None),
+    }
+}
+
 /// `PUT /api/files/content?path=`: save a whole file (the text editor).
 ///
 /// * existing file: `If-Match: <ETag from GET>`, 412 if it changed, 428
@@ -593,15 +665,7 @@ pub async fn put_content(
             etag: single_etag(v)?,
             // BLAKE3 of the bytes the client's edit is based on: lets raw
             // storage with coarse metadata still detect any outside change.
-            base: match headers.get("x-strata-base-hash") {
-                Some(h) => Some(
-                    h.to_str()
-                        .ok()
-                        .and_then(|s| s.parse().ok())
-                        .ok_or_else(|| bad("invalid X-Strata-Base-Hash"))?,
-                ),
-                None => None,
-            },
+            base: base_hash(&headers)?,
         },
         (None, Some(v)) if single_etag(v)? == "*" => vfs::Expect::Absent,
         (None, None) => {

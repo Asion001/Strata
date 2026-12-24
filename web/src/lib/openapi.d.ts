@@ -1272,6 +1272,11 @@ export interface components {
             password?: string | null;
             path: string;
         };
+        /**
+         * @description Where an earlier version comes from (shown as its label).
+         * @enum {string}
+         */
+        Source: "strata" | "snapshot" | "s3";
         StatBody: {
             etag: string | null;
             is_dir: boolean;
@@ -1346,13 +1351,18 @@ export interface components {
         Version: {
             /**
              * Format: date-time
-             * @description When this content was replaced.
+             * @description When this content was replaced (for a snapshot: when it was taken).
              */
             created_at: string;
-            /** @description The version's ETag, as `/api/files/content` gave it for this content. */
+            /** @description The version's ETag, as its content route gives it. */
             etag: string;
-            /** Format: int64 */
-            id: number;
+            /**
+             * @description Kept by Strata: a number. Kept by the storage: `snap:<set>:<name>` or
+             *     `s3:<version id>`.
+             */
+            id: string;
+            /** @description The snapshot's name, for a snapshot. */
+            label: string | null;
             /**
              * Format: date-time
              * @description The file's modification time while this was its content.
@@ -1360,10 +1370,18 @@ export interface components {
             mtime: string;
             /** Format: int64 */
             size: number;
+            /** @description Who keeps it. Only Strata's own versions can be deleted. */
+            source: components["schemas"]["Source"];
         };
         /** @description A file's earlier versions. */
         VersionsBody: {
-            /** @description False where the storage keeps no versions (raw folders). */
+            /** @description The file's version now (as its content's ETag): a restore's If-Match. */
+            etag: string;
+            keeper: null | components["schemas"]["Source"];
+            /**
+             * @description False where neither Strata nor the storage keeps versions (a raw
+             *     folder without snapshots, a bucket without versioning).
+             */
             supported: boolean;
             /** @description Newest first. */
             versions: components["schemas"]["Version"][];
@@ -4413,7 +4431,8 @@ export interface operations {
             };
             header?: never;
             path: {
-                id: number;
+                /** @description A number (Strata's), snap:<set>:<name> or s3:<version id> */
+                id: string;
             };
             cookie?: never;
         };
@@ -4427,7 +4446,7 @@ export interface operations {
                     "application/json": components["schemas"]["EmptyBody"];
                 };
             };
-            /** @description Bad request (a parameter or the body) */
+            /** @description A version the storage keeps (only Strata's own can be removed) */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -4504,7 +4523,8 @@ export interface operations {
                 "If-None-Match"?: string | null;
             };
             path: {
-                id: number;
+                /** @description A number (Strata's), snap:<set>:<name> or s3:<version id> */
+                id: string;
             };
             cookie?: never;
         };
@@ -4611,17 +4631,20 @@ export interface operations {
                 path: string;
             };
             header?: {
-                /** @description Only if the file is still at this version */
+                /** @description Only if the file is still at this version (`*`: as long as it is there). On storage whose dates can miss a change, refused (412) unless X-Strata-Base-Hash is sent too */
                 "If-Match"?: string | null;
+                /** @description BLAKE3 of the bytes being replaced (raw folders) */
+                "X-Strata-Base-Hash"?: string | null;
             };
             path: {
-                id: number;
+                /** @description A number (Strata's), snap:<set>:<name> or s3:<version id> */
+                id: string;
             };
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            /** @description The file's new version (the old content is now a version) */
+            /** @description The file's new version. Strata's own versions and versioned buckets keep the content it replaced; a snapshot restore doesn't */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -4630,7 +4653,6 @@ export interface operations {
                     "application/json": components["schemas"]["SavedBody"];
                 };
             };
-            /** @description Bad request (a parameter or the body) */
             400: {
                 headers: {
                     [name: string]: unknown;

@@ -20,6 +20,7 @@ pub mod range;
 pub mod routes;
 pub mod safe;
 pub mod shares;
+pub mod snapshots;
 pub mod state;
 pub mod trash;
 pub mod uploads;

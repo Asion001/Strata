@@ -17,8 +17,8 @@ import { session } from './session.svelte';
 
 import { OFFLINE_AT } from './offline/keys';
 
-export async function api<T = any>(method: string, url: string, body?: unknown, meta?: { offlineAt?: string | null }): Promise<T> {
-  const init: RequestInit = { method, headers: { 'x-strata': '1' }, credentials: 'same-origin' };
+export async function api<T = any>(method: string, url: string, body?: unknown, meta?: { offlineAt?: string | null; headers?: Record<string, string> }): Promise<T> {
+  const init: RequestInit = { method, headers: { 'x-strata': '1', ...meta?.headers }, credentials: 'same-origin' };
   // The service worker keeps listings per user: it needs to know whose.
   // (Read untracked: a page's loading effect mustn't re-run when it changes.)
   const user = untrack(() => session.user?.id);
