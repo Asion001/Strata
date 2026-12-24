@@ -71,6 +71,7 @@ impl Format {
                 e.log_internal();
                 let status = match e {
                     ApiError::Unauthorized => Status::Unauthorized,
+                    ApiError::Forbidden => Status::Forbidden,
                     ApiError::NotFound => Status::NotFound,
                     _ => Status::Error,
                 };
@@ -177,6 +178,12 @@ pub async fn delete_app_password(State(st): State<AppState>, f: Format, auth: Au
             .map(|()| json!([])),
         Err(e) => Err(e),
     })
+}
+
+/// An app asking for an app password in place of the account's own: it has
+/// one already (nothing else signs in here), which this answer tells it.
+pub async fn get_app_password(f: Format, auth: Auth) -> Response {
+    f.finish(Err(auth.err().unwrap_or(ApiError::Forbidden)))
 }
 
 /// An endpoint Strata doesn't have.
