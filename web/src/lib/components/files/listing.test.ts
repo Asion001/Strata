@@ -70,6 +70,12 @@ describe('Selection', () => {
     s.toggleAll([]);
     expect(s.size).toBe(0);
   });
+  it('select all never clears', () => {
+    const s = new Selection();
+    s.selectAll(order);
+    s.selectAll(order);
+    expect(s.size).toBe(5);
+  });
   it('prunes names that left the list', () => {
     const s = new Selection();
     s.toggle('a');

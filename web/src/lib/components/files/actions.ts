@@ -19,14 +19,36 @@ export async function rename(c: FilesController, e: Entry) {
   c.menu = null;
   const dir = c.listedPath;
   const name = await promptDialog({ title: `Rename “${e.name}”`, label: 'New name', value: e.name, confirm: 'Rename' });
-  if (name && name !== e.name) void c.act(() => transfer(c, e, join(dir, e.name), join(dir, name), false, 'Renamed', true));
+  if (!name || name === e.name) return;
+  // (Keyboard focus goes with the item to its new name, if it stays here;
+  // set first, as a refresh can land before the answer.)
+  const had = c.focus === e.name;
+  if (had) c.expectFocus(e.name, name);
+  await c.act(async () => {
+    const to = await transfer(c, e, join(dir, e.name), join(dir, name), false, 'Renamed', true).finally(() => had && c.expectFocus(null));
+    const now = to?.slice(to.lastIndexOf('/') + 1);
+    if (!had || !to || !now || to !== join(dir, now) || c.listedPath !== dir) return;
+    // (It got another name, as "name (2)", and the refresh was first: focus
+    // went to the name asked for. Only if focus is still there, in the list.)
+    if (c.byName.has(now) && !c.byName.has(e.name)) {
+      const a = document.activeElement;
+      const inList = !a || a === document.body || !!a.closest('[data-entry]');
+      if ((c.focus === e.name || c.focus === name) && inList) {
+        c.focus = now;
+        c.returnFocus();
+      }
+    } else if (c.focus === e.name) c.expectFocus(e.name, now);
+  });
 }
 
 /** Move or copy one item, asking when its name is taken there. */
-async function transfer(c: FilesController, e: Entry, from: string, to: string, copy: boolean, verb = copy ? 'Copied' : 'Moved', noMerge = false) {
+async function transfer(c: FilesController, e: Entry, from: string, to: string, copy: boolean, verb = copy ? 'Copied' : 'Moved', noMerge = false): Promise<string | null> {
   const { Batch, Stopped, Transfer, partly, keptInside } = await import('./transfer');
   // (A merge is many requests: nothing else starts meanwhile.)
-  if (c.busy) return c.waitForBusy();
+  if (c.busy) {
+    await c.waitForBusy();
+    return null;
+  }
   c.busy = true;
   const batch = new Batch(conflictDialog, undefined, noMerge);
   const x = new Transfer(api, batch, copy);
@@ -41,6 +63,7 @@ async function transfer(c: FilesController, e: Entry, from: string, to: string, 
   if (r !== 'skipped' && r.renamed) toast(`${verb} as “${r.path.slice(r.path.lastIndexOf('/') + 1)}”.`, 'success');
   if (r !== 'skipped' && r.partial) toast(partly([e.name], x.errors), x.errors.length ? 'error' : 'info');
   if (x.keptInside.length) toast(keptInside(x.keptInside), 'info');
+  return r === 'skipped' ? null : r.path;
 }
 
 /** A copy beside it, as "name (2)". */

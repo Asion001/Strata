@@ -1100,11 +1100,14 @@ async fn reserved_folders_are_never_exposed() {
     assert_eq!(s, StatusCode::BAD_REQUEST);
     let f = local_conn(&t, "Files", "files").await;
     for mode in ["raw", "hashed"] {
-        let (s, _) = t
-            .json("POST", "/api/mounts", json!({"path": format!("T{mode}"), "connection_id": f, "base_path": "a/.strata-tmp", "mode": mode}))
-            .await;
-        assert_eq!(s, StatusCode::BAD_REQUEST);
+        for base in [".strata-tmp", ".strata-tmp/a"] {
+            let (s, _) = t
+                .json("POST", "/api/mounts", json!({"path": format!("T{mode}"), "connection_id": f, "base_path": base, "mode": mode}))
+                .await;
+            assert_eq!(s, StatusCode::BAD_REQUEST);
+        }
     }
+    // (Deeper down the name is someone's own folder: see the trash tests.)
     t.ok(
         "POST",
         "/api/mounts",
@@ -1160,6 +1163,7 @@ fn state_dir_inside_storage_base_is_refused() {
         raw_background_rescan: true,
         probe_secs: 60,
         trash_days: 30,
+        versions_max_days: 365,
         busy_wait_ms: 60_000,
         preview_workers: 2,
         preview_cache_mb: 1024,
