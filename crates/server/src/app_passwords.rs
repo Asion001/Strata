@@ -6,7 +6,7 @@
 //! the password, once.
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,8 @@ use crate::state::AppState;
 
 /// How long a started sign-in may take.
 const FLOW_MINUTES: i64 = 20;
+/// How long a QR code can be scanned.
+const CODE_MINUTES: i64 = 10;
 
 /// Signs page tokens. Made anew at each start: a restart only expires the
 /// sign-ins not yet allowed.
@@ -140,17 +142,20 @@ pub async fn collect_flow(st: &AppState, poll: &str) -> ApiResult<Option<(String
 }
 
 /// The user signing in as `username` with an app password, and its id.
-/// Nothing else is accepted here: not the account's own password.
+/// Nothing else is accepted here: not the account's own password. `client`
+/// names the app if this is a QR code's first use.
 pub async fn verify(
     st: &AppState,
     username: &str,
     password: &str,
+    client: impl FnOnce() -> String,
 ) -> ApiResult<Option<(User, i64)>> {
     let row: Option<(i64, i64, String, bool, bool)> = sqlx::query_as(
         "SELECT p.id, u.id, u.username, u.is_admin,
                 COALESCE(p.last_used_at < now() - interval '5 minutes', TRUE)
          FROM app_passwords p JOIN users u ON u.id = p.user_id
-         WHERE p.token_hash = $1 AND u.username = $2",
+         WHERE p.token_hash = $1 AND u.username = $2
+           AND (p.expires_at IS NULL OR p.expires_at > now())",
     )
     .bind(token_hash(password))
     .bind(username)
@@ -160,10 +165,19 @@ pub async fn verify(
         return Ok(None);
     };
     if stale {
-        sqlx::query("UPDATE app_passwords SET last_used_at = now() WHERE id = $1")
-            .bind(pw_id)
-            .execute(&st.db)
-            .await?;
+        let used = sqlx::query(
+            "UPDATE app_passwords SET last_used_at = now(), expires_at = NULL, session_hash = NULL,
+                    name = CASE WHEN expires_at IS NULL THEN name ELSE $2 END
+             WHERE id = $1",
+        )
+        .bind(pw_id)
+        .bind(client())
+        .execute(&st.db)
+        .await?;
+        // Ended just now (a QR code closed as it was scanned).
+        if used.rows_affected() == 0 {
+            return Ok(None);
+        }
     }
     let user = User {
         id,
@@ -186,6 +200,60 @@ pub async fn revoke(st: &AppState, user_id: i64, id: i64) -> ApiResult<()> {
     Ok(())
 }
 
+/// A new app password, for a QR code.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct AppCode {
+    pub id: i64,
+    /// What the code says: the server, the user and the password.
+    pub link: String,
+    pub created_at: DateTime<Utc>,
+    /// It ends then, unless an app has used it by that time.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// `POST /api/app-passwords`: a password for the app that scans it. Not
+/// listed until one has.
+pub async fn create(
+    State(st): State<AppState>,
+    AuthUser(u): AuthUser,
+    headers: HeaderMap,
+) -> ApiResult<Json<AppCode>> {
+    let server = crate::nc::base_url(&st, &headers)?;
+    let password = random_token(36);
+    let created_at = Utc::now();
+    let mut tx = st.db.begin().await?;
+    still_signed_in(&mut tx, &u, &headers).await?;
+    sqlx::query("DELETE FROM app_passwords WHERE expires_at < now()")
+        .execute(&mut *tx)
+        .await?;
+    // (Not past the end of the session either.)
+    let (id, expires_at) = sqlx::query_as(
+        "INSERT INTO app_passwords (user_id, name, token_hash, created_at, expires_at, session_hash)
+         SELECT $1, 'QR code', $2, $3, LEAST($4, s.expires_at), s.token_hash
+         FROM sessions s WHERE s.token_hash = $5
+         RETURNING id, expires_at",
+    )
+    .bind(u.id)
+    .bind(token_hash(&password))
+    .bind(created_at)
+    .bind(created_at + chrono::Duration::minutes(CODE_MINUTES))
+    .bind(session_token(&headers).map(|t| token_hash(&t)))
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    // In this order, and the name as it is: the iOS app goes by position and
+    // decodes nothing. (No character a user name can have needs encoding.)
+    Ok(Json(AppCode {
+        id,
+        link: format!(
+            "nc://login/user:{}&password:{password}&server:{server}",
+            u.username
+        ),
+        created_at,
+        expires_at,
+    }))
+}
+
 /// `GET /api/app-passwords`
 pub async fn list(
     State(st): State<AppState>,
@@ -194,7 +262,7 @@ pub async fn list(
     Ok(Json(
         sqlx::query_as(
             "SELECT id, name, created_at, last_used_at FROM app_passwords
-             WHERE user_id = $1 ORDER BY id DESC",
+             WHERE user_id = $1 AND expires_at IS NULL ORDER BY id DESC",
         )
         .bind(u.id)
         .fetch_all(&st.db)
@@ -202,12 +270,31 @@ pub async fn list(
     ))
 }
 
-/// `DELETE /api/app-passwords/{id}`
+#[derive(Deserialize)]
+pub struct DeleteQuery {
+    #[serde(default)]
+    unused: bool,
+}
+
+/// `DELETE /api/app-passwords/{id}`. With `?unused=true` only a QR code no
+/// app has used yet: closing it must not sign out the app that just did.
 pub async fn delete(
     State(st): State<AppState>,
     AuthUser(u): AuthUser,
     Path(id): Path<i64>,
+    Query(q): Query<DeleteQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    if q.unused {
+        sqlx::query(
+            "DELETE FROM app_passwords
+             WHERE id = $1 AND user_id = $2 AND expires_at IS NOT NULL",
+        )
+        .bind(id)
+        .bind(u.id)
+        .execute(&st.db)
+        .await?;
+        return Ok(Json(json!({})));
+    }
     revoke(&st, u.id, id).await?;
     Ok(Json(json!({})))
 }
@@ -228,6 +315,25 @@ pub async fn flow_info(
         return Err(ApiError::NotFound);
     }
     Ok(Json(json!({ "client": flow.client })))
+}
+
+/// A password reset signs the user out everywhere: wait for one under way,
+/// then see whether this session is still there.
+async fn still_signed_in(
+    tx: &mut sqlx::PgConnection,
+    u: &User,
+    headers: &HeaderMap,
+) -> ApiResult<()> {
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR SHARE")
+        .bind(u.id)
+        .execute(&mut *tx)
+        .await?;
+    let signed_in: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM sessions WHERE token_hash = $1)")
+            .bind(session_token(headers).map(|t| token_hash(&t)))
+            .fetch_one(tx)
+            .await?;
+    signed_in.then_some(()).ok_or(ApiError::Unauthorized)
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -252,20 +358,7 @@ pub async fn flow_allow(
         ));
     }
     let mut tx = st.db.begin().await?;
-    // A password reset signs the user out everywhere: wait for one under
-    // way, then see whether this session is still there.
-    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR SHARE")
-        .bind(u.id)
-        .execute(&mut *tx)
-        .await?;
-    let signed_in: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM sessions WHERE token_hash = $1)")
-            .bind(session_token(&headers).map(|t| token_hash(&t)))
-            .fetch_one(&mut *tx)
-            .await?;
-    if !signed_in {
-        return Err(ApiError::Unauthorized);
-    }
+    still_signed_in(&mut tx, &u, &headers).await?;
     sqlx::query("DELETE FROM login_flows WHERE expires_at < now()")
         .execute(&mut *tx)
         .await?;

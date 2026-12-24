@@ -61,7 +61,7 @@ export interface paths {
         };
         get: operations["list_app_passwords"];
         put?: never;
-        post?: never;
+        post: operations["create_app_password"];
         delete?: never;
         options?: never;
         head?: never;
@@ -847,6 +847,20 @@ export interface components {
              *     else since: their files are not what was agreed to.)
              */
             user_id: number;
+        };
+        /** @description A new app password, for a QR code. */
+        AppCode: {
+            /** Format: date-time */
+            created_at: string;
+            /**
+             * Format: date-time
+             * @description It ends then, unless an app has used it by that time.
+             */
+            expires_at: string;
+            /** Format: int64 */
+            id: number;
+            /** @description What the code says: the server, the user and the password. */
+            link: string;
         };
         /** @description An app connected with its own password (never the password itself). */
         AppPassword: {
@@ -1794,9 +1808,86 @@ export interface operations {
             };
         };
     };
-    delete_app_password: {
+    create_app_password: {
         parameters: {
             query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A password for a phone app, to show as a QR code */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppCode"];
+                };
+            };
+            /** @description Bad request (a parameter or the body) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Not allowed (or a cookie request without X-Strata, or a read-only folder or storage) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description In conflict with what is there */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description Internal error (details are only logged) */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    delete_app_password: {
+        parameters: {
+            query?: {
+                /** @description Only if it is a QR code no app has used */
+                unused?: boolean;
+            };
             header?: never;
             path: {
                 id: number;

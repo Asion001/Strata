@@ -351,6 +351,11 @@ jobs:
           done
           cat "$RUNNER_TEMP/strata.log"
           exit 1
+      # The WebDAV the phone apps use, against a general conformance suite.
+      - name: WebDAV conformance (litmus)
+        run: |
+          sudo apt-get install -y -qq litmus
+          scripts/webdav-check.sh http://127.0.0.1:8080 admin "$RUNNER_TEMP/e2e-password"
       - name: Playwright (Chromium; WebKit for media playback and offline)
         working-directory: web
         env:
