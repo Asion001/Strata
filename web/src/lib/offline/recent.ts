@@ -6,13 +6,13 @@
 import { byUser, tx, wipe } from './idb';
 import { admits, evictions, limits, type Limits } from './lru';
 import { LAST_USER, META, NETWORK_ONLY, USER_KEY } from './keys';
+import { recordedUser } from './user';
 
 /** Who signed in on this device last (written at sign-in, gone at
  *  sign-out). A page reads localStorage: written at once at sign-in,
- *  removed first at sign-out, shared by every tab. WebKit can silently
- *  drop the Cache Storage record a page writes, so a "Keep offline" was
- *  refused for the user who was signed in (issue #29). The service worker
- *  has no localStorage and reads that record. */
+ *  removed first at sign-out, shared by every tab. The service worker has
+ *  no localStorage and reads the record in user.ts; it fails when that can't
+ *  be read (which doesn't mean that no one is signed in). */
 export async function signedInHere(): Promise<number | null> {
   let n = NaN;
   if (typeof localStorage !== 'undefined') {
@@ -20,9 +20,9 @@ export async function signedInHere(): Promise<number | null> {
       n = Number(JSON.parse(localStorage.getItem(LAST_USER) ?? 'null')?.id);
     } catch {}
   } else {
-    // (`match` with a cache name never creates the cache, as `open` would.)
-    const r = await caches.match(USER_KEY, { cacheName: META });
-    n = r ? Number(await r.text()) : NaN;
+    // (Signed in before this version: only the older record is there. `match`
+    // with a cache name never creates the cache, as `open` would.)
+    n = Number((await recordedUser()) ?? (await (await caches.match(USER_KEY, { cacheName: META }))?.text()));
   }
   return Number.isInteger(n) && n > 0 ? n : null;
 }

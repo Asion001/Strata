@@ -1,6 +1,7 @@
 // Names shared by the app and the service worker.
 
-/** A small cache for who is signed in (read by the service worker). */
+/** A small cache for who is signed in (read by the service worker of older
+ *  versions; now see user.ts). */
 export const META = 'strata-meta';
 export const USER_KEY = '/__offline/user';
 /** In localStorage: the user signed in here last (pages read this, not
