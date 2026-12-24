@@ -158,6 +158,13 @@ pub struct ConnectionDeletedBody {
 }
 
 #[derive(Serialize, ToSchema)]
+pub struct PlaceholdersBody {
+    /// ThumbHash (base64) by file name, for the folder's images that have one
+    /// (made with their small preview).
+    pub hashes: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Serialize, ToSchema)]
 pub struct DeletedBody {
     pub deleted: i64,
     /// How many of them went to the trash.
@@ -405,6 +412,11 @@ fn put_content() {}
     responses((status = 200, content_type = "image/webp", body = Binary), (status = 304, description = "Not modified"),
         (status = 503, body = ErrorBody)))]
 fn thumbnail() {}
+#[utoipa::path(get, path = "/api/files/placeholders", tag = "files",
+    params(("path" = String, Query, description = "A folder")),
+    responses((status = 200, description = "Placeholders of the folder's images that have one; never makes previews", body = PlaceholdersBody),
+        (status = 304, description = "Not modified"), (status = 404, body = ErrorBody), (status = 503, body = ErrorBody)))]
+fn placeholders() {}
 #[utoipa::path(get, path = "/api/files/image", tag = "files", params(("path" = Option<String>, Query)), responses((status = 409, description = "The file changed while being read", body = ErrorBody), 
     (status = 200, description = "The file, as an image (SVG too)", content_type = "image/*", body = Binary),
     (status = 304, description = "Not modified"), (status = 503, body = ErrorBody)))]
@@ -679,7 +691,7 @@ fn links(id: &str, op: &mut Operation) {
         list_users, create_user, delete_user, set_user_password,
         list_connections, create_connection, test_connection, get_connection, update_connection, delete_connection, probe_connection,
         list_mounts, create_mount, delete_mount, scan_mount,
-        list_files, stat_file, get_content, put_content, thumbnail, get_image, mkdir, move_file, copy_file, delete_files, search,
+        list_files, stat_file, get_content, put_content, thumbnail, placeholders, get_image, mkdir, move_file, copy_file, delete_files, search,
         list_trash, restore_trash_item, purge_trash_item, empty_trash,
         list_versions, get_version_content, restore_version, delete_version,
         create_upload, upload_status, cancel_upload, put_chunk, commit_upload,

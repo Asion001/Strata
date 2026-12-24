@@ -129,6 +129,7 @@ pub fn router(st: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(files::MAX_EDIT_BYTES + 1)),
         )
         .route("/files/thumb", get(previews::get))
+        .route("/files/placeholders", get(previews::placeholders))
         .route("/files/image", get(files::image))
         .route("/files/mkdir", post(files::mkdir))
         .route("/files/move", post(files::move_))
